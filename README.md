@@ -1,0 +1,78 @@
+# Hermes Launcher
+
+A compact GTK4 and Libadwaita prompt for GNOME 51. It runs `hermes acp` in your home directory, with your regular Hermes profile, model and credentials. The Copilot key toggles the window. Hold Ctrl or Alt while pressing it to attach context directly. There is no GitHub sign-in. Hermes manages tools, session storage, model capabilities and permissions.
+
+## Upgrade
+
+Open the old launcher and press **Ctrl+Q** to exit it. Pressing Escape only hides it. For an existing installation, run `./setup` in this directory and press Copilot. This updates the app and its keyboard shortcuts. It preserves autostart, the Shell extension, and the voice environment.
+
+If the shortcut stopped responding after an upgrade, run `./setup && ./launcher.py --show` here. This shows the running window without toggling it off. Save any draft and let active tasks finish. Press **Ctrl+Q** in the launcher and then tap **Copilot** to start the updated version. Reinstalling files alone leaves the old process in memory.
+
+For a first install with all optional features, run
+
+```sh
+./setup --autostart --extension --voice
+./launcher.py
+```
+
+The installer preserves your existing custom shortcut. You can omit any optional flags. For just the desktop app and keyboard shortcut, use `./setup`. If a voice dependency fails to install, the launcher and extension files are already installed.
+
+- **Autostart** preloads the hidden window on login. Hermes starts on demand.
+- **Extension** installs the local GNOME Shell 51 extension. Sign out and back in, then run `gnome-extensions enable hermes-launcher@local`. This enables recentering as the window grows, always-on-top pinning, previous-window context and confirmed paste. Disable with `gnome-extensions disable hermes-launcher@local`. A new login also reloads extension upgrades.
+- **Voice** uses uv to install Python 3.13 and faster-whisper in an isolated environment and cache the English base model. Installation may download dependencies and model weights. Dictation runs locally on the CPU using PipeWire and a temporary recording, limited to 60 seconds. You can instead set `HERMES_WHISPER_PYTHON` to a Python executable with faster-whisper and a cached base.en model, or provide whisper-cli on PATH and set `WHISPER_MODEL` to its model file.
+
+The desktop needs system Python with PyGObject, GTK4, Libadwaita and a working `hermes acp --check`. Developed against Fedora 45, GTK 4.24, Libadwaita 1.10 and Hermes 0.19. For a different Copilot key mapping, open **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → Hermes Launcher** and record your key. The installer also accepts `--key '<Super><Shift>h'` or `--no-key`.
+
+## Copilot shortcuts
+
+| From any app | With the launcher focused | Action |
+| --- | --- | --- |
+| Copilot | Copilot | Show or hide Hermes |
+| Ctrl+Copilot | Alt+S | Attach the selected text |
+| Alt+Copilot | Alt+A | Open the screenshot chooser and attach a capture |
+
+Hold the modifier, then tap the physical Copilot key. The two capture actions preserve your draft. Nothing is sent until you press Enter. Some apps don't expose a primary selection on Wayland. In those apps, copy the text, tap Copilot and press Alt+V.
+
+The installer adds the two capture shortcuts when the toggle uses the Shift+Super+F23 or Shift+Super+XF86TouchpadOff mapping. It skips combinations already assigned to other GNOME custom shortcuts. If your keyboard sends a different combination, edit the Hermes Launcher bindings in **Settings → Keyboard → Custom Shortcuts**. The capture commands are `launcher.py --selection` and `launcher.py --screen` using the same Python and script paths as the toggle.
+
+## Everyday use
+
+Click the star or type `/` to see the available actions and shortcuts. The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. Use Up, Down and Enter to select a result. Type an ordinary prompt to ask Hermes.
+
+| Shortcut or action | What happens |
+| --- | --- |
+| Copilot, Escape | Toggle or dismiss. Escape closes open results first. Clicking another window hides an unpinned launcher by default. |
+| Enter, Shift+Enter | Send, insert a newline |
+| Ctrl+. | Request cancellation |
+| Ctrl+N, Ctrl+H | Start a new chat, search and resume recent Hermes ACP conversations by title or preview |
+| Ctrl+O, drag and drop | Attach files. Drop a folder to include its path. Click a chip to remove it. |
+| Alt+V, `/clipboard` | Attach copied text |
+| Alt+W, `/window` | Attach the previous app and window title with the extension |
+| Hold Ctrl+Space | Dictate into the draft. Release to transcribe or press Escape to discard. Review before sending. |
+| Ctrl+P | Keep the launcher visible on focus loss. The extension also keeps it above other windows. |
+| Ctrl+, | Preferences for appearance, motion, dismissal, notifications and shortcut settings |
+| Ctrl+Q | Quit the launcher and close the session |
+| `= (45 + 5) * 3` | Calculate locally. Enter copies the result. |
+| `/open firefox` | Launch a matching application locally |
+| `/find notes in downloads` | Find and open local files or folders by name. Looks under home for up to two seconds, skipping hidden folders and common build trees. |
+| `/skill` | Choose an installed skill to insert a request into the prompt |
+| `/tools`, `/context`, `/compress`, `/help` | Run a Hermes command |
+| `/copy`, `/replace` | Copy the latest answer or confirm a paste back into the previous window with the extension |
+
+## Context and permissions
+
+- Attachments are sent with the prompt. Review the chips first. Up to eight items are allowed. Text files use ACP resource links. PDFs and files over 512 KiB are passed as paths for Hermes tools. PNG, JPEG, GIF and WebP images up to 4 MiB use ACP image input. Image interpretation depends on the configured model. The launcher does not change DeepSeek or route images to a second provider. GNOME may retain screenshots in Pictures.
+- The extension sees window focus and checks the target and clipboard before simulating Ctrl+V. Check the destination and selection before confirming. A paste may insert at the caret if a selection was lost. It replaces the clipboard, sends no Enter and declines common terminal and password-manager windows. Use `/copy` for manual paste.
+- Hidden requests continue. Notifications contain a status only. Hermes may time out a pending permission prompt. Only actions that Hermes submits for approval show a prompt. Stopping cannot undo completed work.
+- Search lists up to 500 recent ACP sessions, with 40 matching results shown at once. Restoring one reuses the saved working directory and session context. The launcher has no separate conversation database.
+
+## Checks and removal
+
+```sh
+/usr/bin/python3 tests.py
+/usr/bin/python3 tests.py --gui
+```
+
+The second test needs a desktop and opens a separate test window. It checks compact height, palette, chips, approval handling, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
+
+To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and Hermes data intact.
