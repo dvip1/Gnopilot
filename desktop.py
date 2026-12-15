@@ -1,4 +1,7 @@
 """Desktop integrations for GNOME. Requests are made only on user action."""
+from array import array
+import base64
+import mimetypes
 from pathlib import Path
 import signal
 import subprocess
@@ -6,7 +9,7 @@ import tempfile
 import threading
 import uuid
 
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from actions import attachment, transcribe
 from shortcuts import LOCAL, CAPTURES, SCHEMA, KEY, capture_path, capture_label
@@ -14,6 +17,87 @@ from shortcuts import LOCAL, CAPTURES, SCHEMA, KEY, capture_path, capture_label
 BRIDGE = 'io.github.HermesLauncher.Bridge'
 OBJECT = '/io/github/HermesLauncher/Bridge'
 PORTAL = 'org.freedesktop.portal.Desktop'
+
+
+class ImageBlock(dict):
+    """Keep the source path local. JSON serialization sends only the ACP fields."""
+    def __init__(self, block, path):
+        super().__init__(block)
+        self.path = path
+
+
+def recording_level(wav):
+    """Read the latest 100 ms of mono s16 samples while pw-record writes the WAV."""
+    try:
+        with open(wav, 'rb') as stream:
+            header = stream.read(256)
+            start = header.find(b'data')
+            if start < 0:
+                return 0
+            end = stream.seek(0, 2)
+            stream.seek(max(start + 8, end - 3200))
+            samples = stream.read(3200)
+    except OSError:
+        return 0
+    if len(samples) % 2:
+        samples = samples[:-1]
+    peak = max(map(abs, array('h', samples)), default=0)
+    return (peak / 32768) ** .5
+
+
+def preview_text(text, *styles):
+    return Gtk.Label(label=text, selectable=True, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                     xalign=0, max_width_chars=48, css_classes=styles)
+
+
+def image_preview(icon, box, block):
+    data = base64.b64decode(block['data'])
+    box.append(preview_text(f"{block['mimeType']} · {GLib.format_size(len(data))}", 'caption', 'dim-label'))
+    if path := getattr(block, 'path', None):
+        box.append(preview_text(path, 'caption'))
+    loading = preview_text('Loading preview…', 'dim-label')
+    box.append(loading)
+
+    def loaded(_, result):
+        try:
+            pixels = GdkPixbuf.Pixbuf.new_from_stream_finish(result)
+        except GLib.Error:
+            loading.set_label('Image preview unavailable')
+            return
+        texture = Gdk.Texture.new_for_pixbuf(pixels)
+        icon.set_from_paintable(texture)
+        icon.set_pixel_size(24)
+        box.remove(loading)
+        picture = Gtk.Picture.new_for_paintable(texture)
+        picture.set_alternative_text('Attached image')
+        box.append(picture)
+
+    stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
+    GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, 400, 240, True, None, loaded)
+
+
+def file_preview(box, block):
+    if block['type'] == 'resource_link':
+        path = Path(Gio.File.new_for_uri(block['uri']).get_path())
+    else:
+        path = Path(block['text'].partition(': ')[2])
+    box.append(preview_text(str(path), 'caption'))
+    try:
+        if path.is_dir():
+            box.append(preview_text('Folder · path only', 'dim-label'))
+            return
+        kind = mimetypes.guess_type(path.name)[0] or 'File'
+        size = GLib.format_size(path.stat().st_size)
+        mode = 'resource link' if block['type'] == 'resource_link' else 'path only'
+        box.append(preview_text(f'{kind} · {size} · {mode}', 'dim-label'))
+        if block['type'] == 'resource_link' and path.is_file():
+            with path.open('rb') as stream:
+                sample = stream.read(4097)
+            if b'\x00' not in sample:
+                box.append(preview_text(sample[:4096].decode('utf-8', 'replace') +
+                                        ('…' if len(sample) > 4096 else ''), 'monospace', 'caption'))
+    except OSError:
+        box.append(preview_text('File unavailable. Check the path and attach it again.', 'error'))
 
 
 def background(task, done, error):
@@ -130,6 +214,7 @@ class Desktop:
 
     def attach(self, name, block):
         if any(item == block for _, item in self.items):
+            self.notice('Already attached. Press Esc to return to the draft.' if self.paths else 'Already attached.')
             return
         if len(self.items) >= 8:
             self.notice('Up to eight attachments per prompt')
@@ -138,27 +223,101 @@ class Desktop:
         self.draw_chips(added=True)
         return True
 
+    def init_attachment_tools(self, root):
+        self.suggestions = Adw.WrapBox(visible=False, child_spacing=4, margin_top=4,
+                                       margin_start=12, margin_end=12)
+        root.append(self.suggestions)
+        self.reveal.connect('notify::reveal-child', self.update_suggestions)
+        self.mic = Gtk.LevelBar(visible=False, margin_start=20, margin_end=20, margin_top=6,
+                                tooltip_text='Microphone level')
+        root.append(self.mic)
+
+    def update_suggestions(self, *_):
+        self.suggestions.set_visible(bool(self.suggestions.get_first_child()) and
+            not self.busy and not self.buffer.get_char_count() and not self.reveal.get_reveal_child())
+        self.resize_thread()
+
+    def draw_suggestions(self):
+        while child := self.suggestions.get_first_child():
+            self.suggestions.remove(child)
+        if any(block['type'] == 'image' for _, block in self.items):
+            choices = [('Extract text', 'Extract the text from the attached image.'),
+                       ('Explain error', 'Explain the error in this image and suggest a fix.'),
+                       ('Describe', 'Describe the attached image.')]
+        elif any(block.get('text', '').startswith(('Selection:', 'Clipboard:')) for _, block in self.items):
+            choices = [('Rewrite', 'Rewrite the attached text for clarity.'),
+                       ('Explain', 'Explain the attached text in simple terms.'),
+                       ('Summarize', 'Summarize the attached text.'),
+                       ('Translate', 'Translate the attached text into ')]
+        else:
+            choices = []
+        for title, prompt in choices:
+            button = Gtk.Button(label=title, tooltip_text=prompt, css_classes=['flat', 'caption'])
+            button.connect('clicked', lambda _, text=prompt: self.fill(text))
+            self.suggestions.append(button)
+        self.update_suggestions()
+
+    def attachment_chip(self, name, block):
+        chip = Gtk.Box(css_classes=['chip'])
+        content = Gtk.Box(spacing=6)
+        icon = Gtk.Image(icon_name=chip_icon(name, block), pixel_size=14)
+        content.append(icon)
+        content.append(Gtk.Label(label=name, max_width_chars=22, ellipsize=Pango.EllipsizeMode.END))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        preview = Gtk.Popover(child=Gtk.ScrolledWindow(child=box, propagate_natural_height=True,
+            propagate_natural_width=True, max_content_width=410, max_content_height=330,
+            hscrollbar_policy=Gtk.PolicyType.NEVER))
+        # Focus a button on open so selectable labels don't replace the primary selection.
+        header = Gtk.Box(spacing=6)
+        heading = Gtk.Label(label=name, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                            xalign=0, hexpand=True, max_width_chars=40, css_classes=['heading'])
+        header.append(heading)
+        dismiss = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat', 'circular'],
+                             valign=Gtk.Align.CENTER, tooltip_text='Close preview')
+        dismiss.connect('clicked', lambda btn: btn.get_ancestor(Gtk.Popover).popdown())
+        header.append(dismiss)
+        box.append(header)
+        # Some compositors briefly deactivate the launcher when mapping a popup.
+        preview.connect('show', lambda *_: setattr(self, 'modal', True))
+        preview.connect('hide', self.dialog_closed)
+        if block['type'] == 'image':
+            image_preview(icon, box, block)
+        elif block['type'] == 'resource_link' or block.get('text', '').startswith(
+                ('Attached folder path: ', 'Attached file path: ')):
+            def inspect(*_):
+                while box.get_last_child() != box.get_first_child():
+                    box.remove(box.get_last_child())
+                file_preview(box, block)
+            preview.connect('show', inspect)
+        else:
+            box.append(preview_text(block.get('text', '')))
+        chip.append(Gtk.MenuButton(child=content, popover=preview, has_frame=False,
+                                   tooltip_text='Preview ' + name))
+        close = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat', 'chip-close'],
+                           focus_on_click=False, tooltip_text='Remove ' + name)
+        close.connect('clicked', self.remove_item, (name, block))
+        chip.append(close)
+        return chip
+
     def draw_chips(self, added=False):
-        while child := self.chips.get_first_child():
-            self.chips.remove(child)
-        for name, block in self.items:
-            content = Gtk.Box(spacing=6)
-            content.append(Gtk.Image(icon_name=chip_icon(name, block), pixel_size=14))
-            content.append(Gtk.Label(label=name, max_width_chars=22, ellipsize=3))
-            content.append(Gtk.Image(icon_name='window-close-symbolic', pixel_size=12,
-                                     css_classes=['chip-close']))
-            tip = 'Image' if block.get('type') == 'image' else (block.get('uri') or block.get('text', ''))[:600]
-            btn = Gtk.Button(child=content, css_classes=['chip', 'flat'], focus_on_click=False,
-                             tooltip_text=tip + '\n\nClick to remove')
-            btn.connect('clicked', self.remove_item, (name, block))
-            self.chips.append(btn)
         if added:
-            self.chips.get_last_child().add_css_class('pop')
+            chip = self.attachment_chip(*self.items[-1])
+            chip.add_css_class('pop')
+            self.chips.append(chip)
+        else:
+            while child := self.chips.get_first_child():
+                self.chips.remove(child)
+            for item in self.items:
+                self.chips.append(self.attachment_chip(*item))
         self.chips.set_visible(bool(self.items))
+        self.draw_suggestions()
 
     def remove_item(self, _, item):
-        self.items.remove(item)
-        self.draw_chips()
+        index = self.items.index(item)
+        self.items.pop(index)
+        self.chips.remove(list(self.chips)[index])
+        self.chips.set_visible(bool(self.items))
+        self.draw_suggestions()
         self.editor.grab_focus()
 
     def add_file(self, file):
@@ -166,7 +325,10 @@ class Desktop:
         try:
             if not path:
                 raise ValueError('Only local files can be attached')
-            return self.attach(*attachment(path))
+            name, block = attachment(path)
+            if block['type'] == 'image':
+                block = ImageBlock(block, path)
+            return self.attach(name, block)
         except (OSError, ValueError) as exc:
             self.notice(str(exc))
 
@@ -268,7 +430,19 @@ class Desktop:
         self.mark.set_icon_name('audio-input-microphone-symbolic')
         self.mark.add_css_class('recording')
         self.notice('Recording… Release Ctrl+Space or press Escape to discard.')
+        self.mic.set_value(0)
+        self.mic.show()
+        self.mic_timer = GLib.timeout_add(100, self.voice_level)
         self.record_timer = GLib.timeout_add_seconds(60, self.voice_end)
+
+    def voice_level(self):
+        proc, _, wav, _ = self.capture
+        if proc.poll() is not None:
+            self.voice_end(discard=True)
+            self.notice('Recording stopped. Check your microphone and PipeWire settings.')
+            return False
+        self.mic.set_value(recording_level(wav))
+        return True
 
     def voice_end(self, discard=False):
         if not self.recording:
@@ -277,6 +451,8 @@ class Desktop:
         self.mark.remove_css_class('recording')
         self.mark.set_icon_name('star-new-symbolic')
         GLib.source_remove(self.record_timer)
+        GLib.source_remove(self.mic_timer)
+        self.mic.hide()
         proc, tmp, wav, generation = self.capture
         proc.send_signal(signal.SIGINT)
         self.notice('' if discard else 'Transcribing locally…')
@@ -339,14 +515,34 @@ class Desktop:
         else:
             self.notice('No completed answer yet')
 
-    def replace(self):
-        if not self.last_answer:
+    def paste_button(self, text):
+        button = Gtk.Button(label='Paste…', visible=False, css_classes=['flat'], focus_on_click=False,
+                            tooltip_text='Review and paste into the previous window')
+        self.latest_paste = button
+        button.connect('clicked', lambda _: self.replace(text))
+
+        # Context issues a short-lived paste grant, so only request it on click.
+        def available(bus, result):
+            try:
+                xml, = bus.call_finish(result).unpack()
+            except GLib.Error:
+                return
+            if self.latest_paste is button and BRIDGE in xml:
+                button.show()
+        self.get_dbus_connection().call('org.gnome.Shell', OBJECT, 'org.freedesktop.DBus.Introspectable',
+            'Introspect', None, GLib.VariantType.new('(s)'), Gio.DBusCallFlags.NO_AUTO_START,
+            2000, None, available)
+        return button
+
+    def replace(self, text=None):
+        if text is None:
+            text = self.last_answer
+        if not text:
             self.notice('No completed answer yet')
             return
         generation = self.generation
-        text = self.last_answer
         def confirm(target, title):
-            if self.generation != generation:
+            if self.generation != generation or self.modal or not self.window.is_active():
                 return
             if not target:
                 self.notice('Switch to the destination, select text and reopen Hermes.')
@@ -364,16 +560,33 @@ class Desktop:
             dialog.add_response('paste', 'Paste answer')
             dialog.set_default_response('cancel')
             dialog.set_close_response('cancel')
+            def pasted(ok):
+                if ok:
+                    self.window.hide()
+                else:
+                    self.notice('Paste cancelled. Answer copied for manual paste.')
+
+            def paste_when_focused(deadline):
+                if generation != self.generation or not self.window.get_visible():
+                    return False
+                if not self.window.is_active():
+                    if GLib.get_monotonic_time() < deadline:
+                        return True
+                    self.notice('Paste cancelled. Refocus Hermes and try again.')
+                    return False
+                self.window.get_clipboard().set(text)
+                digest = GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text, -1)
+                self.bridge('Paste', GLib.Variant('(ss)', (target, digest)), pasted)
+                return False
+
             def decided(_, response):
                 if response == 'paste':
-                    self.window.get_clipboard().set(text)
-                    def pasted(ok):
-                        if ok:
-                            self.window.hide()
-                        else:
-                            self.notice('Paste cancelled. Answer copied for manual paste.')
-                    self.bridge('Paste', GLib.Variant('(ss)', (target, GLib.compute_checksum_for_string(
-                        GLib.ChecksumType.SHA256, text, -1))), pasted)
+                    # A non-resizable launcher gets a separate modal window.
+                    # The Shell bridge requires focus back on Hermes to paste.
+                    GLib.timeout_add(40, paste_when_focused, GLib.get_monotonic_time() + 800000)
+
             dialog.connect('response', decided)
+            dialog.connect('unmap', self.dialog_closed)
+            self.modal = True
             dialog.present(self.window)
         self.bridge('Context', None, confirm)

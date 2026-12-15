@@ -1,4 +1,5 @@
 """Keyboard-first local actions, results and history."""
+from collections import Counter, deque
 from pathlib import Path
 
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
@@ -30,6 +31,41 @@ ICONS = {
 }
 HERMES_COMMANDS = {'context', 'tools', 'compress', 'help'}
 SEARCH = {'find', 'open', 'calc', 'history', 'skill'}
+VERBS = {
+    'selection': 'Attach', 'clipboard': 'Attach', 'attach': 'Choose files',
+    'screen': 'Capture', 'window': 'Attach', 'new': 'New chat', 'pin': 'Toggle pin',
+    'copy': 'Copy', 'replace': 'Review paste', 'preferences': 'Open',
+    'calc': 'Calculate', 'skill': 'Choose skill',
+}
+
+
+def match_score(query, *fields):
+    """Rank literal matches before compact, ordered abbreviations."""
+    best = None
+    for field in fields:
+        text = field.casefold()
+        if not query or query == text:
+            score = (0, 0)
+        elif query in text:
+            start = text.index(query)
+            score = (1 if not start else 2, start)
+        else:
+            pos = 0
+            for char in query:
+                pos = text.find(char, pos) + 1
+                if not pos:
+                    break
+            if not pos:
+                continue
+            score = (3, pos)
+        if best is None or score < best:
+            best = score
+    return best
+
+
+def ranked(items, query, fields):
+    matches = [(score, item) for item in items if (score := match_score(query, *fields(item))) is not None]
+    return [item for _, item in sorted(matches, key=lambda pair: pair[0])]
 
 
 def clear(box):
@@ -47,19 +83,31 @@ class Palette:
         self.skill_names = skills()
         self.search_id = 0
         self.rows = []
+        self.saved_draft = None
+        self.recent_actions = deque(maxlen=40)
         self.note = Gtk.Label(wrap=True, xalign=0, visible=False, margin_start=20,
                               margin_end=18, margin_top=8, css_classes=['caption', 'dim-label', 'note'])
         self.results = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, margin_top=6,
                                    activate_on_single_click=True)
         self.results.connect('row-activated', lambda box, row: self.execute(row.get_index()))
+        self.results.connect('row-selected', lambda box, row: self.palette_button() if row else None)
         self.panel = Gtk.ScrolledWindow(child=self.results, propagate_natural_height=True,
             max_content_height=min(270, self.limit), hscrollbar_policy=Gtk.PolicyType.NEVER)
         drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=['palette'])
         drawer.append(self.panel)
+        self.empty_result = Gtk.Label(xalign=0, wrap=True, margin_start=18, margin_end=18,
+                                      margin_top=14, margin_bottom=8, css_classes=['dim-label'])
+        drawer.append(self.empty_result)
         footer = Gtk.Box(spacing=5, css_classes=['palette-footer', 'dim-label'])
-        for keys, text in [('↑↓', 'navigate'), ('↵', 'select'), ('Esc', 'close')]:
-            footer.append(Gtk.Label(label=keys, css_classes=['keycap']))
-            footer.append(Gtk.Label(label=text, margin_end=8))
+        self.controls = Gtk.Box(spacing=5)
+        footer.append(self.controls)
+        self.enter_label = Gtk.Label(margin_end=8)
+        self.attach_hint = Gtk.Box(spacing=5)
+        for box, keys, text in [(self.controls, '↑↓', 'Navigate'), (self.controls, '↵', None),
+                                (self.attach_hint, 'Ctrl+↵', 'Attach'), (footer, 'Esc', 'Back')]:
+            box.append(Gtk.Label(label=keys, css_classes=['keycap']))
+            box.append(Gtk.Label(label=text, margin_end=8) if text else self.enter_label)
+        self.controls.append(self.attach_hint)
         drawer.append(footer)
         self.reveal = Gtk.Revealer(child=drawer, transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
         root.append(self.reveal)
@@ -67,7 +115,10 @@ class Palette:
         self.chips = Adw.WrapBox(child_spacing=6, line_spacing=6, margin_start=12,
             margin_end=14, margin_top=10, visible=False)
         root.append(self.chips)
+        self.init_attachment_tools(root)
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect('notify::current-drop', lambda target, _: (
+            root.add_css_class if target.get_current_drop() else root.remove_css_class)('dropping'))
         drop.connect('drop', self.drop_files)
         self.window.add_controller(drop)
 
@@ -77,12 +128,14 @@ class Palette:
             GLib.idle_add(lambda: self.note.add_css_class('arrive') and False)
         self.note.set_label(text)
         self.note.set_visible(bool(text))
+        self.resize_thread()
         if text and self.capture is None:
             GLib.timeout_add_seconds(6, self.expire, text)
 
     def expire(self, text):
         if self.note.get_label() == text:
             self.note.hide()
+            self.resize_thread()
 
     def input(self):
         return self.buffer.get_text(*self.buffer.get_bounds(), True)
@@ -92,34 +145,58 @@ class Palette:
         self.buffer.place_cursor(self.buffer.get_end_iter())
         self.editor.grab_focus()
 
+    def begin_search(self, prefix):
+        if self.saved_draft is None and not self.reveal.get_reveal_child():
+            self.saved_draft = (self.input(), self.buffer.props.cursor_position,
+                                self.buffer.get_iter_at_mark(self.buffer.get_selection_bound()).get_offset())
+        self.fill(prefix)
+
+    def leave_search(self):
+        draft, self.saved_draft = self.saved_draft, None
+        if draft is not None:
+            text, cursor, bound = draft
+            self.fill(text)
+            self.buffer.select_range(self.buffer.get_iter_at_offset(cursor),
+                                     self.buffer.get_iter_at_offset(bound))
+            self.editor.scroll_mark_onscreen(self.buffer.get_insert())
+        elif self.reveal.get_reveal_child():
+            self.fill('')
+        self.show_rows([])
+
     def toggle_menu(self):
         if self.busy:
             self.notice('Finish the current request to use quick actions.')
-            return
-        if self.input().startswith('/'):
-            self.fill('')
         elif self.reveal.get_reveal_child():
-            self.show_rows([])
+            self.leave_search()
         else:
-            self.commands('')
+            self.begin_search('/')
 
     def commands(self, query):
-        self.show_rows([(title, '/' + name, lambda n=name: self.run_action(n), ICONS[name],
+        # Keep only command names, never queries, paths or conversation text.
+        weights = Counter()
+        for i, name in enumerate(self.recent_actions, 1):
+            weights[name] += 1 / i
+        names = sorted(ACTIONS, key=lambda n: -weights[n])
+        matches = ranked(names, query, lambda n: (n, ACTIONS[n]))
+        if not matches and self.saved_draft is None:
+            self.show_rows([('Send to Hermes', 'No local match', self.submit_prompt, 'go-up-symbolic')], 'Send')
+            return
+        self.show_rows([(ACTIONS[name], '/' + name, lambda n=name: self.run_action(n), ICONS[name],
                           LOCAL[name][0] if name in LOCAL else None)
-                        for name, title in ACTIONS.items() if query in (name + ' ' + title).casefold()])
+                        for name in matches],
+                       empty='No matching actions. Try a shorter name.')
 
     def run_action(self, name):
         if self.busy:
             return
-        if name in HERMES_COMMANDS and (self.items or (self.input() and not self.input().startswith('/'))):
+        if name in HERMES_COMMANDS and (self.items or (self.saved_draft and self.saved_draft[0])):
             self.notice('Clear the draft and attachments before running a Hermes command.')
             return
         if name in SEARCH:
-            self.fill('/' + name + ' ')
+            self.begin_search('/' + name + ' ')
             return
-        if self.input().startswith('/'):
-            self.fill('')
-        self.show_rows([])
+        self.recent_actions.appendleft(name)
+        self.leave_search()
         if name in HERMES_COMMANDS:
             self.fill('/' + name)
             self.submit_prompt()
@@ -131,10 +208,34 @@ class Palette:
              'window': self.context, 'pin': self.pin, 'preferences': self.preferences,
              'copy': self.copy_answer, 'replace': self.replace}[name]()
 
-    def show_rows(self, rows):
+    def palette_button(self):
+        if self.busy or not self.reveal.get_reveal_child():
+            return
+        self.button.set_sensitive(bool(self.rows))
+        if not self.rows:
+            self.button.set_icon_name('system-search-symbolic')
+            self.button.set_tooltip_text('Refine your search')
+            return
+        row = self.results.get_selected_row()
+        if self.verb:
+            verb, icon = self.verb, self.default_icon()
+        else:
+            _, command, _, icon, _ = self.rows[row.get_index() if row else 0]
+            name = command[1:]
+            verb = VERBS.get(name, 'Search' if name in SEARCH else 'Run')
+        self.enter_label.set_text(verb)
+        self.button.set_icon_name({'Copy': 'edit-copy-symbolic', 'Send': 'go-up-symbolic'}.get(verb, icon))
+        self.button.set_tooltip_text(verb + ' (Enter)')
+
+    def show_rows(self, rows, verb=None, empty='', paths=()):
         """Rows are (title, subtitle, callback[, icon[, shortcut]])."""
         opening = bool(rows) and not self.reveal.get_reveal_child()
-        self.rows = rows
+        self.rows, self.verb, self.paths = rows, verb, paths
+        self.controls.set_visible(bool(rows))
+        self.attach_hint.set_visible(bool(paths))
+        self.panel.set_visible(bool(rows))
+        self.empty_result.set_visible(not rows and bool(empty))
+        self.empty_result.set_text(empty if not rows else '')
         clear(self.results)
         for i, (title, sub, _, *extra) in enumerate(rows):
             icon, keys = (list(extra) + [None, None])[:2]
@@ -155,8 +256,9 @@ class Palette:
         if rows:
             self.results.select_row(self.results.get_row_at_index(0))
         self.panel.get_vadjustment().set_value(0)
-        self.reveal.set_reveal_child(bool(rows))
-        self.history.set_max_content_height(self.limit // 2 if rows else self.limit)
+        self.reveal.set_reveal_child(bool(rows or empty))
+        self.palette_button()
+        self.resize_thread()
         self.update_divider()
 
     def default_icon(self):
@@ -190,61 +292,70 @@ class Palette:
         word, _, query = text.partition(' ')
         name = word[1:]
         query = query.strip().casefold()
-        if self.busy or not text.startswith(('/', '=')):
-            if self.rows:
+        if self.busy:
+            if self.reveal.get_reveal_child():
+                self.show_rows([])
+        elif not text.startswith(('/', '=')):
+            if self.saved_draft is not None:
+                self.commands(text.strip().casefold())
+            elif self.reveal.get_reveal_child():
                 self.show_rows([])
         elif text.startswith('=') or word == '/calc':
             try:
                 result = calculate(text[1:] if text.startswith('=') else query)
-                self.show_rows([(result, 'Copy result', lambda: self.copy_number(result))])
+                self.show_rows([(result, 'Copy result', lambda: self.copy_number(result))], 'Copy')
             except (ValueError, SyntaxError, ArithmeticError):
-                self.show_rows([('Enter an expression', '= 12 * 4', lambda: self.fill('= '))])
+                self.show_rows([], empty='Enter an expression such as = 12 * 4')
         elif name not in SEARCH or ' ' not in text:
-            self.commands(name.casefold())
+            self.commands(text[1:].strip().casefold())
         elif name == 'open':
-            apps = [app for app in Gio.AppInfo.get_all() if app.should_show()
-                    and query in app.get_display_name().casefold()]
-            apps.sort(key=lambda a: (not a.get_display_name().casefold().startswith(query), a.get_display_name()))
+            apps = sorted((a for a in Gio.AppInfo.get_all() if a.should_show()),
+                          key=lambda a: a.get_display_name().casefold())
+            apps = ranked(apps, query, lambda a: (a.get_display_name(),))[:12]
             self.show_rows([(a.get_display_name(), 'Open', lambda app=a: self.launch(app))
-                            for a in apps[:12]])
-            for i, app in enumerate(apps[:12]):
+                            for a in apps], 'Open', 'No matching apps. Try a shorter name.')
+            for i, app in enumerate(apps):
                 icon = app.get_icon()
                 image = self.results.get_row_at_index(i).get_child().get_first_child()
                 if icon:
                     image.set_from_gicon(icon)
         elif name == 'find':
-            self.show_rows([])
+            self.show_rows([], empty='Searching…' if query else 'Type a file name, such as notes in downloads')
             if query:
-                self.notice('Searching…')
                 GLib.timeout_add(220, self.search_files, self.search_id, query)
         elif name == 'history':
             if self.sessions is None:
-                self.show_rows([])
+                self.show_rows([], empty='Loading conversations…')
                 if not self.index.pending:
-                    self.notice('Loading conversations…')
                     self.index.browse()
             else:
-                rows = []
-                for item in self.sessions:
-                    title = item.get('title') or item['sessionId']
-                    if query in title.casefold():
-                        rows.append((title, str(item.get('updatedAt') or '')[:10],
-                                     lambda s=item: self.restore(s)))
-                self.show_rows(rows[:40])
-                self.notice('' if rows else 'No matching conversations')
+                sessions = ranked(self.sessions, query, lambda s: (s.get('title') or s['sessionId'],))
+                rows = [(s.get('title') or s['sessionId'], str(s.get('updatedAt') or '')[:10],
+                         lambda item=s: self.restore(item)) for s in sessions[:40]]
+                self.show_rows(rows, 'Resume', 'No matching conversations. Try another title.'
+                               if self.sessions else 'No conversations yet. Press Esc to start a chat.')
         elif name == 'skill':
-            self.show_rows([(skill, 'Use skill', lambda s=skill: self.fill('Use the ' + s + ' skill to '))
-                            for skill in self.skill_names if query in skill.casefold()][:30])
+            matches = ranked(self.skill_names, query, lambda skill: (skill,))
+            self.show_rows([(skill, 'Use skill', lambda s=skill: self.use_skill(s))
+                            for skill in matches[:30]], 'Insert',
+                           'No matching skills. Try a shorter name.' if self.skill_names else 'No skills installed.')
+
+    def use_skill(self, skill):
+        self.recent_actions.appendleft('skill')
+        self.leave_search()
+        self.buffer.insert_at_cursor('Use the ' + skill + ' skill to ')
 
     def copy_number(self, result):
+        self.recent_actions.appendleft('calc')
         self.window.get_clipboard().set(result)
-        self.fill('')
+        self.leave_search()
         self.notice('Copied ' + result)
 
     def launch(self, app):
         try:
             app.launch([], self.window.get_display().get_app_launch_context())
-            self.fill('')
+            self.recent_actions.appendleft('open')
+            self.leave_search()
             self.window.hide()
         except GLib.Error as exc:
             self.notice(exc.message)
@@ -254,17 +365,20 @@ class Palette:
             return
         def found(matches):
             if self.search_id == token:
-                self.notice('' if matches else 'No matching local files')
                 self.show_rows([(p.name, str(p.parent).replace(str(Path.home()), '~', 1),
                                  lambda path=p: self.open_path(path),
                                  'folder-symbolic' if p.is_dir() else 'text-x-generic-symbolic')
-                                for p in matches])
-        background(lambda: files(query), found, self.notice)
+                                for p in matches], 'Open', 'No matching local files. Try a shorter name.', matches)
+        def failed(error):
+            if self.search_id == token:
+                self.show_rows([], empty=error)
+        background(lambda: files(query), found, failed)
 
     def open_path(self, path):
         try:
             Gio.AppInfo.launch_default_for_uri(path.as_uri(), self.window.get_display().get_app_launch_context())
-            self.fill('')
+            self.recent_actions.appendleft('find')
+            self.leave_search()
             self.window.hide()
         except GLib.Error as exc:
             self.notice(exc.message)
@@ -274,13 +388,20 @@ class Palette:
             self.sessions = value
             if self.input().startswith('/history '):
                 self.refresh()
-        else:
-            self.notice(value)
+        elif self.input().startswith('/history '):
+            self.show_rows([], empty=value + ' Edit the query to retry.')
 
     def restore(self, item):
+        self.recent_actions.appendleft('history')
+        draft, items = self.saved_draft, self.items[:]
         self.reset()
+        self.set_title(item.get('title') or 'Previous conversation')
         self.busy = True
         self.sent = ''
+        self.saved_draft = draft
+        self.leave_search()
+        self.items.extend(items)
+        self.draw_chips()
         self.history.show()
         self.start_progress('Restoring conversation…')
         self.update_divider()
@@ -290,20 +411,25 @@ class Palette:
 
     def quick_key(self, key, mods):
         action = local_action(key, mods)
+        modifiers = mods & Gtk.accelerator_get_default_mod_mask()
         if key == Gdk.KEY_Escape and self.recording:
             self.voice_end(True)
-        elif key == Gdk.KEY_Escape and self.rows:
-            self.show_rows([])
-            if self.input().startswith(('/', '=')):
-                self.fill('')
-        elif (self.rows and not mods & Gtk.accelerator_get_default_mod_mask()
+        elif key == Gdk.KEY_Escape and self.reveal.get_reveal_child():
+            self.leave_search()
+        elif (self.paths and modifiers == Gdk.ModifierType.CONTROL_MASK
+              and key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)):
+            selected = self.results.get_selected_row()
+            path = self.paths[selected.get_index() if selected else 0]
+            if self.add_file(Gio.File.new_for_path(str(path))):
+                self.recent_actions.appendleft('find')
+                self.leave_search()
+        elif (self.rows and not modifiers
               and key in (Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Return, Gdk.KEY_KP_Enter)):
             self.navigate(key)
         elif action == 'voice':
             self.voice_start()
         elif action == 'history':
-            if not self.busy:
-                self.fill('/history ')
+            self.run_action('history')
         elif action == 'new':
             if not self.busy:
                 self.reset()

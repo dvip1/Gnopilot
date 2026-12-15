@@ -4,7 +4,7 @@ A compact GTK4 and Libadwaita prompt for GNOME 51. It runs `hermes acp` in your 
 
 ## Upgrade
 
-Open the old launcher and press **Ctrl+Q** to exit it. Pressing Escape only hides it. For an existing installation, run `./setup` in this directory and press Copilot. This updates the app and its keyboard shortcuts. It preserves autostart, the Shell extension, and the voice environment.
+Open the old launcher and press **Ctrl+Q** to exit it. Pressing Escape only hides it. For an existing installation, run `./setup` in this directory and press Copilot. This updates the app and its keyboard shortcuts. It preserves autostart, the Shell extension, and the voice environment. To update the optional extension for steadier window positioning during search, use `./setup --extension` and sign out and back in.
 
 If the shortcut stopped responding after an upgrade, run `./setup && ./launcher.py --show` here. This shows the running window without toggling it off. Save any draft and let active tasks finish. Press **Ctrl+Q** in the launcher and then tap **Copilot** to start the updated version. Reinstalling files alone leaves the old process in memory.
 
@@ -37,9 +37,15 @@ The installer adds the two capture shortcuts when the toggle uses the Shift+Supe
 
 ## Everyday use
 
-Click the star or type `/` to see the available actions. Each row shows its command and keyboard shortcut. Use Up, Down and Enter to select a result. Type an ordinary prompt to ask Hermes.
+Click the star or type `/` to see the available actions. Type a few letters in order, such as `sshot` for screenshot. Actions you use often or recently move up the list. Ranking remembers only the last 40 action names until you quit. Use Up and Down to select a result. The footer shows what Enter will do.
 
-While Hermes works, the send button becomes a red stop button. Each tool call appears as a card with a spinner that changes to a check mark or a cross. Expand the card to see its output. When an answer is finished, click **Copy** below it to copy that answer.
+With a draft in progress, click the star or press Ctrl+H to search. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
+
+Click an attachment to preview it and use × to remove it. Text selections and images offer suggestions when the input is empty. A suggestion fills the editor for review. Press Enter to send.
+
+While Hermes works, the send button becomes a red stop button. Consecutive completed tools fold into an expandable group. Active and failed actions stay visible. Expand a tool to read its output. The button beside the conversation title gives long answers more room. Scroll up to pause automatic scrolling and use the down arrow to jump to the latest reply.
+
+Use **Copy code** for a single fenced block or **Copy** for the full answer. With the extension, **Paste…** offers a preview and destination confirmation. **Edit prompt** restores the latest prompt and attachments. **Retry** sends them again as a new turn and asks for confirmation if the previous turn used tools. Neither action overwrites a different draft.
 
 The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. This turns off all launcher motion, including the opening transition, message entrances and the thinking indicator.
 
@@ -49,16 +55,16 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 | Enter, Shift+Enter | Send, insert a newline |
 | Ctrl+. | Request cancellation |
 | Ctrl+N, Ctrl+H | Start a new chat, search and resume recent Hermes ACP conversations by title or preview |
-| Ctrl+O, drag and drop | Attach files. Drop a folder to include its path. Click a chip to remove it. |
+| Ctrl+O, drag and drop | Attach files. Drop a folder to include its path. Click a chip to preview it. Use × to remove it. |
 | Alt+V, `/clipboard` | Attach copied text |
 | Alt+W, `/window` | Attach the previous app and window title with the extension |
-| Hold Ctrl+Space | Dictate into the draft. Release to transcribe or press Escape to discard. Review before sending. |
+| Hold Ctrl+Space | Dictate into the draft. Watch the microphone level as you speak. Release to transcribe or press Escape to discard. Review before sending. |
 | Ctrl+P | Keep the launcher visible on focus loss. The extension also keeps it above other windows. |
 | Ctrl+, | Preferences for appearance, motion, dismissal, notifications and shortcut settings |
 | Ctrl+Q | Quit the launcher and close the session |
 | `= (45 + 5) * 3` | Calculate locally. Enter copies the result. |
 | `/open firefox` | Launch a matching application locally |
-| `/find notes in downloads` | Find and open local files or folders by name. Looks under home for up to two seconds, skipping hidden folders and common build trees. |
+| `/find notes in downloads` | Find local files or folders by name. Enter opens the result and Ctrl+Enter attaches it to the draft. Looks under home for up to two seconds, skipping hidden folders and common build trees. |
 | `/skill` | Choose an installed skill to insert a request into the prompt |
 | `/tools`, `/context`, `/compress`, `/help` | Run a Hermes command |
 | `/copy`, `/replace` | Copy the latest answer or confirm a paste back into the previous window with the extension |
@@ -77,6 +83,6 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 /usr/bin/python3 tests.py --gui
 ```
 
-The second test needs a desktop and opens a separate test window. It checks compact height, palette, chips, approval handling, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
+The second test needs a desktop and opens a separate test window. It checks compact height, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
 
 To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and Hermes data intact.

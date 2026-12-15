@@ -30,6 +30,7 @@ export default class HermesBridge extends Extension {
                 this._resize = win.connect('size-changed', () => this._center(win));
                 this._closed = win.connect('unmanaged', () => this._untrack());
             }
+            this._bottom = null;
             this._center(win);
         });
         this._focus = global.display.connect('notify::focus-window', () => this._track());
@@ -49,8 +50,14 @@ export default class HermesBridge extends Extension {
             return;
         const area = win.get_work_area_current_monitor();
         const frame = win.get_frame_rect();
+        // Grow search results above the editor. Keep the original anchor when
+        // a tall list hits the top edge and a shorter query brings it back.
+        const centered = area.y + Math.max(0, Math.round((area.height - frame.height) / 2));
+        if (this._bottom == null || win.get_title() !== 'Quick actions — Hermes Launcher')
+            this._bottom = centered + frame.height;
+        const bottom = Math.min(area.y + area.height, this._bottom);
         win.move_frame(false, area.x + Math.max(0, Math.round((area.width - frame.width) / 2)),
-            area.y + Math.max(0, Math.round((area.height - frame.height) / 2)));
+            Math.max(area.y, bottom - frame.height));
     }
 
     _track() {

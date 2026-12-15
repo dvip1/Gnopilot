@@ -33,7 +33,7 @@ def shortcut(location):
 
 
 entry = shortcut(path)
-files = ["launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py"]
+files = ["launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py", "answers.py"]
 uuid = "hermes-launcher@local"
 extension = dest.parent / "gnome-shell/extensions" / uuid
 extension_files = ["extension.js", "metadata.json"]

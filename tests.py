@@ -64,6 +64,9 @@ if __name__ == "__main__" and sys.argv[1:2] == ["fake"]:
     sys.exit()
 
 from launcher import Launcher, Hermes, GLib, Gtk, CSS, markup, tool_text, Pango, Gdk, Gio
+from answers import blocks
+from desktop import recording_level
+from palette import ranked
 from shortcuts import LOCAL, KEYS, local_action, capture_label
 
 
@@ -328,6 +331,28 @@ class Tests(unittest.TestCase):
             self.assertEqual(files("find my notes in downloads", folder), [path])
             self.assertEqual(files(" ", folder), [])
 
+    def test_fuzzy_order(self):
+        names = ["Screen", "Skill creator", "Scr", "Screenshot", "Clipboard"]
+        self.assertEqual(ranked(names, "scr", lambda name: (name,)),
+                         ["Scr", "Screen", "Screenshot", "Skill creator"])
+
+    def test_streaming_markdown(self):
+        text = "# Example\n- One\n```py\na < b\n"
+        self.assertEqual(list(blocks(text)), [(None, "# Example\n- One"), ("py", "a < b\n")])
+        self.assertEqual(list(blocks(text + "```\nDone"))[-2:], [("py", "a < b"), (None, "Done")])
+        self.assertIn("&lt;demo&gt;", markup("## <demo>"))
+        self.assertIn("•", markup("* item"))
+
+    def test_mic_level(self):
+        import wave
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "mic.wav"
+            self.assertEqual(recording_level(path), 0)
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, 16000, 0, "NONE", ""))
+                audio.writeframes(b"\x00\x20" * 1600)
+            self.assertAlmostEqual(recording_level(path), 0.5)
+
     def test_render(self):
         errors = []
         css = Gtk.CssProvider()
@@ -344,23 +369,54 @@ def gui():
     app = Launcher()
     app.set_application_id("io.github.HermesLauncher.Test")
     app.backend.command = command()
+    # Keep unrelated focus changes from dismissing the test window.
+    app.connect_after("activate", lambda *_: setattr(app, "pinned", True))
     failures = []
 
     def exercise():
         try:
             assert app.window.get_visible()
             assert 35 <= app.window.get_height() < 110, app.window.get_height()
-            assert app.root.get_opacity() > 0.95
+            while app.root.get_opacity() <= 0.95:
+                yield
             assert app.root.has_css_class("motion") == bool(
                 app.get_setting("animate") and app.window.get_settings().get_property("gtk-enable-animations"))
+            app.index.command = command()
+            ctrl = Gdk.ModifierType.CONTROL_MASK
+            plain = Gdk.ModifierType(0)
+            app.fill("My draft")
+            app.buffer.select_range(app.buffer.get_iter_at_offset(2), app.buffer.get_end_iter())
+            app.toggle_menu()
+            app.fill("/sshot")
+            assert app.rows[0][1] == "/screen"
+            app.run_action("open")
+            assert app.button.get_tooltip_text() == "Open (Enter)"
+            app.fill("/open zzzzzzzzzzzzzzzzzzz")
+            assert not app.rows and not app.button.get_sensitive()
+            assert app.quick_key(Gdk.KEY_Escape, plain)
+            assert app.input() == "My draft" and app.buffer.props.cursor_position == 2
+            assert app.buffer.get_has_selection() and not app.reveal.get_reveal_child()
+            app.toggle_menu()
+            app.run_action("find")
+            source = Path(__file__).resolve()
+            app.show_rows([(source.name, "local", None)], "Open", paths=[source])
+            assert app.attach_hint.get_visible() and app.quick_key(Gdk.KEY_Return, ctrl)
+            assert app.items[0][0] == source.name and app.input() == "My draft"
+            app.chips.get_first_child().get_last_child().emit("clicked")
+            assert not app.items
             app.fill("= 2+2")
+            assert app.enter_label.get_text() == "Copy"
             assert app.rows[0][0] == "4"
             app.fill("/open ")
             assert app.rows
             app.fill("/")
             assert len(app.rows) >= 15
             app.fill("")
-            app.attach("Test", {"type": "text", "text": "Example"})
+            app.attach("Test", {"type": "text", "text": "Selection: Example"})
+            assert app.suggestions.get_visible()
+            assert isinstance(app.chips.get_first_child().get_first_child(), Gtk.MenuButton)
+            app.suggestions.get_first_child().emit("clicked")
+            assert app.input().startswith("Rewrite") and not app.busy
             assert app.chips.get_visible()
             assert app.chips.get_last_child().has_css_class("pop")
             app.remove_item(None, app.items[0])
@@ -372,23 +428,53 @@ def gui():
                 yield
             app.run_action("new")
             assert app.busy
+            for i in range(3):
+                app.event("tool", dict(toolCallId=str(i + 10), status="completed", title="Read"))
+            run, card = app.tools["10"]
+            assert len(run.groups[0][1]) == 3
+            app.event("tool", dict(toolCallId="10", status="failed"))
+            assert card.get_parent() is run and len(run.groups[0][1]) == 2
             app.decide(None, "ask", False)
             while app.busy:
                 yield
             assert app.last_answer == "**Hello** no", app.last_answer
+            app.reuse_prompt(False)
+            assert app.input() == "Check the example"
+            app.fill("Unsent follow-up")
+            app.reuse_prompt(True)
+            assert not app.busy and app.input() == "Unsent follow-up"
+            app.thread.append(app.answer_view("Long reply\n" * 90))
+            app.expand.set_active(True)
+            while app.adj.get_upper() <= app.adj.get_page_size() or app.adj.get_value() < 24:
+                yield
+            assert app.history.get_max_content_height() >= app.limit
+            app.adj.set_value(0)
+            assert app.jump.get_visible()
+            app.jump.emit("clicked")
+            assert app.follow and not app.jump.get_visible()
             app.activate()
             assert not app.window.get_visible()
             app.activate()
             app.reset()
             assert not app.history.get_visible()
-            app.index.command = command()
-            app.fill("/history ")
+            app.fill("Follow-up")
+            app.quick_key(Gdk.KEY_h, ctrl)
             while not app.rows:
                 yield
             app.execute(0)
             while app.busy:
                 yield
             assert app.last_answer == "Old reply"
+            assert app.title_label.get_label() == "Old chat" and app.input() == "Follow-up"
+            app.fill("attached")
+            app.action()
+            while app.busy:
+                yield
+            app.latest_actions.get_last_child().emit("clicked")
+            assert app.busy and app.sent == "attached"
+            while app.busy:
+                yield
+            assert app.last_answer == "[]"
             app.reset()
             yield
             assert app.window.get_height() < 110, app.window.get_height()
@@ -398,7 +484,10 @@ def gui():
 
     steps = exercise()
     GLib.timeout_add(200, lambda: next(steps, False) is None)
-    GLib.timeout_add_seconds(8, lambda: (failures.append(TimeoutError()), app.quit()) and False)
+    def timed_out():
+        failures.append(TimeoutError(f"GUI stalled at line {steps.gi_frame.f_lineno}"))
+        app.quit()
+    GLib.timeout_add_seconds(10, timed_out)
     app.run([sys.argv[0]])
     if failures:
         raise failures[0]
