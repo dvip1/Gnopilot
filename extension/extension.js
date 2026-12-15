@@ -1,0 +1,179 @@
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
+import St from 'gi://St';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+const APP = 'io.github.HermesLauncher';
+const XML = `<node><interface name="io.github.HermesLauncher.Bridge">
+<method name="Context"><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
+<method name="Pin"><arg type="b" direction="in"/></method>
+<method name="Paste"><arg type="s" direction="in"/><arg type="s" direction="in"/>
+<arg type="b" direction="out"/></method>
+</interface></node>`;
+
+export default class HermesBridge extends Extension {
+    enable() {
+        this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, APP, Gio.BusNameWatcherFlags.NONE,
+            (_c, _name, owner) => this._owner = owner, () => this._owner = null);
+        this._service = Gio.DBusExportedObject.wrapJSObject(XML, this);
+        this._service.export(Gio.DBus.session, '/io/github/HermesLauncher/Bridge');
+        this._map = global.window_manager.connect('map', (_manager, actor) => {
+            const win = actor.meta_window;
+            if (win?.get_gtk_application_id() !== APP || win.get_transient_for())
+                return;
+            if (this._window !== win) {
+                this._untrack();
+                this._window = win;
+                this._resize = win.connect('size-changed', () => this._center(win));
+                this._closed = win.connect('unmanaged', () => this._untrack());
+            }
+            this._center(win);
+        });
+        this._focus = global.display.connect('notify::focus-window', () => this._track());
+        this._track();
+    }
+
+    _untrack() {
+        if (this._window) {
+            this._window.disconnect(this._resize);
+            this._window.disconnect(this._closed);
+            this._window = null;
+        }
+    }
+
+    _center(win) {
+        if (win.is_above() || win.is_fullscreen())
+            return;
+        const area = win.get_work_area_current_monitor();
+        const frame = win.get_frame_rect();
+        win.move_frame(false, area.x + Math.max(0, Math.round((area.width - frame.width) / 2)),
+            area.y + Math.max(0, Math.round((area.height - frame.height) / 2)));
+    }
+
+    _track() {
+        const win = global.display.get_focus_window();
+        if (!win || win.get_gtk_application_id() === APP)
+            return;
+        if (win.get_window_type() === Meta.WindowType.NORMAL) {
+            if (this._previous !== win)
+                this._grant = null;
+            this._previous = win;
+        } else {
+            this._previous = null;
+            this._grant = null;
+        }
+    }
+
+    _launcher(invocation) {
+        const win = global.display.get_focus_window();
+        if (!Main.sessionMode.isLocked && win?.get_gtk_application_id() === APP &&
+            this._owner === invocation.get_sender() && win.get_gtk_unique_bus_name() === invocation.get_sender())
+            return win;
+        invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied',
+            'The launcher must be focused');
+        return null;
+    }
+
+    _valid(win) {
+        return win && global.get_window_actors().some(a => a.meta_window === win);
+    }
+
+    ContextAsync(_args, invocation) {
+        if (!this._launcher(invocation))
+            return;
+        const win = this._previous;
+        this._grant = null;
+        if (!this._valid(win)) {
+            invocation.return_value(new GLib.Variant('(ss)', ['', '']));
+            return;
+        }
+        const token = GLib.uuid_string_random();
+        this._grant = {win, token, expiry: GLib.get_monotonic_time() + 30000000};
+        invocation.return_value(new GLib.Variant('(ss)', [token,
+            [win.get_wm_class(), win.get_title()].filter(Boolean).join(' — ')]));
+    }
+
+    PinAsync([enabled], invocation) {
+        const win = this._launcher(invocation);
+        if (!win)
+            return;
+        if (enabled)
+            win.make_above();
+        else
+            win.unmake_above();
+        this._pinned = enabled ? win : null;
+        invocation.return_value(null);
+    }
+
+    PasteAsync([token, digest], invocation) {
+        const launcher = this._launcher(invocation);
+        if (!launcher)
+            return;
+        const grant = this._grant;
+        this._grant = null;
+        const done = ok => invocation.return_value(new GLib.Variant('(b)', [ok]));
+        if (grant?.token !== token || !this._valid(grant.win) ||
+            grant.expiry < GLib.get_monotonic_time() || this._pasteTimer) {
+            done(false);
+            return;
+        }
+        const target = grant.win;
+        // Never send synthetic input to a terminal or a password manager.
+        if (/terminal|ptyxis|console|kgx|konsole|kitty|alacritty|wezterm|ghostty|xterm|tilix|password|keepass|bitwarden/i.test(
+            [target.get_wm_class(), target.get_gtk_application_id()].join(' '))) {
+            done(false);
+            return;
+        }
+        target.activate(global.get_current_time());
+        const deadline = GLib.get_monotonic_time() + 1500000;
+        this._pasteTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 45, () => {
+            const focused = global.display.get_focus_window();
+            if (focused === launcher && GLib.get_monotonic_time() < deadline)
+                return GLib.SOURCE_CONTINUE;
+            this._pasteTimer = 0;
+            if (focused !== target || Main.sessionMode.isLocked) {
+                done(false);
+                return GLib.SOURCE_REMOVE;
+            }
+            St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
+                const held = global.get_pointer()[2] & (Clutter.ModifierType.SHIFT_MASK |
+                    Clutter.ModifierType.CONTROL_MASK | Clutter.ModifierType.MOD1_MASK |
+                    Clutter.ModifierType.SUPER_MASK);
+                if (held || !this._service || !text || GLib.get_monotonic_time() > deadline ||
+                    Main.sessionMode.isLocked || Main.overview.visible || Main.modalCount > 0 ||
+                    global.display.get_focus_window() !== target ||
+                    GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text, -1) !== digest) {
+                    done(false);
+                    return;
+                }
+                this._keyboard ??= global.stage.context.get_backend().get_default_seat()
+                    .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+                const key = (sym, state) => this._keyboard.notify_keyval(GLib.get_monotonic_time(), sym, state);
+                key(Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
+                key(Clutter.KEY_v, Clutter.KeyState.PRESSED);
+                key(Clutter.KEY_v, Clutter.KeyState.RELEASED);
+                key(Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
+                done(true);
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    disable() {
+        this._untrack();
+        global.window_manager.disconnect(this._map);
+        Gio.bus_unwatch_name(this._watch);
+        global.display.disconnect(this._focus);
+        if (this._pasteTimer)
+            GLib.Source.remove(this._pasteTimer);
+        this._pasteTimer = 0;
+        if (this._valid(this._pinned))
+            this._pinned.unmake_above();
+        this._keyboard?.run_dispose();
+        this._service.unexport();
+        this._service = this._keyboard = this._previous = this._pinned = this._grant = null;
+    }
+}

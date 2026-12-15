@@ -1,0 +1,148 @@
+#!/usr/bin/python3
+"""Install into the current user's desktop. Never replace another shortcut."""
+import argparse
+import subprocess
+import shutil
+from pathlib import Path
+from shutil import copyfile
+
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gio, GLib, Gtk, Gdk
+from shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, capture_path, is_copilot, capture_label
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--uninstall", action="store_true")
+parser.add_argument("--autostart", action="store_true")
+parser.add_argument("--key", help="GTK accelerator, e.g. '<Super>space'")
+parser.add_argument("--no-key", action="store_true")
+parser.add_argument("--extension", action="store_true", help="Install the optional GNOME 51 integration")
+parser.add_argument("--voice", action="store_true", help="Install faster-whisper and cache the English base model")
+args = parser.parse_args()
+source = Path(__file__).resolve().parent
+dest = Path(GLib.get_user_data_dir()) / "hermes-launcher"
+desktop = dest.parent / "applications/io.github.HermesLauncher.desktop"
+startup = Path(GLib.get_user_config_dir()) / "autostart/io.github.HermesLauncher.desktop"
+command = '/usr/bin/python3 "' + str(dest / "launcher.py") + '"'
+settings = Gio.Settings.new(schema)
+paths = list(settings.get_strv(key))
+
+
+def shortcut(location):
+    return Gio.Settings.new_with_path(schema + ".custom-keybinding", location)
+
+
+entry = shortcut(path)
+files = ["launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py"]
+uuid = "hermes-launcher@local"
+extension = dest.parent / "gnome-shell/extensions" / uuid
+extension_files = ["extension.js", "metadata.json"]
+if args.uninstall:
+    owned = [path] + [capture_path(name) for name, _, _ in CAPTURES]
+    settings.set_strv(key, [p for p in paths if p not in owned])
+    for location in owned:
+        item = shortcut(location)
+        for field in ("name", "command", "binding"):
+            item.reset(field)
+    Gio.Settings.sync()
+    for file in [desktop, startup, *(dest / f for f in files)]:
+        file.unlink(missing_ok=True)
+    if extension.is_dir():
+        if shutil.which("gnome-extensions"):
+            subprocess.run(["gnome-extensions", "disable", uuid], check=False)
+        for name in extension_files:
+            (extension / name).unlink(missing_ok=True)
+    print("Launcher removed. Hermes settings and history are unchanged.")
+    raise SystemExit
+
+if not args.no_key:
+    binding = args.key or entry.get_string("binding")
+    if not binding:
+        display = Gdk.Display.get_default()
+        symbol = "F23"
+        if display:
+            success, keys, vals = display.map_keycode(201)
+            if success and vals and Gdk.keyval_name(vals[0]) == "XF86TouchpadOff":
+                symbol = "XF86TouchpadOff"
+        binding = "<Shift><Super>" + symbol
+    parsed = Gtk.accelerator_parse(binding)
+    if not parsed[0] or not parsed[1]:
+        parser.error("Invalid key combination")
+    for location in paths:
+        if location != path and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
+            parser.error("Shortcut already in use. Select another with --key.")
+
+dest.mkdir(parents=True, exist_ok=True)
+for name in files:
+    copyfile(source / name, dest / name)
+desktop.parent.mkdir(parents=True, exist_ok=True)
+content = f"""[Desktop Entry]
+Type=Application
+Name=Hermes Launcher
+Comment=Ask Hermes using your configured model
+Icon=star-new-symbolic
+Terminal=false
+Categories=Utility;
+Exec={command}
+"""
+desktop.write_text(content)
+if args.autostart:
+    startup.parent.mkdir(parents=True, exist_ok=True)
+    startup.write_text(content.rstrip() + " --background\n")
+if not args.no_key:
+    entry.set_string("name", "Hermes Launcher")
+    entry.set_string("command", command)
+    entry.set_string("binding", binding)
+    if path not in paths:
+        paths.append(path)
+    print("GNOME shortcut requested:", binding)
+    for name, title, modifier in CAPTURES:
+        location = capture_path(name)
+        item = shortcut(location)
+        if not is_copilot(binding):
+            if location in paths:
+                paths.remove(location)
+            continue
+        # Respect changes made in GNOME Settings, including a disabled accelerator.
+        accel = item.get_string("binding") if location in paths else "<" + modifier + ">" + binding
+        if not accel:
+            continue
+        if any(p != location and Gtk.accelerator_parse(shortcut(p).get_string("binding"))
+               == Gtk.accelerator_parse(accel) for p in paths):
+            print("Skipping occupied shortcut:", accel)
+            continue
+        item.set_string("name", "Hermes Launcher — " + title)
+        item.set_string("command", command + " --" + name)
+        item.set_string("binding", accel)
+        if location not in paths:
+            paths.append(location)
+        print(title + ":", capture_label(accel, modifier))
+    settings.set_strv(key, paths)
+    Gio.Settings.sync()
+print("Installed:", desktop)
+
+if args.extension:
+    extension.mkdir(parents=True, exist_ok=True)
+    for name in extension_files:
+        copyfile(source / "extension" / name, extension / name)
+    print("After signing out and back in, run: gnome-extensions enable " + uuid)
+
+if args.voice:
+    if not shutil.which("uv"):
+        parser.error("Voice setup requires uv")
+    def voice_install(command):
+        result = subprocess.run(command)
+        if result.returncode:
+            raise SystemExit("The launcher is installed. Voice setup failed. Check network access and retry ./setup --voice.")
+    voice = dest / "voice"
+    python = str(voice / "bin/python")
+    if not Path(python).exists():
+        voice_install(["uv", "venv", "--python", "3.13", str(voice)])
+    voice_install(["uv", "pip", "install", "--python", python, "faster-whisper==1.2.1"])
+    voice_install([python, "-c", """from faster_whisper import WhisperModel
+try:
+    WhisperModel('base.en', device='cpu', compute_type='int8', local_files_only=True)
+except (OSError, ValueError):
+    WhisperModel('base.en', device='cpu', compute_type='int8')
+"""])
+    print("Local dictation ready")

@@ -1,0 +1,7 @@
+{
+  "uuid": "hermes-launcher@local",
+  "name": "Hermes Launcher",
+  "description": "Pin Hermes, share the previous app title and paste a confirmed answer into the previous window.",
+  "shell-version": ["51"],
+  "version": 1
+}
