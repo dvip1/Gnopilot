@@ -375,7 +375,7 @@ def gui():
             app.decide(None, "ask", False)
             while app.busy:
                 yield
-            assert app.response.get_text() == "Hello no"
+            assert app.last_answer == "**Hello** no", app.last_answer
             app.activate()
             assert not app.window.get_visible()
             app.activate()

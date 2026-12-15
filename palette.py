@@ -1,4 +1,6 @@
 """Keyboard-first local actions, results and history."""
+from pathlib import Path
+
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 from actions import calculate, files, skills
 from desktop import background
@@ -14,6 +16,17 @@ ACTIONS = {
     'replace': 'Paste answer into previous window…', 'preferences': 'Preferences',
     'context': 'Show Hermes context', 'tools': 'List Hermes tools',
     'compress': 'Compress this conversation', 'help': 'Hermes commands'
+}
+ICONS = {
+    'selection': 'edit-select-all-symbolic', 'clipboard': 'edit-paste-symbolic',
+    'attach': 'mail-attachment-symbolic', 'screen': 'applets-screenshooter-symbolic',
+    'window': 'focus-windows-symbolic', 'history': 'document-open-recent-symbolic',
+    'new': 'chat-message-new-symbolic', 'pin': 'view-pin-symbolic', 'open': 'system-run-symbolic',
+    'find': 'system-search-symbolic', 'calc': 'accessories-calculator-symbolic',
+    'skill': 'emoji-objects-symbolic', 'copy': 'edit-copy-symbolic', 'replace': 'edit-paste-symbolic',
+    'preferences': 'preferences-system-symbolic', 'context': 'dialog-information-symbolic',
+    'tools': 'applications-utilities-symbolic', 'compress': 'package-x-generic-symbolic',
+    'help': 'help-browser-symbolic',
 }
 HERMES_COMMANDS = {'context', 'tools', 'compress', 'help'}
 SEARCH = {'find', 'open', 'calc', 'history', 'skill'}
@@ -34,17 +47,24 @@ class Palette:
         self.skill_names = skills()
         self.search_id = 0
         self.rows = []
-        self.note = Gtk.Label(wrap=True, xalign=0, visible=False, margin_start=18,
-                              margin_end=18, margin_top=10, css_classes=['caption', 'dim-label'])
-        self.results = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE,
-                                   activate_on_single_click=True, css_classes=['navigation-sidebar'])
+        self.note = Gtk.Label(wrap=True, xalign=0, visible=False, margin_start=20,
+                              margin_end=18, margin_top=8, css_classes=['caption', 'dim-label', 'note'])
+        self.results = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, margin_top=6,
+                                   activate_on_single_click=True)
         self.results.connect('row-activated', lambda box, row: self.execute(row.get_index()))
         self.panel = Gtk.ScrolledWindow(child=self.results, propagate_natural_height=True,
             max_content_height=min(270, self.limit), hscrollbar_policy=Gtk.PolicyType.NEVER)
-        self.reveal = Gtk.Revealer(child=self.panel, transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
+        drawer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=['palette'])
+        drawer.append(self.panel)
+        footer = Gtk.Box(spacing=5, css_classes=['palette-footer', 'dim-label'])
+        for keys, text in [('↑↓', 'navigate'), ('↵', 'select'), ('Esc', 'close')]:
+            footer.append(Gtk.Label(label=keys, css_classes=['keycap']))
+            footer.append(Gtk.Label(label=text, margin_end=8))
+        drawer.append(footer)
+        self.reveal = Gtk.Revealer(child=drawer, transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
         root.append(self.reveal)
         root.append(self.note)
-        self.chips = Adw.WrapBox(child_spacing=6, line_spacing=6, margin_start=14,
+        self.chips = Adw.WrapBox(child_spacing=6, line_spacing=6, margin_start=12,
             margin_end=14, margin_top=10, visible=False)
         root.append(self.chips)
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
@@ -52,6 +72,9 @@ class Palette:
         self.window.add_controller(drop)
 
     def notice(self, text):
+        if text and text != self.note.get_label():
+            self.note.remove_css_class('arrive')
+            GLib.idle_add(lambda: self.note.add_css_class('arrive') and False)
         self.note.set_label(text)
         self.note.set_visible(bool(text))
         if text and self.capture is None:
@@ -81,8 +104,8 @@ class Palette:
             self.commands('')
 
     def commands(self, query):
-        self.show_rows([('/' + name, title + ('   ·   ' + LOCAL[name][0] if name in LOCAL else ''),
-                         lambda n=name: self.run_action(n))
+        self.show_rows([(title, '/' + name, lambda n=name: self.run_action(n), ICONS[name],
+                          LOCAL[name][0] if name in LOCAL else None)
                         for name, title in ACTIONS.items() if query in (name + ' ' + title).casefold()])
 
     def run_action(self, name):
@@ -109,21 +132,40 @@ class Palette:
              'copy': self.copy_answer, 'replace': self.replace}[name]()
 
     def show_rows(self, rows):
+        """Rows are (title, subtitle, callback[, icon[, shortcut]])."""
+        opening = bool(rows) and not self.reveal.get_reveal_child()
         self.rows = rows
         clear(self.results)
-        for title, sub, _ in rows:
-            box = Gtk.Box(spacing=12, margin_top=5, margin_bottom=5,
-                          margin_start=8, margin_end=8)
-            for text, end in [(title, False), (sub, True)]:
-                box.append(Gtk.Label(label=text, ellipsize=Pango.EllipsizeMode.END, xalign=int(end),
-                    max_width_chars=32 if end else 40, hexpand=end,
-                    css_classes=['dim-label', 'caption'] if end else []))
+        for i, (title, sub, _, *extra) in enumerate(rows):
+            icon, keys = (list(extra) + [None, None])[:2]
+            box = Gtk.Box(spacing=12, margin_top=7, margin_bottom=7, margin_start=10, margin_end=10)
+            if opening and i < 6:
+                box.add_css_class('stagger')
+                if i:
+                    box.add_css_class('d%d' % i)
+            box.append(Gtk.Image(icon_name=icon or self.default_icon(), pixel_size=16,
+                                 css_classes=['row-icon']))
+            box.append(Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END, xalign=0,
+                                 max_width_chars=40))
+            box.append(Gtk.Label(label=sub, ellipsize=Pango.EllipsizeMode.START, xalign=1, hexpand=True,
+                                 max_width_chars=32, css_classes=['dim-label', 'row-sub']))
+            if keys:
+                box.append(Gtk.Label(label=keys, css_classes=['keycap', 'dim-label'], valign=Gtk.Align.CENTER))
             self.results.append(box)
         if rows:
             self.results.select_row(self.results.get_row_at_index(0))
         self.panel.get_vadjustment().set_value(0)
         self.reveal.set_reveal_child(bool(rows))
         self.history.set_max_content_height(self.limit // 2 if rows else self.limit)
+        self.update_divider()
+
+    def default_icon(self):
+        word = self.input().partition(' ')[0]
+        if self.input().startswith('='):
+            word = '/calc'
+        return {'/open': 'application-x-executable-symbolic', '/find': 'text-x-generic-symbolic',
+                '/history': 'chat-message-new-symbolic', '/skill': 'emoji-objects-symbolic',
+                '/calc': 'accessories-calculator-symbolic'}.get(word, 'go-next-symbolic')
 
     def execute(self, index):
         if 0 <= index < len(self.rows):
@@ -165,6 +207,11 @@ class Palette:
             apps.sort(key=lambda a: (not a.get_display_name().casefold().startswith(query), a.get_display_name()))
             self.show_rows([(a.get_display_name(), 'Open', lambda app=a: self.launch(app))
                             for a in apps[:12]])
+            for i, app in enumerate(apps[:12]):
+                icon = app.get_icon()
+                image = self.results.get_row_at_index(i).get_child().get_first_child()
+                if icon:
+                    image.set_from_gicon(icon)
         elif name == 'find':
             self.show_rows([])
             if query:
@@ -208,7 +255,9 @@ class Palette:
         def found(matches):
             if self.search_id == token:
                 self.notice('' if matches else 'No matching local files')
-                self.show_rows([(p.name, str(p.parent), lambda path=p: self.open_path(path))
+                self.show_rows([(p.name, str(p.parent).replace(str(Path.home()), '~', 1),
+                                 lambda path=p: self.open_path(path),
+                                 'folder-symbolic' if p.is_dir() else 'text-x-generic-symbolic')
                                 for p in matches])
         background(lambda: files(query), found, self.notice)
 
@@ -233,13 +282,8 @@ class Palette:
         self.busy = True
         self.sent = ''
         self.history.show()
-        self.line.show()
-        self.progress = Gtk.Box()
-        self.progress.set_spacing(8)
-        self.progress.append(self.activity())
-        self.status = Gtk.Label(label='Restoring conversation…')
-        self.progress.append(self.status)
-        self.thread.append(self.progress)
+        self.start_progress('Restoring conversation…')
+        self.update_divider()
         self.hint.set_label('Ask a follow-up…')
         self.changed()
         self.backend.browse(item['sessionId'], item.get('cwd'))

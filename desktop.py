@@ -27,6 +27,19 @@ def background(task, done, error):
     threading.Thread(target=run, daemon=True).start()
 
 
+def chip_icon(name, block):
+    text = block.get('text', '')
+    if block.get('type') == 'image':
+        return 'image-x-generic-symbolic'
+    if text.startswith('Attached folder path'):
+        return 'folder-symbolic'
+    if text.startswith(('Selection:', 'Clipboard:')):
+        return 'edit-select-all-symbolic' if text.startswith('Selection') else 'edit-paste-symbolic'
+    if text.startswith('Previous window'):
+        return 'focus-windows-symbolic'
+    return 'text-x-generic-symbolic'
+
+
 class Desktop:
     def setup_desktop(self):
         self.generation = 0
@@ -130,10 +143,13 @@ class Desktop:
             self.chips.remove(child)
         for name, block in self.items:
             content = Gtk.Box(spacing=6)
+            content.append(Gtk.Image(icon_name=chip_icon(name, block), pixel_size=14))
             content.append(Gtk.Label(label=name, max_width_chars=22, ellipsize=3))
-            content.append(Gtk.Image(icon_name='window-close-symbolic', pixel_size=12))
-            btn = Gtk.Button(child=content, css_classes=['pill', 'caption'],
-                             tooltip_text=(block.get('uri') or block.get('text', ''))[:600])
+            content.append(Gtk.Image(icon_name='window-close-symbolic', pixel_size=12,
+                                     css_classes=['chip-close']))
+            tip = 'Image' if block.get('type') == 'image' else (block.get('uri') or block.get('text', ''))[:600]
+            btn = Gtk.Button(child=content, css_classes=['chip', 'flat'], focus_on_click=False,
+                             tooltip_text=tip + '\n\nClick to remove')
             btn.connect('clicked', self.remove_item, (name, block))
             self.chips.append(btn)
         if added:

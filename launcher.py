@@ -14,45 +14,129 @@ from desktop import Desktop
 from palette import Palette, ACTIONS, SEARCH, HERMES_COMMANDS
 
 CSS = """
-.composer { padding: 12px 14px; }
+/* Composer */
+.composer { padding: 10px 12px 10px 10px; }
 .composer textview, .composer text { background: transparent; }
 .composer textview, .hint { font-size: 1.12em; }
-.thread { padding: 18px; }
-.question { background: color-mix(in srgb, var(--accent-bg-color) 13%, transparent); padding: 9px 13px; border-radius: 16px; }
-.permission { padding: 12px 18px; }
+.hint .keycap { font-size: 0.78em; }
+.divider { opacity: 0.55; }
+.send { min-width: 36px; min-height: 36px; padding: 0;
+        transition: background-color 160ms ease-out, color 160ms ease-out, opacity 160ms ease-out; }
+.send:disabled { opacity: 0.45; }
+.send.busy { background-color: color-mix(in srgb, var(--error-color) 16%, transparent); color: var(--error-color); }
+.send.busy:hover { background-color: color-mix(in srgb, var(--error-color) 24%, transparent); }
+
+/* Thread */
+.thread { padding: 16px 18px 14px 18px; }
+.question { background: var(--accent-bg-color); color: var(--accent-fg-color);
+            padding: 8px 13px; border-radius: 18px 18px 5px 18px; }
+.question-files { font-size: 0.85em; opacity: 0.8; }
+.answer { line-height: 1.35; }
+.answer-actions button { min-height: 24px; min-width: 24px; padding: 2px 8px; font-size: 0.85em; }
+.answer-actions button.done { color: var(--success-color); }
+.status { font-size: 0.92em; }
+.failure { color: var(--error-color); background: color-mix(in srgb, var(--error-color) 9%, transparent);
+           padding: 8px 12px; border-radius: 10px; }
+.tool { background: color-mix(in srgb, currentColor 5%, transparent); border-radius: 10px; padding: 0; }
+.tool title { padding: 6px 10px; border-radius: 10px; }
+.tool title:hover { background: color-mix(in srgb, currentColor 5%, transparent); }
+.tool .tool-body { padding: 2px 12px 10px 12px; font-size: 0.85em; }
+.tool .tool-state.completed { color: var(--success-color); }
+.tool .tool-state.failed { color: var(--error-color); }
+
+/* Permission card */
+.permission { margin: 0 12px 10px 12px; padding: 12px 14px; border-radius: 14px;
+              background: color-mix(in srgb, var(--warning-color) 10%, var(--window-bg-color));
+              box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning-color) 28%, transparent); }
+.permission .shield { color: var(--warning-color); }
+.code { background: color-mix(in srgb, currentColor 6%, transparent); border-radius: 8px; padding: 8px 10px; }
+
+/* Palette */
+.palette list { background: transparent; }
+.palette row { border-radius: 9px; margin: 1px 6px; transition: background-color 110ms ease-out; }
+.palette row:selected { background: color-mix(in srgb, var(--accent-bg-color) 16%, transparent); }
+.palette row:selected .row-icon { color: var(--accent-color); }
+.palette .row-icon { opacity: 0.8; }
+.palette .row-sub { font-size: 0.86em; }
+.keycap { font-size: 0.8em; font-weight: 600; padding: 1px 6px; border-radius: 6px;
+          background: color-mix(in srgb, currentColor 8%, transparent);
+          box-shadow: inset 0 -1px color-mix(in srgb, currentColor 14%, transparent); }
+.palette-footer { padding: 6px 16px 8px 16px; margin-top: 4px;
+                  border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent); font-size: 0.8em; }
+.note { padding: 2px 0; }
+
+/* Attachment chips */
+.chip { font-weight: normal; padding: 3px 6px 3px 9px; min-height: 26px; border-radius: 99px; font-size: 0.88em;
+        background: color-mix(in srgb, var(--accent-bg-color) 12%, transparent);
+        transition: background-color 130ms ease-out; }
+.chip:hover { background: color-mix(in srgb, var(--accent-bg-color) 20%, transparent); }
+.chip .chip-close { opacity: 0.55; transition: opacity 130ms ease-out, color 130ms ease-out; }
+.chip:hover .chip-close { opacity: 1; color: var(--error-color); }
+
+/* Motion */
 @keyframes float-in {
-    from { opacity: 0; transform: translateY(5px); }
-    to { opacity: 1; transform: translateY(0); }
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes bubble-in {
+    from { opacity: 0; transform: translate(10px, 6px) scale(0.96); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes drop-in {
+    from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+    to { opacity: 1; transform: none; }
 }
 @keyframes pop-in {
-    0% { opacity: 0; transform: scale(0.88); }
-    70% { opacity: 1; transform: scale(1.025); }
-    100% { transform: scale(1); }
+    0% { opacity: 0; transform: scale(0.85); }
+    65% { opacity: 1; transform: scale(1.04); }
+    100% { transform: none; }
 }
 @keyframes thinking {
-    0%, 60%, 100% { opacity: 0.42; transform: translateY(1px); }
-    30% { opacity: 1; transform: translateY(-2px); }
+    0%, 60%, 100% { opacity: 0.35; transform: translateY(1px) scale(0.85); }
+    30% { opacity: 1; transform: translateY(-2px) scale(1.1); }
+}
+@keyframes breathe {
+    from { opacity: 0.55; }
+    to { opacity: 1; }
 }
 @keyframes recording {
-    from { transform: scale(0.92); opacity: 0.75; }
-    to { transform: scale(1.08); opacity: 1; }
+    from { transform: scale(0.92); box-shadow: 0 0 0 0 color-mix(in srgb, var(--error-color) 45%, transparent); }
+    to { transform: scale(1.06); box-shadow: 0 0 0 7px transparent; }
 }
-.motion .arrive { animation: float-in 165ms ease-out; }
-.motion .pop { animation: pop-in 190ms ease-out; }
-.motion .send.suggested-action image { animation: pop-in 170ms ease-out; }
-.motion .star image { transition: transform 180ms ease-out; }
-.motion .star:hover image { transform: rotate(-14deg) scale(1.12); }
-.motion .star:active image { transform: scale(0.88); }
+@keyframes rise {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: none; }
+}
+.motion.opening { animation: drop-in 190ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+.motion .arrive { animation: float-in 200ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+.motion .question.arrive { animation: bubble-in 220ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+.motion .pop { animation: pop-in 210ms ease-out; }
+.motion .permission { animation: drop-in 200ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+.motion .send.suggested-action image, .motion .send.busy image { animation: pop-in 180ms ease-out; }
+.motion .send:active { transform: scale(0.92); }
+.motion .star image { transition: transform 220ms cubic-bezier(0.3, 1.4, 0.5, 1); }
+.motion .star:hover image { transform: rotate(-16deg) scale(1.15); }
+.motion .star:active image { transform: scale(0.85); }
 .star.recording { color: var(--error-color); }
-.motion .star.recording image { animation: recording 560ms ease-in-out infinite alternate; }
-.dot { border-radius: 50%; min-height: 4px; min-width: 4px; background-color: var(--accent-color); }
-.motion .dot { animation: thinking 1050ms ease-in-out infinite; }
-.motion .dot.second { animation-delay: 130ms; }
-.motion .dot.third { animation-delay: 260ms; }
+.motion .star.recording { animation: recording 700ms ease-out infinite; }
+.motion .status { animation: breathe 900ms ease-in-out infinite alternate; }
+.motion .stagger { animation: rise 180ms ease-out backwards; }
+.motion .stagger.d1 { animation-delay: 25ms; }
+.motion .stagger.d2 { animation-delay: 50ms; }
+.motion .stagger.d3 { animation-delay: 75ms; }
+.motion .stagger.d4 { animation-delay: 100ms; }
+.motion .stagger.d5 { animation-delay: 125ms; }
+.dot { border-radius: 50%; min-height: 5px; min-width: 5px; background-color: var(--accent-color); }
+.motion .dot { animation: thinking 1100ms ease-in-out infinite; }
+.motion .dot.second { animation-delay: 140ms; }
+.motion .dot.third { animation-delay: 280ms; }
 """
 VERTICAL = Gtk.Orientation.VERTICAL
 CENTER = Gtk.Align.CENTER
 END = Gtk.Align.END
+
+
+CODE = '<span font_family="monospace" background="#808080" bgalpha="16%">'
 
 
 def markup(text):
@@ -63,13 +147,13 @@ def markup(text):
         if i % 2:
             if "\n" in part:
                 part = part.split("\n", 1)[1]
-            blocks[i] = "<tt>" + escape(part.rstrip("\n")) + "</tt>"
+            blocks[i] = CODE + escape(part.rstrip("\n")) + "</span>"
         else:
             part = escape(part)
             part = re.sub(r"(?m)^#{1,6} (.+)$", r"<b>\1</b>", part)
             part = re.sub(r"(?m)^[-*] ", "• ", part)
             part = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", part)
-            blocks[i] = re.sub(r"`([^`\n]+)`", r"<tt>\1</tt>", part)
+            blocks[i] = re.sub(r"`([^`\n]+)`", CODE.replace("\\", "\\\\") + r"\1</span>", part)
     result = "".join(blocks)
     try:
         Pango.parse_markup(result, -1, "\x00")
@@ -86,6 +170,10 @@ def label(text="", *styles):
 def scroll(child, limit):
     return Gtk.ScrolledWindow(child=child, propagate_natural_height=True,
                               max_content_height=limit, hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+
+def keycap(text):
+    return Gtk.Label(label=text, css_classes=["keycap", "dim-label"], valign=CENTER)
 
 
 def tool_text(call):
@@ -204,20 +292,22 @@ class Launcher(Adw.Application, Desktop, Palette):
             self.root.remove_css_class("motion")
             if self.fade:
                 self.fade.skip()
-        self.reveal.set_transition_duration(145 if enabled else 0)
+        self.reveal.set_transition_duration(170 if enabled else 0)
 
     def animate_open(self, *_):
         if self.fade:
             self.fade.skip()
+        self.root.remove_css_class("opening")
         if not self.root.has_css_class("motion"):
             return
+        self.root.add_css_class("opening")
         target = Adw.PropertyAnimationTarget.new(self.root, "opacity")
-        self.fade = Adw.TimedAnimation.new(self.root, 0.3, 1.0, 135, target)
+        self.fade = Adw.TimedAnimation.new(self.root, 0.2, 1.0, 170, target)
         self.fade.set_easing(Adw.Easing.EASE_OUT_CUBIC)
         self.fade.play()
 
     def activity(self):
-        dots = Gtk.Box(spacing=3, valign=CENTER)
+        dots = Gtk.Box(spacing=4, valign=CENTER, margin_start=2)
         for name in ("first", "second", "third"):
             dots.append(Gtk.Box(css_classes=["dot", name]))
         return dots
@@ -232,7 +322,8 @@ class Launcher(Adw.Application, Desktop, Palette):
         width = min([640] + [m.width - 48 for m in sizes])
         self.limit = min([480] + [int(m.height * .5) for m in sizes])
         self.window = Adw.ApplicationWindow(application=self, title="Hermes Launcher",
-            default_width=width, default_height=1, resizable=False, hide_on_close=True)
+            default_width=width, resizable=False, hide_on_close=True,
+            width_request=width, height_request=-1)
         self.window.connect("notify::is-active", self.focus_changed)
         self.window.connect("hide", self.hidden)
         self.was_active = False
@@ -254,13 +345,14 @@ class Launcher(Adw.Application, Desktop, Palette):
         root.append(self.history)
         self.permissions = Gtk.Box(orientation=VERTICAL, spacing=10, css_classes=["permission"])
         root.append(self.permissions)
-        self.line = Gtk.Separator()
+        self.approvals = {}
+        self.line = Gtk.Separator(css_classes=["divider"])
         root.append(self.line)
         self.init_palette(root)
         self.update_motion()
         self.window.get_settings().connect("notify::gtk-enable-animations", self.update_motion)
         self.root.connect("map", self.animate_open)
-        bar = Gtk.Box(spacing=9, css_classes=["composer"])
+        bar = Gtk.Box(spacing=8, css_classes=["composer"])
         root.append(bar)
         self.mark = Gtk.Button(icon_name="star-new-symbolic", css_classes=["flat", "circular", "accent", "star"],
                           valign=CENTER, tooltip_text="Quick actions (/) · Hold Ctrl+Space to dictate")
@@ -280,14 +372,19 @@ class Launcher(Adw.Application, Desktop, Palette):
         overlay.set_child(entry_scroll)
         self.hint = Gtk.Label(xalign=0, can_target=False, css_classes=["hint", "dim-label"])
         overlay.add_overlay(self.hint)
+        self.slash = Gtk.Box(spacing=6, halign=END, valign=CENTER, can_target=False,
+                             css_classes=["hint", "dim-label"], margin_end=4)
+        self.slash.append(keycap("/"))
+        self.slash.append(Gtk.Label(label="actions", css_classes=["caption"]))
+        overlay.add_overlay(self.slash)
         bar.append(overlay)
-        self.button = Gtk.Button(valign=CENTER, css_classes=["circular", "send"], focus_on_click=False,
-                                 width_request=36, height_request=36)
+        self.button = Gtk.Button(valign=CENTER, css_classes=["circular", "send"], focus_on_click=False)
         self.button.connect("clicked", lambda *_: self.action())
         bar.append(self.button)
         self.reset()
 
     def hidden(self, *_):
+        self.root.remove_css_class("opening")
         self.pending_selection = False
         self.voice_end(True)
         self.was_active = False
@@ -328,13 +425,13 @@ class Launcher(Adw.Application, Desktop, Palette):
         while child := self.thread.get_first_child():
             self.thread.remove(child)
         self.history.hide()
-        self.line.hide()
         self.approvals = {}
         self.permissions.hide()
         self.tools = {}
         self.response = None
         self.busy = False
-        self.hint.set_label("Ask Hermes…")
+        self.update_divider()
+        self.hint.set_label("Ask Hermes anything…")
         self.buffer.set_text("")
         self.changed()
         self.editor.grab_focus()
@@ -343,13 +440,22 @@ class Launcher(Adw.Application, Desktop, Palette):
         self.refresh()
         empty = self.buffer.get_char_count() == 0
         self.hint.set_visible(empty)
+        self.slash.set_visible(empty and not self.busy and not self.history.get_visible())
         self.button.set_sensitive(self.busy or not empty)
         self.button.set_icon_name("media-playback-stop-symbolic" if self.busy else "go-up-symbolic")
         self.button.set_tooltip_text("Stop (Ctrl+.)" if self.busy else "Send (Enter)")
-        if empty and not self.busy:
+        if self.busy:
             self.button.remove_css_class("suggested-action")
+            self.button.add_css_class("busy")
+        elif empty:
+            self.button.remove_css_class("suggested-action")
+            self.button.remove_css_class("busy")
         else:
+            self.button.remove_css_class("busy")
             self.button.add_css_class("suggested-action")
+
+    def update_divider(self):
+        self.line.set_visible(self.history.get_visible() or bool(self.rows) or bool(self.approvals))
 
     def track_scroll(self, adj):
         self.follow = adj.get_upper() - adj.get_page_size() - adj.get_value() < 24
@@ -403,26 +509,66 @@ class Launcher(Adw.Application, Desktop, Palette):
         self.response = None
         self.tools = {}
         self.history.show()
-        self.line.show()
         self.sent_items = self.items[:]
         self.items.clear()
         self.draw_chips()
-        names = " · ".join(name for name, _ in self.sent_items)
-        q = label((names + "\n" if names else "") + text, "question")
-        q.add_css_class("arrive")
-        q.set_halign(END)
-        q.set_max_width_chars(48)
-        self.thread.append(q)
-        self.progress = Gtk.Box(spacing=8)
-        self.progress.append(self.activity())
-        self.status = Gtk.Label(label="Thinking…" if self.backend.session else "Connecting to Hermes…",
-                                css_classes=["dim-label"])
-        self.progress.append(self.status)
-        self.thread.append(self.progress)
+        self.thread.append(self.bubble(text, [name for name, _ in self.sent_items]))
+        self.start_progress("Thinking…" if self.backend.session else "Connecting to Hermes…")
+        self.update_divider()
         self.buffer.set_text("")
         self.hint.set_label("Ask a follow-up…")
         self.editor.grab_focus()
         self.backend.submit(text, [item for _, item in self.sent_items])
+
+    def bubble(self, text, names=()):
+        box = Gtk.Box(orientation=VERTICAL, spacing=3, halign=END, css_classes=["question", "arrive"])
+        if names:
+            files = Gtk.Box(spacing=5, css_classes=["question-files"])
+            files.append(Gtk.Image(icon_name="mail-attachment-symbolic", pixel_size=12))
+            files.append(Gtk.Label(label=" · ".join(names), ellipsize=Pango.EllipsizeMode.END,
+                                   max_width_chars=44, xalign=0))
+            box.append(files)
+        message = label(text)
+        message.set_max_width_chars(48)
+        box.append(message)
+        return box
+
+    def start_progress(self, text):
+        self.progress = Gtk.Box(spacing=10, css_classes=["arrive"])
+        self.progress.append(self.activity())
+        self.status = Gtk.Label(label=text, css_classes=["dim-label", "status"])
+        self.progress.append(self.status)
+        self.thread.append(self.progress)
+
+    def answer_actions(self):
+        if not self.last_answer.strip():
+            return
+        text = self.last_answer
+        bar = Gtk.Box(spacing=4, css_classes=["answer-actions", "arrive"])
+        copy = Gtk.Button(css_classes=["flat"], tooltip_text="Copy answer", focus_on_click=False)
+        content = Gtk.Box(spacing=6)
+        icon = Gtk.Image(icon_name="edit-copy-symbolic", pixel_size=14)
+        caption = Gtk.Label(label="Copy")
+        content.append(icon)
+        content.append(caption)
+        copy.set_child(content)
+
+        def restore():
+            icon.set_from_icon_name("edit-copy-symbolic")
+            caption.set_label("Copy")
+            copy.remove_css_class("done")
+            return False
+
+        def copied(*_):
+            self.window.get_clipboard().set(text)
+            icon.set_from_icon_name("object-select-symbolic")
+            caption.set_label("Copied")
+            copy.add_css_class("done")
+            GLib.timeout_add(1400, restore)
+            self.editor.grab_focus()
+        copy.connect("clicked", copied)
+        bar.append(copy)
+        self.thread.append(bar)
 
     def add(self, child):
         self.thread.insert_child_after(child, self.progress.get_prev_sibling())
@@ -439,25 +585,22 @@ class Launcher(Adw.Application, Desktop, Palette):
             self.render_answer()
         if kind == "replay":
             role, text = value
-            message = label()
             if role == "user_message_chunk":
-                message.set_label(text)
-                message.add_css_class("question")
-                message.set_halign(END)
-                message.set_max_width_chars(48)
+                message = self.bubble(text)
             else:
+                message = label("", "answer")
                 message.set_markup(markup(text))
                 self.last_answer = text
             self.add(message)
         elif kind == "offline":
-            self.thread.append(label(value, "dim-label"))
+            self.thread.append(label(value, "dim-label", "arrive"))
             self.hint.set_label("Start a new conversation…")
         elif kind == "ready":
             self.status.set_label("Thinking…")
             self.hint.set_tooltip_text(value)
         elif kind == "text" and value:
             if self.response is None:
-                self.response = label("", "arrive")
+                self.response = label("", "answer", "arrive")
                 self.answer = ""
                 self.add(self.response)
             self.answer += value
@@ -479,8 +622,10 @@ class Launcher(Adw.Application, Desktop, Palette):
             self.show_permission()
             self.thread.remove(self.progress)
             self.sessions = None
+            if kind == "done":
+                self.answer_actions()
             if value:
-                self.thread.append(label(value, "error" if kind == "error" else "dim-label"))
+                self.thread.append(label(value, "failure" if kind == "error" else "dim-label", "arrive"))
             if kind == "error":
                 self.hint.set_label("Start a new conversation…")
             if kind == "error" and not self.buffer.get_char_count():
@@ -493,17 +638,28 @@ class Launcher(Adw.Application, Desktop, Palette):
     def update_tool(self, call):
         ident = call["toolCallId"]
         if ident not in self.tools:
-            title = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=46,
+            head = Gtk.Box(spacing=8)
+            state = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=180,
+                              css_classes=["tool-state"], valign=CENTER)
+            state.add_named(Adw.Spinner(width_request=14, height_request=14), "in_progress")
+            for name, icon in [("completed", "object-select-symbolic"), ("failed", "dialog-error-symbolic"),
+                               ("pending", "document-open-recent-symbolic")]:
+                state.add_named(Gtk.Image(icon_name=icon, pixel_size=14), name)
+            title = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=46, xalign=0,
                               css_classes=["dim-label"])
-            body = label("", "monospace", "caption")
-            self.add(Gtk.Expander(label_widget=title, child=body, css_classes=["arrive"]))
-            self.tools[ident] = (title, body, {})
+            head.append(state)
+            head.append(title)
+            body = label("", "monospace", "tool-body")
+            self.add(Gtk.Expander(label_widget=head, child=body, css_classes=["tool", "arrive"]))
+            self.tools[ident] = (title, body, {}, state)
             self.response = None
-        title, body, data = self.tools[ident]
+        title, body, data, state = self.tools[ident]
         data.update({k: v for k, v in call.items() if v is not None})
         status = data.get("status", "in_progress")
-        symbol = {"completed": "✓", "failed": "×", "pending": "○"}.get(status, "⋯")
-        title.set_text(symbol + "  " + data.get("title", "Tool"))
+        state.set_visible_child_name(status if status in ("completed", "failed", "pending") else "in_progress")
+        for name in ("completed", "failed"):
+            (state.add_css_class if status == name else state.remove_css_class)(name)
+        title.set_text(data.get("title", "Tool"))
         title.set_tooltip_text(data.get("title", "Tool") + " · " + status.replace("_", " "))
         body.set_text(tool_text(data) or data.get("title", ""))
         if status in ("pending", "in_progress"):
@@ -514,15 +670,30 @@ class Launcher(Adw.Application, Desktop, Palette):
             self.permissions.remove(child)
         self.permissions.set_visible(bool(self.approvals))
         self.history.set_max_content_height(self.limit // 2 if self.approvals else self.limit)
+        self.update_divider()
         if not self.approvals:
             return
         ident, call = next(iter(self.approvals.items()))
-        self.permissions.append(Gtk.Label(label="Allow this action?", xalign=0, css_classes=["heading"]))
+        head = Gtk.Box(spacing=10)
+        head.append(Gtk.Image(icon_name="security-high-symbolic", pixel_size=18, css_classes=["shield"],
+                              valign=CENTER))
+        titles = Gtk.Box(orientation=VERTICAL, valign=CENTER)
+        titles.append(Gtk.Label(label="Hermes wants to run an action", xalign=0, css_classes=["heading"]))
+        name = call.get("title")
+        if name:
+            titles.append(Gtk.Label(label=name, xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                                    css_classes=["caption", "dim-label"]))
+        head.append(titles)
+        if len(self.approvals) > 1:
+            head.append(Gtk.Label(label=f"1 of {len(self.approvals)}", hexpand=True, halign=END,
+                                  css_classes=["caption", "dim-label"]))
+        self.permissions.append(head)
         details = tool_text(call) or call.get("title", "Tool request")
-        self.permissions.append(scroll(label(details, "monospace"), 120))
-        buttons = Gtk.Box(halign=END, spacing=8, css_classes=["arrive"])
-        for allow, name in [(False, "Deny"), (True, "Allow once")]:
-            btn = Gtk.Button(label=name)
+        code = label(details, "monospace", "caption")
+        self.permissions.append(Gtk.Frame(child=scroll(code, 120), css_classes=["code", "flat"]))
+        buttons = Gtk.Box(halign=END, spacing=8)
+        for allow, text, style in [(False, "Deny", "flat"), (True, "Allow once", "suggested-action")]:
+            btn = Gtk.Button(label=text, css_classes=[style])
             btn.connect("clicked", self.decide, ident, allow)
             buttons.append(btn)
         self.permissions.append(buttons)

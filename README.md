@@ -37,7 +37,11 @@ The installer adds the two capture shortcuts when the toggle uses the Shift+Supe
 
 ## Everyday use
 
-Click the star or type `/` to see the available actions and shortcuts. The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. Use Up, Down and Enter to select a result. Type an ordinary prompt to ask Hermes.
+Click the star or type `/` to see the available actions. Each row shows its command and keyboard shortcut. Use Up, Down and Enter to select a result. Type an ordinary prompt to ask Hermes.
+
+While Hermes works, the send button becomes a red stop button. Each tool call appears as a card with a spinner that changes to a check mark or a cross. Expand the card to see its output. When an answer is finished, click **Copy** below it to copy that answer.
+
+The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. This turns off all launcher motion, including the opening transition, message entrances and the thinking indicator.
 
 | Shortcut or action | What happens |
 | --- | --- |
@@ -63,7 +67,7 @@ Click the star or type `/` to see the available actions and shortcuts. The launc
 
 - Attachments are sent with the prompt. Review the chips first. Up to eight items are allowed. Text files use ACP resource links. PDFs and files over 512 KiB are passed as paths for Hermes tools. PNG, JPEG, GIF and WebP images up to 4 MiB use ACP image input. Image interpretation depends on the configured model. The launcher does not change DeepSeek or route images to a second provider. GNOME may retain screenshots in Pictures.
 - The extension sees window focus and checks the target and clipboard before simulating Ctrl+V. Check the destination and selection before confirming. A paste may insert at the caret if a selection was lost. It replaces the clipboard, sends no Enter and declines common terminal and password-manager windows. Use `/copy` for manual paste.
-- Hidden requests continue. Notifications contain a status only. Hermes may time out a pending permission prompt. Only actions that Hermes submits for approval show a prompt. Stopping cannot undo completed work.
+- Hidden requests continue. Notifications contain a status only. Hermes may time out a pending permission prompt. Only actions that Hermes submits for approval show a prompt. It appears as a highlighted card above the input with the tool name and details. Choose **Allow once** or **Deny**. Stopping cannot undo completed work.
 - Search lists up to 500 recent ACP sessions, with 40 matching results shown at once. Restoring one reuses the saved working directory and session context. The launcher has no separate conversation database.
 
 ## Checks and removal
