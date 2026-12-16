@@ -6,13 +6,37 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 
-from answers import Answers, markup, tool_text
+from answers import VISUAL_HINT, Answers, markup, tool_text
 from backend import Hermes
+import companion
 from shortcuts import CAPTURES
 from desktop import Desktop
-from palette import Palette, ACTIONS, SEARCH, HERMES_COMMANDS
+from palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS
 
 CSS = """
+/* Start view */
+.handle { padding: 7px; }
+.grip { background: alpha(currentColor, .18); border-radius: 2px; }
+.handle:hover .grip { background: var(--accent-color); }
+.pin:checked { color: var(--accent-color); background: alpha(var(--accent-color), .14); }
+.starters { padding: 0 22px 17px; }
+.starters button { font-size: .93em; font-weight: 400; border-radius: 12px;
+    background: alpha(var(--accent-color), .075); color: var(--accent-color); padding: 5px 12px; }
+.starters button:hover { background: alpha(var(--accent-color), .16); }
+.visual { padding: 12px; border-radius: 12px; background: alpha(currentColor, .045); }
+.visual .cell { padding: 7px 9px; border-bottom: 1px solid alpha(currentColor, .09); }
+.visual .node { background: alpha(var(--accent-color), .14); color: var(--accent-color);
+    min-width: 26px; min-height: 26px; border-radius: 13px; font-weight: 600; }
+.visual progressbar trough, .visual progressbar progress { min-height: 8px; border-radius: 5px; }
+
+.starting .composer { padding: 9px 18px 17px 16px; }
+.starting .composer:focus-within { box-shadow: none; }
+.starting .composer textview, .starting .hint { font-size: 1.05em; }
+.shortcuts { padding: 5px 14px 7px; background: alpha(currentColor, .025);
+             box-shadow: inset 0 1px alpha(currentColor, .07); }
+.shortcuts button { padding: 4px 8px; min-height: 23px; font-size: .92em;
+                    font-weight: 400; color: alpha(currentColor, .72); }
+.shortcuts button:hover, .shortcuts button:focus-visible { color: var(--accent-color); }
 /* Composer */
 .composer { padding: 10px 12px 10px 10px; }
 .composer:focus-within { box-shadow: inset 0 2px color-mix(in srgb, var(--accent-color) 40%, transparent); }
@@ -52,7 +76,8 @@ CSS = """
 .permission { margin: 0 12px 10px 12px; padding: 12px 14px; border-radius: 14px;
               background: color-mix(in srgb, var(--warning-color) 10%, var(--window-bg-color));
               box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning-color) 28%, transparent); }
-.permission .shield { color: var(--warning-color); }
+.permission button.allow { background: #e0a020; color: #1f1d24; }
+.permission button.allow:hover { background: #efb443; }
 .code { background: color-mix(in srgb, currentColor 6%, transparent); border-radius: 8px; padding: 8px 10px; }
 
 /* Palette */
@@ -96,18 +121,6 @@ CSS = """
     65% { opacity: 1; transform: scale(1.04); }
     100% { transform: none; }
 }
-@keyframes thinking {
-    0%, 60%, 100% { opacity: 0.35; transform: translateY(1px) scale(0.85); }
-    30% { opacity: 1; transform: translateY(-2px) scale(1.1); }
-}
-@keyframes breathe {
-    from { opacity: 0.55; }
-    to { opacity: 1; }
-}
-@keyframes recording {
-    from { transform: scale(0.92); box-shadow: 0 0 0 0 color-mix(in srgb, var(--error-color) 45%, transparent); }
-    to { transform: scale(1.06); box-shadow: 0 0 0 7px transparent; }
-}
 @keyframes rise {
     from { opacity: 0; transform: translateY(4px); }
     to { opacity: 1; transform: none; }
@@ -119,22 +132,12 @@ CSS = """
 .motion .permission { animation: drop-in 200ms cubic-bezier(0.2, 0.9, 0.3, 1); }
 .motion .send.suggested-action image, .motion .send.busy image { animation: pop-in 180ms ease-out; }
 .motion .send:active { transform: scale(0.92); }
-.motion .star image { transition: transform 220ms cubic-bezier(0.3, 1.4, 0.5, 1); }
-.motion .star:hover image { transform: rotate(-16deg) scale(1.15); }
-.motion .star:active image { transform: scale(0.85); }
-.star.recording { color: var(--error-color); }
-.motion .star.recording { animation: recording 700ms ease-out infinite; }
-.motion .status { animation: breathe 900ms ease-in-out infinite alternate; }
 .motion .stagger { animation: rise 180ms ease-out backwards; }
 .motion .stagger.d1 { animation-delay: 25ms; }
 .motion .stagger.d2 { animation-delay: 50ms; }
 .motion .stagger.d3 { animation-delay: 75ms; }
 .motion .stagger.d4 { animation-delay: 100ms; }
 .motion .stagger.d5 { animation-delay: 125ms; }
-.dot { border-radius: 50%; min-height: 5px; min-width: 5px; background-color: var(--accent-color); }
-.motion .dot { animation: thinking 1100ms ease-in-out infinite; }
-.motion .dot.second { animation-delay: 140ms; }
-.motion .dot.third { animation-delay: 280ms; }
 """
 VERTICAL = Gtk.Orientation.VERTICAL
 CENTER = Gtk.Align.CENTER
@@ -242,7 +245,35 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             return
         self.present_launcher()
 
+    def draw_pip(self, *_):
+        state = self.window.pip_state
+        label = companion.LABELS[state]
+        self.mark.set_child(companion.Pip(state))
+        self.mark.set_tooltip_text(label + " · Quick actions (/) · Hold Ctrl+Space to dictate")
+        self.mark.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
+                                  [label, "Quick actions (/) · Hold Ctrl+Space to dictate"])
+
+    def update_pip(self):
+        state = companion.status(self.approvals, self.failed, self.recording, self.busy,
+                                 self.caught, self.answer_ready, self.backend.unavailable)
+        if state != self.window.pip_state:
+            self.window.pip_state = state
+
+    def catch_context(self, state=None):
+        if self.catch_timer:
+            GLib.source_remove(self.catch_timer)
+        self.caught = state
+        self.catch_timer = GLib.timeout_add(1500, self.release_context) if state else None
+        self.update_pip()
+
+    def release_context(self):
+        self.catch_timer = self.caught = None
+        self.update_pip()
+        return False
+
     def present_launcher(self):
+        self.answer_ready = False
+        self.update_pip()
         self.withdraw_notification('hermes-turn')
         self.window.present()
         self.editor.grab_focus()
@@ -272,25 +303,20 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.fade.set_easing(Adw.Easing.EASE_OUT_CUBIC)
         self.fade.play()
 
-    def activity(self):
-        dots = Gtk.Box(spacing=4, valign=CENTER, margin_start=2)
-        for name in ("first", "second", "third"):
-            dots.append(Gtk.Box(css_classes=["dot", name]))
-        return dots
-
     def build(self):
         display = Gdk.Display.get_default()
         css = Gtk.CssProvider()
-        css.load_from_string(CSS)
+        css.load_from_string(CSS + companion.CSS)
+        Gtk.IconTheme.get_for_display(display).add_search_path(str(companion.ICONS))
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         monitors = display.get_monitors()
         sizes = [m.get_geometry() for m in monitors]
-        width = min([640] + [m.width - 48 for m in sizes])
+        width = min([730] + [m.width - 48 for m in sizes])
         self.limit = min([480] + [int(m.height * .5) for m in sizes])
         self.room = min([1080] + [m.height for m in sizes]) - 96
         self.expanded = False
         self.resize_animation = None
-        self.window = Adw.ApplicationWindow(application=self, title="Hermes Launcher",
+        self.window = companion.LauncherWindow(application=self, title="Hermes Launcher",
             default_width=width, resizable=False, hide_on_close=True,
             width_request=width, height_request=-1)
         self.window.connect("notify::is-active", self.focus_changed)
@@ -305,6 +331,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.root = root
         self.fade = None
         self.window.set_content(root)
+        grip = Gtk.Box(width_request=40, height_request=3, halign=CENTER, css_classes=["grip"])
+        root.append(Gtk.WindowHandle(child=grip, css_classes=["handle"],
+                                     tooltip_text="Drag to move · Pin to keep in place"))
         self.thread = Gtk.Box(orientation=VERTICAL, spacing=14, css_classes=["thread"])
         self.history = scroll(self.thread, self.limit)
         self.adj = self.history.get_vadjustment()
@@ -340,14 +369,12 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.root.connect("map", self.animate_open)
         bar = Gtk.Box(spacing=8, css_classes=["composer"])
         root.append(bar)
-        self.mark = Gtk.Button(icon_name="star-new-symbolic", css_classes=["flat", "circular", "accent", "star"],
-                          valign=CENTER, tooltip_text="Quick actions (/) · Hold Ctrl+Space to dictate")
+        self.mark = Gtk.Button(css_classes=["flat", "circular"], valign=CENTER)
+        self.caught = self.catch_timer = None
+        self.window.connect("notify::pip-state", self.draw_pip)
+        self.draw_pip()
         self.mark.connect("clicked", lambda *_: self.toggle_menu())
         bar.append(self.mark)
-        self.pin_icon = Gtk.Button(icon_name="view-pin-symbolic", css_classes=["flat", "circular"],
-                                   visible=False, valign=CENTER, tooltip_text="Unpin (Ctrl+P)")
-        self.pin_icon.connect("clicked", lambda *_: self.pin())
-        bar.append(self.pin_icon)
         self.editor = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
                                    top_margin=5, bottom_margin=5)
         self.buffer = self.editor.get_buffer()
@@ -356,7 +383,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         entry_scroll = scroll(self.editor, 110)
         entry_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         overlay.set_child(entry_scroll)
-        self.hint = Gtk.Label(xalign=0, can_target=False, css_classes=["hint", "dim-label"])
+        self.hint = Gtk.Label(xalign=0, can_target=False, ellipsize=Pango.EllipsizeMode.END, css_classes=["hint", "dim-label"])
         overlay.add_overlay(self.hint)
         self.slash = Gtk.Box(spacing=6, halign=END, valign=CENTER, can_target=False,
                              css_classes=["hint", "dim-label"], margin_end=4)
@@ -366,8 +393,60 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         bar.append(overlay)
         self.button = Gtk.Button(valign=CENTER, css_classes=["circular", "send"], focus_on_click=False)
         self.button.connect("clicked", lambda *_: self.action())
+        self.pin_icon = Gtk.ToggleButton(icon_name="view-pin-symbolic", valign=CENTER,
+                                         css_classes=["flat", "circular", "pin"],
+                                         tooltip_text="Pin window (Ctrl+P)")
+        self.pin_icon.connect("toggled", lambda button: self.set_pinned(button.get_active()))
+        bar.append(self.pin_icon)
         bar.append(self.button)
+        self.starters = Adw.WrapBox(child_spacing=8, line_spacing=6, css_classes=["starters"])
+        for title, prompt in (
+            ("Explain a concept", "Explain in plain language, with an example: "),
+            ("Compare options", "Compare these options in a table and recommend one: "),
+            ("Plan a task", "Show me the steps to "),
+        ):
+            button = Gtk.Button(label=title, css_classes=["flat"], tooltip_text=prompt.strip())
+            button.connect("clicked", lambda _, draft=prompt: self.fill(draft))
+            self.starters.append(button)
+        root.append(self.starters)
+        self.build_shortcuts()
+        root.append(self.shortcuts)
+        self.reveal.connect("notify::reveal-child", self.update_welcome)
         self.reset()
+        for widget in (self.history, self.chips, self.mic):
+            widget.connect("notify::visible", self.update_welcome)
+
+    def build_shortcuts(self):
+        def shortcut(action, title):
+            content = Gtk.Box(spacing=7)
+            content.append(Gtk.Image(icon_name=ICONS[action]))
+            content.append(Gtk.Label(label=title))
+            button = Gtk.Button(child=content, css_classes=["flat"], tooltip_text=ACTIONS[action])
+            button.connect("clicked", lambda *_: self.run_action(action))
+            return button
+
+        self.shortcuts = Gtk.Box(spacing=2, css_classes=["shortcuts"])
+        actions = Adw.WrapBox(child_spacing=2, hexpand=True)
+        for action, title in (("attach", "Attach"), ("clipboard", "Clipboard"),
+                              ("screen", "Screenshot")):
+            actions.append(shortcut(action, title))
+        self.shortcuts.append(actions)
+        self.recent = shortcut("history", "Recent chats")
+        self.recent.set_tooltip_text("Resume a conversation (Ctrl+H)")
+        self.recent.set_valign(CENTER)
+        self.shortcuts.append(self.recent)
+
+    def update_welcome(self, *_):
+        start = not (self.history.get_visible() or self.reveal.get_reveal_child()
+                     or self.busy or self.recording or self.items)
+        self.shortcuts.set_visible(start)
+        self.starters.set_visible(start and not self.buffer.get_char_count())
+        self.slash.set_visible(not start and not self.buffer.get_char_count()
+                               and not self.busy and not self.history.get_visible())
+        if start:
+            self.root.add_css_class("starting")
+        else:
+            self.root.remove_css_class("starting")
 
     def hidden(self, *_):
         self.root.remove_css_class("opening")
@@ -467,20 +546,22 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         while child := self.thread.get_first_child():
             self.thread.remove(child)
         self.approvals = {}
+        self.failed = self.answer_ready = False
+        self.catch_context()
         self.permissions.hide()
         self.tools = {}
         self.response = None
         self.update_divider()
-        self.hint.set_label("Ask Hermes anything…")
+        self.hint.set_label("Ask Hermes a question or describe a task…")
         self.buffer.set_text("")
         self.changed()
         self.editor.grab_focus()
 
     def changed(self, *_):
         self.refresh()
+        self.update_welcome()
         empty = self.buffer.get_char_count() == 0
         self.hint.set_visible(empty)
-        self.slash.set_visible(empty and not self.busy and not self.history.get_visible())
         self.button.set_sensitive(self.busy or not empty)
         self.button.set_icon_name("media-playback-stop-symbolic" if self.busy else "go-up-symbolic")
         self.button.set_tooltip_text("Stop (Ctrl+.)" if self.busy else "Send (Enter)")
@@ -516,6 +597,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
 
     def stop(self):
         if self.busy:
+            self.failed = True
             self.status.set_label("Stopping…")
             self.approvals.clear()
             self.show_permission()
@@ -574,7 +656,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.buffer.set_text("")
         self.hint.set_label("Ask a follow-up…")
         self.editor.grab_focus()
-        self.backend.submit(text, [item for _, item in self.sent_items])
+        prompt = text
+        if not text.startswith("/") and self.get_setting("visuals"):
+            prompt += VISUAL_HINT
+        self.backend.submit(prompt, [item for _, item in self.sent_items])
 
     def bubble(self, text, names=()):
         box = Gtk.Box(orientation=VERTICAL, spacing=3, halign=END, css_classes=["question", "arrive"])
@@ -591,7 +676,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
 
     def start_progress(self, text):
         self.progress = Gtk.Box(spacing=10, css_classes=["arrive"])
-        self.progress.append(self.activity())
+        self.failed = self.answer_ready = False
+        self.catch_context()
         self.status = Gtk.Label(label=text, css_classes=["dim-label", "status"])
         self.progress.append(self.status)
         self.thread.append(self.progress)
@@ -671,22 +757,25 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
     def render_answer(self):
         self.frame = None
         if self.response is not None:
-            self.response.render(self.answer)
+            self.response.render(self.answer, streaming=True)
         return False
 
     def event(self, kind, value):
         if kind != "text" and self.frame is not None:
             GLib.source_remove(self.frame)
             self.render_answer()
+        if kind in ("tool", "done", "error") and self.response is not None:
+            self.response.render(self.answer)
         if kind == "replay":
             role, text = value
             if role == "user_message_chunk":
-                message = self.bubble(text)
+                message = self.bubble(text.removesuffix(VISUAL_HINT))
             else:
                 message = self.answer_view(text)
                 self.last_answer = text
             self.add(message)
         elif kind == "offline":
+            self.update_pip()
             self.thread.append(label(value, "dim-label", "arrive"))
             self.hint.set_label("Start a new conversation…")
         elif kind == "ready":
@@ -703,17 +792,26 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
                 self.frame = GLib.timeout_add(40, self.render_answer)
             self.status.set_label("Writing…")
         elif kind == "tool":
+            if value.get("status") == "failed":
+                self.failed = True
+                self.update_pip()
             self.update_tool(value)
         elif kind == "approval":
             ident, call = value
-            self.inform("Hermes needs your approval")
             self.approvals[ident] = call
             self.show_permission()
+            self.inform("Hermes needs your approval", self.window.pip_state)
         elif kind in ("done", "error"):
-            self.inform("Hermes encountered an error" if kind == "error" else "Hermes finished")
+            if kind == "error" or value == "Stopped.":
+                self.failed = self.failed or not self.backend.unavailable
+            self.answer_ready = kind == "done" and not self.failed and not self.window.get_visible()
             self.busy = False
             self.approvals.clear()
             self.show_permission()
+            title = "Hermes encountered an error" if kind == "error" else "Hermes finished"
+            if self.failed and kind == "done":
+                title = "Hermes stopped" if value == "Stopped." else "A Hermes tool failed"
+            self.inform(title, "oops" if self.failed else "asleep" if kind == "error" else "done")
             self.thread.remove(self.progress)
             self.sessions = None
             if value:
@@ -726,6 +824,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             self.changed()
 
     def show_permission(self):
+        self.update_pip()
         while child := self.permissions.get_first_child():
             self.permissions.remove(child)
         self.permissions.set_visible(bool(self.approvals))
@@ -735,8 +834,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             return
         ident, call = next(iter(self.approvals.items()))
         head = Gtk.Box(spacing=10)
-        head.append(Gtk.Image(icon_name="security-high-symbolic", pixel_size=18, css_classes=["shield"],
-                              valign=CENTER))
+        head.append(companion.Pip("attention"))
         titles = Gtk.Box(orientation=VERTICAL, valign=CENTER)
         titles.append(Gtk.Label(label="Hermes wants to run an action", xalign=0, css_classes=["heading"]))
         name = call.get("title")
@@ -752,7 +850,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         code = label(details, "monospace", "caption")
         self.permissions.append(Gtk.Frame(child=scroll(code, 120), css_classes=["code", "flat"]))
         buttons = Gtk.Box(halign=END, spacing=8)
-        for allow, text, style in [(False, "Deny", "flat"), (True, "Allow once", "suggested-action")]:
+        for allow, text, style in [(False, "Deny", "flat"), (True, "Allow once", "allow")]:
             btn = Gtk.Button(label=text, css_classes=[style])
             btn.connect("clicked", self.decide, ident, allow)
             buttons.append(btn)

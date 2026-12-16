@@ -15,6 +15,7 @@ class Hermes:
         self.event = event
         self.command = command
         self.hermes = shutil.which("hermes") or str(Path.home() / ".local/bin/hermes")
+        self.unavailable = not (command or os.access(self.hermes, os.X_OK))
         self.process = self.session = self.pending = None
         self.serial = 0
         self.permissions = {}
@@ -24,10 +25,12 @@ class Hermes:
         env = os.environ.copy()
         for key in ("HERMES_YOLO", "G_APPLICATION_ID", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN"):
             env.pop(key, None)
+        self.unavailable = True
         self.process = subprocess.Popen(
             self.command or [self.hermes, "acp"], cwd=Path.home(), env=env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True
         )
+        self.unavailable = False
         outgoing = self.outgoing = queue.SimpleQueue()
         proc = self.process
 
@@ -191,6 +194,8 @@ class Hermes:
         GLib.timeout_add_seconds(5, self.timeout, self.serial)
 
     def disconnected(self, proc):
+        if proc is self.process:
+            self.unavailable = True
         if proc is self.process and not self.pending:
             self.close()
             self.event("offline", "Hermes disconnected. Your next message starts a new session.")

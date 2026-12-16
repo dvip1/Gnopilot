@@ -1,9 +1,13 @@
 """Selectable, streaming Markdown replies and compact tool activity."""
 import difflib
+import os
+from pathlib import Path
+from urllib.parse import unquote
 import re
+import xml.etree.ElementTree as ET
 from itertools import groupby
 
-from gi.repository import Adw, Gtk, GLib, Pango
+from gi.repository import Adw, Gtk, GLib, Pango, Gio
 
 VERTICAL = Gtk.Orientation.VERTICAL
 CODE = '<span font_family="monospace" background="#808080" bgalpha="16%">'
@@ -11,7 +15,10 @@ FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 INLINE = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+)\*\*")
 
 
-def blocks(text):
+PENDING = object()
+
+
+def blocks(text, streaming=False):
     """Yield (language or None for prose, content), including an open streaming fence."""
     lines = []
     fence = None
@@ -34,7 +41,7 @@ def blocks(text):
             lines.append(line)
     tail = "\n".join(lines)
     if fence:
-        yield language, tail
+        yield PENDING if streaming and language == "hermes-html" else language, tail
     elif tail.strip("\n"):
         yield None, tail.strip("\n")
 
@@ -68,6 +75,86 @@ def selectable(*styles):
                      css_classes=list(styles))
 
 
+VISUAL_HINT = """
+
+[Hermes GUI formatting preference, unless the user requests otherwise: Keep simple replies short. For comparisons, numeric charts or procedures, include a fenced ```hermes-html block with one plain element: <table><tr><th>Label</th><th>Value</th></tr><tr><td>A</td><td>12</td></tr></table>, or <ol><li>First step</li><li>Next step</li></ol>. For bars use <table data-view="bars"> with two columns, units in the header and nonnegative numbers only in column two. Use real data only. Text only in cells, escape ampersands, no styles or scripts. Max 20 rows and 6 columns.]"""
+
+
+def visual_data(body):
+    """Decode a small inert HTML subset. No browser, resource loading or markup in cells."""
+    if len(body) > 16000 or "<!" in body or "<?" in body:
+        return None
+    try:
+        root = ET.fromstring(body)
+    except (ET.ParseError, ValueError):
+        return None
+
+    def container(node):
+        return not (node.text or "").strip() and not any((c.tail or "").strip() for c in node)
+
+    def leaf(node, tag):
+        return node.tag == tag and not node.attrib and not len(node) and bool((node.text or "").strip())
+
+    if not container(root) or not 1 <= len(root) <= 20:
+        return None
+    if root.tag == "ol" and not root.attrib and all(leaf(c, "li") for c in root):
+        return "steps", [[c.text.strip()] for c in root]
+    if root.tag != "table" or root.attrib not in ({}, {"data-view": "bars"}):
+        return None
+    if len(root) < 2 or not 1 <= len(root[0]) <= 6:
+        return None
+    rows = []
+    for i, row in enumerate(root):
+        if row.tag != "tr" or row.attrib or not container(row) or len(row) != len(root[0]):
+            return None
+        if not all(leaf(cell, "td" if i else "th") for cell in row):
+            return None
+        rows.append([cell.text.strip() for cell in row])
+    if root.attrib:
+        if len(rows[0]) != 2 or not all(re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,12})?", r[1])
+                                        for r in rows[1:]):
+            return None
+        return "bars", rows
+    return "table", rows
+
+
+class Visual(Gtk.Box):
+    def __init__(self, kind, rows):
+        super().__init__(orientation=VERTICAL, spacing=8, css_classes=["visual"])
+        grid = Gtk.Grid(row_spacing=8 if kind == "steps" else 0, column_spacing=6)
+        if kind == "table":
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                        vscrollbar_policy=Gtk.PolicyType.NEVER, child=grid)
+            self.append(scroll)
+        else:
+            self.append(grid)
+        if kind == "bars":
+            peak = max(float(row[1]) for row in rows[1:]) or 1
+        for i, row in enumerate(rows):
+            if kind == "steps":
+                grid.attach(Gtk.Label(label=str(i+1), valign=Gtk.Align.START, css_classes=["node"]), 0, i, 1, 1)
+            elif kind == "bars" and i:
+                grid.attach(Gtk.ProgressBar(fraction=float(row[1])/peak, hexpand=True,
+                                            valign=Gtk.Align.CENTER), 1, i, 1, 1)
+            for j, value in enumerate(row):
+                cell = selectable("cell" if kind != "steps" else "answer")
+                cell.set_text(value)
+                cell.set_hexpand(kind != "bars")
+                cell.set_max_width_chars(24 if kind == "bars" else 60)
+                if kind == "table":
+                    cell.set_width_chars(min(12, max(len(r[j]) for r in rows)))
+                if kind != "steps" and not i:
+                    cell.add_css_class("heading")
+                if (kind == "bars" and j) or (kind == "table" and re.fullmatch(r"[+-]?[\d.,]+%?", value)):
+                    cell.set_xalign(1)
+                col = {"steps": 1, "bars": j*2, "table": j}[kind]
+                grid.attach(cell, col, i, 1, 1)
+        copy = Gtk.Button(label="Copy " + kind, halign=Gtk.Align.END, css_classes=["flat", "caption"])
+        text = "\n".join(f"{i+1}. {r[0]}" if kind == "steps" else "\t".join(r) for i, r in enumerate(rows))
+        copy.connect("clicked", lambda button: self.get_clipboard().set(text))
+        self.append(copy)
+
+
 class CodeBlock(Gtk.Box):
     def __init__(self):
         super().__init__(orientation=VERTICAL, spacing=4, css_classes=["code"])
@@ -98,35 +185,122 @@ class CodeBlock(Gtk.Box):
         self.timeout = GLib.timeout_add(1400, restore)
 
 
+# Only offer local documents and media, never arbitrary URI schemes or launchers.
+EXPORT_TYPES = set("""
+    .xlsx .xls .ods .csv .tsv .docx .doc .odt .rtf .pdf .pptx .ppt .odp
+    .txt .md .json .html .htm .png .jpg .jpeg .gif .webp .svg .mp3 .wav
+    .mp4 .webm .mov .zip .epub
+""".split())
+FILE_REFERENCE = re.compile(
+    r"`([^`\n]+)`|\]\(([^)\n]+)\)|(?<![\w:/])((?:file:///|~/|/)[^\s`<>\"']+)"
+)
+
+
+def export_file(value):
+    try:
+        if value.startswith("file:///"):
+            value = unquote(value[7:])
+        if not value.startswith(("/", "~/")) or any(ord(c) < 32 for c in value):
+            return None
+        path = Path(value).expanduser()
+        if path.suffix.lower() not in EXPORT_TYPES:
+            return None
+        path = path.resolve(strict=True)
+        if path.suffix.lower() in EXPORT_TYPES and path.is_file() and not os.access(path, os.X_OK):
+            return path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def reply_files(parts):
+    found = {}
+    for lang, body in parts:
+        if lang is not None:
+            continue
+        for match in FILE_REFERENCE.finditer(body):
+            value = match[1] or match[2] or match[3].rstrip(".,;:!?)]}*")
+            path = export_file(value)
+            if path:
+                found[path] = None
+                if len(found) == 8:
+                    return list(found)
+    return list(found)
+
+
 class AnswerView(Gtk.Box):
-    def __init__(self, text):
+    def __init__(self, text, notice):
         super().__init__(orientation=VERTICAL, spacing=9, css_classes=["arrive"] if not text else [])
+        self.notice = notice
+        self.files = {}
         self.parts = []
         self.render(text)
 
-    def render(self, text):
+    def render(self, text, streaming=False):
         # Replies grow by appending tokens. Preserve selections and copy feedback in earlier blocks.
-        parts = list(blocks(text))
+        parts = list(blocks(text, streaming=streaming))
         for i, (lang, body) in enumerate(parts):
             if i < len(self.parts):
                 widget, old = self.parts[i]
                 if old == (lang, body):
                     continue
-                if isinstance(widget, CodeBlock) != (lang is not None):
+                if lang == "hermes-html" or lang != old[0]:
                     while len(self.parts) > i:
                         self.remove(self.parts.pop()[0])
             if i == len(self.parts):
-                widget = selectable("answer") if lang is None else CodeBlock()
+                data = visual_data(body) if lang == "hermes-html" else None
+                if data:
+                    widget = Visual(*data)
+                elif lang in (None, PENDING):
+                    widget = selectable("answer")
+                else:
+                    widget = CodeBlock()
                 self.append(widget)
                 self.parts.append((widget, None))
-            if lang is None:
+            if lang is PENDING:
+                widget.set_text("Preparing visual…")
+            elif lang is None:
                 widget.set_markup(prose_markup(body))
-            else:
+            elif isinstance(widget, CodeBlock):
                 widget.language.set_text(lang or "Code")
                 widget.body.set_text(body)
             self.parts[i] = widget, (lang, body)
         while len(self.parts) > len(parts):
             self.remove(self.parts.pop()[0])
+
+        paths = [] if streaming else reply_files(parts)
+        for path in list(self.files):
+            if path not in paths:
+                self.remove(self.files.pop(path))
+        for path in paths:
+            if path in self.files:
+                continue
+            row = Gtk.Box(spacing=4, css_classes=["answer-actions"])
+            button = Gtk.Button(css_classes=["flat"], tooltip_text=str(path))
+            content = Gtk.Box(spacing=7)
+            content.append(Gtk.Image(icon_name="document-open-symbolic"))
+            content.append(Gtk.Label(label=f"Open {path.name}", ellipsize=Pango.EllipsizeMode.MIDDLE,
+                                     max_width_chars=48, css_classes=["accent"]))
+            button.set_child(content)
+            button.connect("clicked", self.open_file, path)
+            row.append(button)
+            folder = Gtk.Button(icon_name="folder-open-symbolic", css_classes=["flat"],
+                                tooltip_text=f"Open folder · {path.parent}")
+            folder.connect("clicked", self.open_file, path, True)
+            row.append(folder)
+            self.files[path] = row
+            self.append(row)
+
+    def open_file(self, button, path, folder=False):
+        if export_file(str(path)) != path:
+            self.notice(f"File moved or unavailable: {path.name}")
+            return
+        target = path.parent if folder else path
+        try:
+            context = button.get_display().get_app_launch_context()
+            Gio.AppInfo.launch_default_for_uri(target.as_uri(), context)
+        except GLib.Error as exc:
+            self.notice(exc.message)
 
 
 def tool_text(call):
@@ -213,7 +387,7 @@ class ToolRun(Gtk.Box):
 
 class Answers:
     def answer_view(self, text=""):
-        return AnswerView(text)
+        return AnswerView(text, self.notice)
 
     def update_tool(self, call):
         ident = call["toolCallId"]

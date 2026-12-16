@@ -167,6 +167,7 @@ class Desktop:
         for field, title, default in [('notify', 'Notify when hidden', True),
                                       ('dismiss', 'Hide on focus loss', True),
                                       ('dark', 'Always use dark appearance', False),
+                                      ('visuals', 'Request visual replies', True),
                                       ('animate', 'Launcher animations', True)]:
             row = Adw.SwitchRow(title=title, active=self.get_setting(field, default))
             row.connect('notify::active', switch, field)
@@ -206,9 +207,11 @@ class Desktop:
         self.editor.grab_focus()
         return False
 
-    def inform(self, title):
+    def inform(self, title, state):
         if not self.window.get_visible() and self.get_setting('notify'):
             note = Gio.Notification.new(title)
+            icon = Path(__file__).resolve().parent / 'icons/hicolor/scalable/status' / f'hermes-pip-{state}.svg'
+            note.set_icon(Gio.FileIcon.new(Gio.File.new_for_path(str(icon))))
             note.set_default_action('app.show')
             self.send_notification('hermes-turn', note)
 
@@ -368,7 +371,9 @@ class Desktop:
                     self.notice('Select fewer than 64,000 characters.')
                 else:
                     name = 'Clipboard' if clipboard else 'Selection'
-                    self.attach(f'{name} · {len(text)}', {'type': 'text', 'text': name + ':\n' + text})
+                    block = {'type': 'text', 'text': name + ':\n' + text}
+                    if self.attach(f'{name} · {len(text)}', block):
+                        self.catch_context('caught')
             except GLib.Error as exc:
                 self.notice(exc.message)
         clip.read_text_async(None, read)
@@ -392,6 +397,7 @@ class Desktop:
             status, data = args.unpack()
             if status == 0 and 'uri' in data:
                 if self.add_file(Gio.File.new_for_uri(data['uri'])):
+                    self.catch_context('caught-img')
                     self.notice('Screenshot attached. Image understanding depends on your Hermes model.')
             elif status != 1:
                 self.notice('Screenshot unavailable')
@@ -427,8 +433,7 @@ class Desktop:
             return
         self.capture = (proc, tmp, wav, self.generation)
         self.recording = True
-        self.mark.set_icon_name('audio-input-microphone-symbolic')
-        self.mark.add_css_class('recording')
+        self.update_pip()
         self.notice('Recording… Release Ctrl+Space or press Escape to discard.')
         self.mic.set_value(0)
         self.mic.show()
@@ -441,15 +446,17 @@ class Desktop:
             self.voice_end(discard=True)
             self.notice('Recording stopped. Check your microphone and PipeWire settings.')
             return False
-        self.mic.set_value(recording_level(wav))
+        level = recording_level(wav)
+        self.mic.set_value(level)
+        if self.root.has_css_class('motion'):
+            self.mark.get_child().level(level)
         return True
 
     def voice_end(self, discard=False):
         if not self.recording:
             return
         self.recording = False
-        self.mark.remove_css_class('recording')
-        self.mark.set_icon_name('star-new-symbolic')
+        self.update_pip()
         GLib.source_remove(self.record_timer)
         GLib.source_remove(self.mic_timer)
         self.mic.hide()
@@ -493,8 +500,12 @@ class Desktop:
                                        None, Gio.DBusCallFlags.NONE, 4000, None, reply)
 
     def pin(self):
-        self.pinned = not self.pinned
-        self.pin_icon.set_visible(self.pinned)
+        self.pin_icon.set_active(not self.pinned)
+
+    def set_pinned(self, active):
+        self.pinned = active
+        self.pin_icon.set_tooltip_text('Unpin (Ctrl+P)' if active else 'Pin window (Ctrl+P)')
+        self.editor.grab_focus()
         self.bridge('Pin', GLib.Variant('(b)', (self.pinned,)), lambda: None)
 
     def context(self):

@@ -385,7 +385,7 @@ class Palette:
 
     def index_event(self, kind, value):
         if kind == 'sessions':
-            self.sessions = value
+            self.sessions = sorted(value, key=lambda item: item.get('updatedAt') or '', reverse=True)
             if self.input().startswith('/history '):
                 self.refresh()
         elif self.input().startswith('/history '):

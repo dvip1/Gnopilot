@@ -37,7 +37,13 @@ def fake():
             emit(id=ident, result={})
         elif method == "session/prompt":
             prompt_id = ident
-            text = msg["params"]["prompt"][0]["text"]
+            text = msg["params"]["prompt"][0]["text"].partition("\n\n[Hermes GUI formatting preference")[0]
+            if text == "visual example":
+                assert "hermes-html" in msg["params"]["prompt"][0]["text"]
+                chunk("```hermes-html\n<table data-view=\"bars\"><tr><th>Name</th><th>Hours</th></tr>")
+                chunk("<tr><td>A</td><td>3</td></tr><tr><td>B</td><td>6</td></tr></table>\n```")
+                emit(id=ident, result=dict(stopReason="end_turn"))
+                continue
             if text == "attached":
                 chunk(json.dumps(msg["params"]["prompt"][1:]))
                 emit(id=ident, result=dict(stopReason="end_turn"))
@@ -63,8 +69,8 @@ if __name__ == "__main__" and sys.argv[1:2] == ["fake"]:
     fake()
     sys.exit()
 
-from launcher import Launcher, Hermes, GLib, Gtk, CSS, markup, tool_text, Pango, Gdk, Gio
-from answers import blocks
+from launcher import companion, Launcher, Hermes, GLib, Gtk, CSS, markup, tool_text, Pango, Gdk, Gio
+from answers import reply_files, blocks, visual_data, Visual, CodeBlock
 from desktop import recording_level
 from palette import ranked
 from shortcuts import LOCAL, KEYS, local_action, capture_label
@@ -165,6 +171,14 @@ class Shortcuts(unittest.TestCase):
         Launcher.capture_context(app, "screen")
         app.screenshot.assert_called_once()
 
+    def test_pip_priority(self):
+        flags = [True, True, True, True, "caught-img", True, True]
+        for i, expected in enumerate(("attention", "oops", "listening", "working",
+                                      "caught-img", "done", "asleep")):
+            self.assertEqual(companion.status(*flags), expected)
+            flags[i] = False
+        self.assertEqual(companion.status(*flags), "idle")
+
     def test_reduced_motion(self):
         app = Mock()
         app.get_setting.return_value = True
@@ -201,7 +215,11 @@ settings.set_strv(KEY,[other])
 read(other).set_string('binding','<Alt>space')
 sys.argv = ['setup', '--key', '<Shift><Super>F23']
 runpy.run_path('setup')
-runpy.run_path('setup')
+installed = runpy.run_path('setup')
+dest = installed['dest']
+icon = dest.parent / installed['app_icon']
+assert icon.is_file() and (dest / 'companion.py').is_file()
+assert (dest / 'icons/hicolor/scalable/status/hermes-pip-working-symbolic.svg').is_file()
 assert len(settings.get_strv(KEY)) == 4
 assert read(TOGGLE).get_string('binding') == '<Shift><Super>F23'
 for name, mod in [('selection','Ctrl'),('screen','Alt')]:
@@ -214,6 +232,7 @@ try:
 except SystemExit:
     pass
 assert settings.get_strv(KEY) == [other]
+assert not icon.exists() and not list(dest.rglob("*.svg"))
 read(other).set_string('binding','<Ctrl><Shift><Super>F23')
 sys.argv = ['setup','--key','<Shift><Super>F23']
 runpy.run_path('setup')
@@ -336,6 +355,29 @@ class Tests(unittest.TestCase):
         self.assertEqual(ranked(names, "scr", lambda name: (name,)),
                          ["Scr", "Screen", "Screenshot", "Skill creator"])
 
+    def test_reply_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp).resolve() / "Budget & plan.xlsx"
+            path.touch()
+            for ref in (f"`{path}`", f"[Download]({path.as_uri()})", path.as_uri() + "."):
+                self.assertEqual(reply_files(blocks(f"Saved {ref} and `{path}`")), [path])
+                self.assertEqual(reply_files(blocks(ref)), [path])
+            self.assertFalse(reply_files(blocks(f"```sh\n{path.as_uri()}\n```")))
+            path.chmod(0o755)
+            self.assertFalse(reply_files(blocks(path.as_uri())))
+            path.unlink()
+            self.assertFalse(reply_files(blocks(path.as_uri())))
+
+    def test_visuals(self):
+        self.assertEqual(visual_data("<ol><li>A &amp; B</li></ol>"), ("steps", [["A & B"]]))
+        for invalid in ("<script/>", "<ol><li onclick='x'>A</li></ol>", "<ol><li><img/></li></ol>",
+                        "<!DOCTYPE ol><ol><li>A</li></ol>", "<ol><li>A</li>" , "<ol>" + "<li>A</li>"*21 + "</ol>"):
+            self.assertIsNone(visual_data(invalid))
+        table = '<table data-view="bars"><tr><th>A</th><th>B</th></tr><tr><td>X</td><td>2</td></tr></table>'
+        self.assertEqual(visual_data(table)[0], "bars")
+        self.assertIsNone(visual_data(table.replace(">2<", ">NaN<")))
+        self.assertEqual(visual_data(table.replace(' data-view="bars"', ''))[0], "table")
+
     def test_streaming_markdown(self):
         text = "# Example\n- One\n```py\na < b\n"
         self.assertEqual(list(blocks(text)), [(None, "# Example\n- One"), ("py", "a < b\n")])
@@ -357,7 +399,7 @@ class Tests(unittest.TestCase):
         errors = []
         css = Gtk.CssProvider()
         css.connect("parsing-error", lambda a, b, err: errors.append(err))
-        css.load_from_string(CSS)
+        css.load_from_string(CSS + companion.CSS)
         self.assertFalse(errors)
         for sample in ["**<bad>** & `code`", "# Title\n```py\nprint('<>')\n```", "**a `b** c`"]:
             self.assertTrue(Pango.parse_markup(markup(sample), -1, "\x00")[0])
@@ -368,19 +410,87 @@ class Tests(unittest.TestCase):
 def gui():
     app = Launcher()
     app.set_application_id("io.github.HermesLauncher.Test")
-    app.backend.command = command()
+    app.backend = Hermes(app.event, command())
     # Keep unrelated focus changes from dismissing the test window.
-    app.connect_after("activate", lambda *_: setattr(app, "pinned", True))
+    app.bridge = Mock()
+    app.connect_after("activate", lambda *_: app.pin_icon.set_active(True))
     failures = []
 
     def exercise():
         try:
             assert app.window.get_visible()
-            assert 35 <= app.window.get_height() < 110, app.window.get_height()
+            while not app.window.get_height():
+                yield
+            assert 155 <= app.window.get_height() < 280, app.window.get_height()
             while app.root.get_opacity() <= 0.95:
                 yield
             assert app.root.has_css_class("motion") == bool(
                 app.get_setting("animate") and app.window.get_settings().get_property("gtk-enable-animations"))
+            app.fill("")  # Clear any keystrokes received while the test window took focus.
+            assert app.starters.get_visible()
+            app.starters.get_first_child().emit("clicked")
+            assert app.input().startswith("Explain") and not app.busy and not app.starters.get_visible()
+            app.fill("")
+            assert app.pinned and app.pin_icon.get_active()
+            app.pin_icon.emit("clicked")
+            assert not app.pinned
+            app.pin()
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp).resolve() / "Comparison sheet.xlsx"
+                path.touch()
+                reply = f"Saved to `{path}`."
+                view = app.answer_view()
+                view.render(reply, streaming=True)
+                assert not view.files
+                view.render(reply)
+                row = view.files[path]
+                with unittest.mock.patch.object(Gio.AppInfo, "launch_default_for_uri") as launch:
+                    row.get_first_child().emit("clicked")
+                    assert launch.call_args.args[0] == path.as_uri()
+                    row.get_last_child().emit("clicked")
+                    assert launch.call_args.args[0] == path.parent.as_uri()
+                    path.unlink()
+                    view.notice = Mock()
+                    row.get_first_child().emit("clicked")
+                    assert launch.call_count == 2 and view.notice.called
+            view = app.answer_view()
+            start = "```hermes-html\n<ol><li>One</li>"
+            view.render(start, streaming=True)
+            assert view.get_first_child().get_text() == "Preparing visual…"
+            view.render(start)
+            assert isinstance(view.get_first_child(), CodeBlock)
+            view.render(start + "</ol>\n```")
+            assert isinstance(view.get_first_child(), Visual)
+            for attr in ("", ' data-view="bars"'):
+                view.render(f"```hermes-html\n<table{attr}><tr><th>A</th><th>B</th></tr>"
+                            "<tr><td>X</td><td>2</td></tr></table>\n```")
+                assert isinstance(view.get_first_child(), Visual)
+                assert view.measure(Gtk.Orientation.VERTICAL, 600).natural > 0
+            assert app.window.pip_state == "idle"
+            for state in companion.LABELS:
+                pip = companion.Pip(state)
+                assert pip.get_tooltip_text() == companion.LABELS[state]
+                for layer in [*pip, *pip.wing.get_parent()]:
+                    if isinstance(layer, Gtk.Image):
+                        assert Gtk.IconTheme.get_for_display(app.window.get_display()).has_icon(layer.get_icon_name())
+            app.recording = True
+            app.update_pip()
+            assert app.window.pip_state == "listening"
+            pip = app.mark.get_child()
+            pip.level(0)
+            assert pip.has_css_class("silent")
+            pip.level(.25)
+            assert pip.mark.get_icon_name() == "hermes-pip-listening-low-symbolic"
+            pip.level(.8)
+            assert pip.mark.get_icon_name() == "hermes-pip-listening-mark-symbolic"
+            app.recording = False
+            app.catch_context("caught")
+            assert app.window.pip_state == "caught"
+            app.catch_context("caught-img")
+            assert app.window.pip_state == "caught-img"
+            while app.catch_timer:
+                yield
+            assert app.window.pip_state == "idle"
             app.index.command = command()
             ctrl = Gdk.ModifierType.CONTROL_MASK
             plain = Gdk.ModifierType(0)
@@ -423,6 +533,7 @@ def gui():
             assert not app.chips.get_visible()
             app.buffer.set_text("Check the example")
             app.action()
+            assert app.window.pip_state == "working"
             yield
             while not app.approvals:
                 yield
@@ -434,9 +545,12 @@ def gui():
             assert len(run.groups[0][1]) == 3
             app.event("tool", dict(toolCallId="10", status="failed"))
             assert card.get_parent() is run and len(run.groups[0][1]) == 2
+            assert app.window.pip_state == "attention"
             app.decide(None, "ask", False)
+            assert app.window.pip_state == "oops"
             while app.busy:
                 yield
+            assert app.window.pip_state == "oops"
             assert app.last_answer == "**Hello** no", app.last_answer
             app.reuse_prompt(False)
             assert app.input() == "Check the example"
@@ -458,7 +572,9 @@ def gui():
             app.reset()
             assert not app.history.get_visible()
             app.fill("Follow-up")
-            app.quick_key(Gdk.KEY_h, ctrl)
+            assert app.shortcuts.get_visible()
+            app.recent.emit("clicked")
+            assert not app.shortcuts.get_visible()
             while not app.rows:
                 yield
             app.execute(0)
@@ -474,10 +590,36 @@ def gui():
             assert app.busy and app.sent == "attached"
             while app.busy:
                 yield
+            assert app.window.pip_state == "idle"
             assert app.last_answer == "[]"
+            app.fill("attached")
+            app.action()
+            app.send_notification = Mock()
+            app.window.hide()
+            while app.busy:
+                yield
+            assert app.window.pip_state == "done"
+            if app.get_setting("notify"):
+                app.send_notification.assert_called_once()
+            app.present_launcher()
+            assert app.window.pip_state == "idle"
             app.reset()
             yield
-            assert app.window.get_height() < 110, app.window.get_height()
+            assert 155 <= app.window.get_height() < 280, app.window.get_height()
+            with unittest.mock.patch.object(app, "get_setting", return_value=True):
+                app.fill("visual example")
+                app.action()
+                while app.busy:
+                    yield
+            visual = app.response.get_first_child()
+            assert isinstance(visual, Visual)
+            bars = [w.get_fraction() for w in visual.get_first_child() if isinstance(w, Gtk.ProgressBar)]
+            assert sorted(bars) == [0.5, 1.0]
+            app.reset()
+            app.backend.command = ["/nonexistent/hermes"]
+            app.fill("Unavailable")
+            app.action()
+            assert app.window.pip_state == "asleep"
         except Exception as exc:
             failures.append(exc)
         app.quit()

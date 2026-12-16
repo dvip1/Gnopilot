@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 32 32">
+<g class="hop" transform="translate(0 0)">
+<g class="wingrot" transform="rotate(38 10.5 13.5)">
+<path class="wing" d="M12 12.5C8.5 10.5 4.5 9 0.5 9.5L3.8 11.6L2 13.2C4.8 15 7.5 16 10.5 16Z" fill="#f4efe4" stroke="#1f1d24" stroke-width="2" stroke-linejoin="round"/>
+</g>
+<path d="M6 27C5 19 8.5 10 17 10C24 10 27.5 15.5 27.5 21C27.5 25 25.5 27 22 27Z" fill="#f4efe4" stroke="#1f1d24" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="21.5" cy="17" r="3" fill="#f4efe4" stroke="#1f1d24" stroke-width="1.6"/>
+<circle cx="22.3" cy="17" r="1.4" fill="#1f1d24"/>
+</g>
+<path d="M29 14.5q1.4 2.5 0 5M30.6 12.5q2.4 4.5 0 9" fill="none" stroke="#1f1d24" stroke-width="1.7" stroke-linecap="round"/>
+</svg>

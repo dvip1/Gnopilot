@@ -33,7 +33,9 @@ def shortcut(location):
 
 
 entry = shortcut(path)
-files = ["launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py", "answers.py"]
+files = ["companion.py", "launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py", "answers.py"]
+files.extend(icon.relative_to(source) for icon in (source / "icons").rglob("*.svg"))
+app_icon = Path("icons/hicolor/scalable/apps/io.github.HermesLauncher.svg")
 uuid = "hermes-launcher@local"
 extension = dest.parent / "gnome-shell/extensions" / uuid
 extension_files = ["extension.js", "metadata.json"]
@@ -45,7 +47,7 @@ if args.uninstall:
         for field in ("name", "command", "binding"):
             item.reset(field)
     Gio.Settings.sync()
-    for file in [desktop, startup, *(dest / f for f in files)]:
+    for file in [desktop, startup, dest.parent / app_icon, *(dest / f for f in files)]:
         file.unlink(missing_ok=True)
     if extension.is_dir():
         if shutil.which("gnome-extensions"):
@@ -74,13 +76,16 @@ if not args.no_key:
 
 dest.mkdir(parents=True, exist_ok=True)
 for name in files:
+    (dest / name).parent.mkdir(parents=True, exist_ok=True)
     copyfile(source / name, dest / name)
+(dest.parent / app_icon).parent.mkdir(parents=True, exist_ok=True)
+copyfile(source / app_icon, dest.parent / app_icon)
 desktop.parent.mkdir(parents=True, exist_ok=True)
 content = f"""[Desktop Entry]
 Type=Application
 Name=Hermes Launcher
 Comment=Ask Hermes using your configured model
-Icon=star-new-symbolic
+Icon=io.github.HermesLauncher
 Terminal=false
 Categories=Utility;
 Exec={command}

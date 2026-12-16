@@ -37,9 +37,19 @@ The installer adds the two capture shortcuts when the toggle uses the Shift+Supe
 
 ## Everyday use
 
-Click the star or type `/` to see the available actions. Type a few letters in order, such as `sshot` for screenshot. Actions you use often or recently move up the list. Ranking remembers only the last 40 action names until you quit. Use Up and Down to select a result. The footer shows what Enter will do.
+When a reply mentions an existing local document or media file, click **Open** below the reply to use its default desktop app. The folder icon opens its containing directory. Paths with spaces work inside backticks or Markdown links. Files open only when clicked.
 
-With a draft in progress, click the star or press Ctrl+H to search. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
+Choose a starter to fill the editor, edit the draft and press Enter. Click the pin beside Send or press Ctrl+P to keep Hermes open while you work elsewhere. Drag the small handle at the top to move the window. The optional Shell extension keeps pinned windows above other apps and skips recentering them.
+
+**Visual replies** are enabled by default. Try “Compare 3, 6 and 9 hours in a bar chart.” The launcher appends formatting guidance to ordinary prompts. Hermes may store that guidance in session history and other clients may show it. Turn off **Request visual replies** in Preferences to stop adding it. Slash commands pass through unchanged.
+
+The launcher renders fenced `hermes-html` blocks as native GTK tables, bar charts or numbered steps. It accepts a single plain table with a header row, a two-column table with `data-view="bars"` and nonnegative values, or an ordered list. Use plain text in cells and items. The renderer allows up to 20 rows and 6 columns. It never runs JavaScript or fetches resources. Unsupported blocks appear as source code. Use the copy button on a visual for plain text.
+
+Pip is the small winged character beside the prompt. Pip stays still while you draft, reacts to microphone volume during dictation, and briefly holds a card when you attach a selection, clipboard text or screenshot. A fluttering wing means Hermes is working. An exclamation mark means a permission request is waiting. A lowered wing with a cross indicates a failed tool, failed turn or stopped request. A sleeping Pip means Hermes is unavailable. When a reply finishes in the background, the notification uses a check mark and reopening the launcher clears it.
+
+Click Pip or type `/` to see the available actions. Type a few letters in order, such as `sshot` for screenshot. Actions you use often or recently move up the list. Ranking remembers only the last 40 action names until you quit. Use Up and Down to select a result. The footer shows what Enter will do.
+
+Choose **Recent chats** on the welcome screen or press Ctrl+H to search and resume a conversation. The welcome screen also lets you attach files, clipboard text or a screenshot. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
 
 Click an attachment to preview it and use × to remove it. Text selections and images offer suggestions when the input is empty. A suggestion fills the editor for review. Press Enter to send.
 
@@ -47,7 +57,7 @@ While Hermes works, the send button becomes a red stop button. Consecutive compl
 
 Use **Copy code** for a single fenced block or **Copy** for the full answer. With the extension, **Paste…** offers a preview and destination confirmation. **Edit prompt** restores the latest prompt and attachments. **Retry** sends them again as a new turn and asks for confirmation if the previous turn used tools. Neither action overwrites a different draft.
 
-The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. This turns off all launcher motion, including the opening transition, message entrances and the thinking indicator.
+The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. This turns off all launcher motion, including the opening transition, message entrances and Pip’s wing motion.
 
 | Shortcut or action | What happens |
 | --- | --- |
@@ -83,6 +93,6 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 /usr/bin/python3 tests.py --gui
 ```
 
-The second test needs a desktop and opens a separate test window. It checks compact height, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
+The second test needs a desktop and opens a separate test window. It checks the welcome screen, recent chats, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
 
 To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and Hermes data intact.
