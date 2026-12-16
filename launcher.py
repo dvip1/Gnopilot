@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import random
 import sys
 
 import gi
@@ -20,9 +21,22 @@ CSS = """
 .handle:hover .grip { background: var(--accent-color); }
 .pin:checked { color: var(--accent-color); background: alpha(var(--accent-color), .14); }
 .starters { padding: 0 22px 17px; }
-.starters button { font-size: .93em; font-weight: 400; border-radius: 12px;
-    background: alpha(var(--accent-color), .075); color: var(--accent-color); padding: 5px 12px; }
-.starters button:hover { background: alpha(var(--accent-color), .16); }
+.starters button { font-size: .93em; font-weight: 500; border-radius: 99px; padding: 5px 14px;
+    --from: var(--accent-color); --to: var(--accent-color);
+    color: color-mix(in srgb, var(--from) 80%, currentColor);
+    background-image: linear-gradient(110deg, color-mix(in srgb, var(--from) 16%, transparent),
+                                              color-mix(in srgb, var(--to) 16%, transparent));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--from) 18%, transparent);
+    transition: background-image 160ms ease-out, transform 160ms ease-out; }
+.starters button:hover {
+    background-image: linear-gradient(110deg, color-mix(in srgb, var(--from) 28%, transparent),
+                                              color-mix(in srgb, var(--to) 28%, transparent)); }
+.starters button.t-warm { --from: var(--orange-4); --to: var(--red-3); }
+.starters button.t-violet { --from: var(--purple-3); --to: var(--blue-3); }
+.starters button.t-fresh { --from: var(--green-4); --to: var(--blue-2); }
+.motion .starters button:hover { transform: translateY(-2px) rotate(-1deg); }
+.motion .starters button:active { transform: scale(0.95); }
+.motion .pip-button:active { transform: scale(0.88); }
 .visual { padding: 12px; border-radius: 12px; background: alpha(currentColor, .045); }
 .visual .cell { padding: 7px 9px; border-bottom: 1px solid alpha(currentColor, .09); }
 .visual .node { background: alpha(var(--accent-color), .14); color: var(--accent-color);
@@ -43,6 +57,8 @@ CSS = """
 .dropping { box-shadow: inset 0 0 0 2px var(--accent-color);
             background: color-mix(in srgb, var(--accent-bg-color) 10%, transparent); }
 .composer textview, .composer text { background: transparent; }
+.motion .composer { transition: padding 240ms ease-out; }
+.motion .composer textview, .motion .hint { transition: font-size 240ms ease-out; }
 .composer textview, .hint { font-size: 1.12em; }
 .hint .keycap { font-size: 0.78em; }
 .divider { opacity: 0.55; }
@@ -57,7 +73,7 @@ CSS = """
 .conversation button { min-width: 26px; min-height: 26px; padding: 1px; }
 .thread { padding: 8px 18px 14px 18px; }
 .question { background: var(--accent-bg-color); color: var(--accent-fg-color);
-            padding: 8px 13px; border-radius: 18px 18px 5px 18px; }
+            padding: 8px 14px; border-radius: 20px 20px 6px 20px; }
 .question-files { font-size: 0.85em; opacity: 0.8; }
 .answer { line-height: 1.35; }
 .answer-actions button { min-height: 24px; min-width: 24px; padding: 2px 8px; font-size: 0.85em; }
@@ -109,8 +125,9 @@ CSS = """
     to { opacity: 1; transform: none; }
 }
 @keyframes bubble-in {
-    from { opacity: 0; transform: translate(10px, 6px) scale(0.96); }
-    to { opacity: 1; transform: none; }
+    0% { opacity: 0; transform: translate(12px, 8px) scale(0.9); }
+    70% { opacity: 1; transform: translate(-1px, -1px) scale(1.02); }
+    100% { transform: none; }
 }
 @keyframes drop-in {
     from { opacity: 0; transform: translateY(-6px) scale(0.985); }
@@ -118,7 +135,7 @@ CSS = """
 }
 @keyframes pop-in {
     0% { opacity: 0; transform: scale(0.85); }
-    65% { opacity: 1; transform: scale(1.04); }
+    65% { opacity: 1; transform: scale(1.08); }
     100% { transform: none; }
 }
 @keyframes rise {
@@ -127,7 +144,7 @@ CSS = """
 }
 .motion.opening { animation: drop-in 190ms cubic-bezier(0.2, 0.9, 0.3, 1); }
 .motion .arrive { animation: float-in 200ms cubic-bezier(0.2, 0.9, 0.3, 1); }
-.motion .question.arrive { animation: bubble-in 220ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+.motion .question.arrive { animation: bubble-in 280ms ease-out; }
 .motion .pop { animation: pop-in 210ms ease-out; }
 .motion .permission { animation: drop-in 200ms cubic-bezier(0.2, 0.9, 0.3, 1); }
 .motion .send.suggested-action image, .motion .send.busy image { animation: pop-in 180ms ease-out; }
@@ -142,6 +159,16 @@ CSS = """
 VERTICAL = Gtk.Orientation.VERTICAL
 CENTER = Gtk.Align.CENTER
 END = Gtk.Align.END
+GREETINGS = (
+    "What are we up to today?",
+    "Ask me anything, or drop a file in…",
+    "Got a task? Describe it and I’ll get going…",
+    "Hold Ctrl+Space and just say it…",
+    "Curious about something? Ask away…",
+)
+WORKING = ("Thinking…", "Mulling it over…", "On it…", "Working on it…")
+OOPS_SECONDS = 5
+WELCOME_MS = 240
 
 
 def label(text="", *styles):
@@ -248,13 +275,13 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
     def draw_pip(self, *_):
         state = self.window.pip_state
         label = companion.LABELS[state]
-        self.mark.set_child(companion.Pip(state))
+        self.mark.set_child(companion.Pip(state, 28))
         self.mark.set_tooltip_text(label + " · Quick actions (/) · Hold Ctrl+Space to dictate")
         self.mark.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
                                   [label, "Quick actions (/) · Hold Ctrl+Space to dictate"])
 
     def update_pip(self):
-        state = companion.status(self.approvals, self.failed, self.recording, self.busy,
+        state = companion.status(self.approvals, self.slumped, self.recording, self.busy,
                                  self.caught, self.answer_ready, self.backend.unavailable)
         if state != self.window.pip_state:
             self.window.pip_state = state
@@ -271,8 +298,30 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.update_pip()
         return False
 
+    def slump(self, failed):
+        """Show the oops droop for a few seconds after a failed turn, then let Pip recover."""
+        if self.oops_timer:
+            GLib.source_remove(self.oops_timer)
+            self.oops_timer = None
+        self.slumped = failed
+        if failed and self.window.get_visible():
+            self.oops_timer = GLib.timeout_add_seconds(OOPS_SECONDS, self.recover)
+        self.update_pip()
+
+    def recover(self):
+        self.oops_timer = None
+        self.slumped = False
+        self.update_pip()
+        return False
+
+    def perk_pip(self, *_):
+        if self.buffer.get_char_count() and self.window.pip_state == "idle":
+            self.mark.get_child().perk()
+
     def present_launcher(self):
         self.answer_ready = False
+        if self.slumped and not self.oops_timer:
+            self.slump(True)
         self.update_pip()
         self.withdraw_notification('hermes-turn')
         self.window.present()
@@ -290,6 +339,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             if self.resize_animation:
                 self.resize_animation.skip()
         self.reveal.set_transition_duration(170 if enabled else 0)
+        for row in self.welcome_rows:
+            row.set_transition_duration(WELCOME_MS if enabled else 0)
 
     def animate_open(self, *_):
         if self.fade:
@@ -330,6 +381,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         root = Gtk.Box(orientation=VERTICAL, width_request=width)
         self.root = root
         self.fade = None
+        self.welcome_rows = []
+        self.grow_pending = False
         self.window.set_content(root)
         grip = Gtk.Box(width_request=40, height_request=3, halign=CENTER, css_classes=["grip"])
         root.append(Gtk.WindowHandle(child=grip, css_classes=["handle"],
@@ -337,6 +390,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.thread = Gtk.Box(orientation=VERTICAL, spacing=14, css_classes=["thread"])
         self.history = scroll(self.thread, self.limit)
         self.adj = self.history.get_vadjustment()
+        self.history.connect("notify::visible", lambda h, _: setattr(self, "grow_pending", h.get_visible()))
+        self.history.connect("map", self.grow_history)
         self.follow = True
         self.adj.connect("changed", self.scroll_end)
         self.adj.connect("value-changed", self.track_scroll)
@@ -369,8 +424,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.root.connect("map", self.animate_open)
         bar = Gtk.Box(spacing=8, css_classes=["composer"])
         root.append(bar)
-        self.mark = Gtk.Button(css_classes=["flat", "circular"], valign=CENTER)
-        self.caught = self.catch_timer = None
+        self.mark = Gtk.Button(css_classes=["flat", "circular", "pip-button"], valign=CENTER)
+        self.caught = self.catch_timer = self.oops_timer = None
+        self.slumped = False
         self.window.connect("notify::pip-state", self.draw_pip)
         self.draw_pip()
         self.mark.connect("clicked", lambda *_: self.toggle_menu())
@@ -379,6 +435,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
                                    top_margin=5, bottom_margin=5)
         self.buffer = self.editor.get_buffer()
         self.buffer.connect("changed", self.changed)
+        self.buffer.connect("changed", self.perk_pip)
         overlay = Gtk.Overlay(hexpand=True, valign=CENTER)
         entry_scroll = scroll(self.editor, 110)
         entry_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
@@ -400,21 +457,48 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         bar.append(self.pin_icon)
         bar.append(self.button)
         self.starters = Adw.WrapBox(child_spacing=8, line_spacing=6, css_classes=["starters"])
-        for title, prompt in (
-            ("Explain a concept", "Explain in plain language, with an example: "),
-            ("Compare options", "Compare these options in a table and recommend one: "),
-            ("Plan a task", "Show me the steps to "),
+        for title, prompt, tint in (
+            ("Explain a concept", "Explain in plain language, with an example: ", "t-warm"),
+            ("Compare options", "Compare these options in a table and recommend one: ", "t-violet"),
+            ("Plan a task", "Show me the steps to ", "t-fresh"),
         ):
-            button = Gtk.Button(label=title, css_classes=["flat"], tooltip_text=prompt.strip())
+            button = Gtk.Button(label=title, css_classes=["flat", tint], tooltip_text=prompt.strip())
             button.connect("clicked", lambda _, draft=prompt: self.fill(draft))
             self.starters.append(button)
-        root.append(self.starters)
+        root.append(self.welcome(self.starters))
         self.build_shortcuts()
-        root.append(self.shortcuts)
+        root.append(self.welcome(self.shortcuts))
         self.reveal.connect("notify::reveal-child", self.update_welcome)
         self.reset()
         for widget in (self.history, self.chips, self.mic):
             widget.connect("notify::visible", self.update_welcome)
+
+    def welcome(self, widget):
+        """Wrap a start-view row so it folds away instead of vanishing in one frame."""
+        reveal = Gtk.Revealer(child=widget, reveal_child=True,
+                              transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
+                              transition_duration=WELCOME_MS if self.root.has_css_class("motion") else 0)
+        self.welcome_rows.append(reveal)
+        return reveal
+
+    def welcome_shown(self, widget):
+        return widget.get_parent().get_reveal_child()
+
+    def grow_history(self, *_):
+        # The first message opens the thread from nothing, in step with the start view folding away.
+        if not self.grow_pending:
+            return
+        self.grow_pending = False
+        if not self.root.has_css_class("motion"):
+            return
+        target = self.history.get_max_content_height()
+        if self.resize_animation:
+            self.resize_animation.skip()
+        self.history.set_max_content_height(1)
+        update = Adw.CallbackAnimationTarget.new(lambda value: self.history.set_max_content_height(round(value)))
+        self.resize_animation = Adw.TimedAnimation.new(self.history, 1, target, WELCOME_MS, update)
+        self.resize_animation.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+        self.resize_animation.play()
 
     def build_shortcuts(self):
         def shortcut(action, title):
@@ -439,8 +523,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
     def update_welcome(self, *_):
         start = not (self.history.get_visible() or self.reveal.get_reveal_child()
                      or self.busy or self.recording or self.items)
-        self.shortcuts.set_visible(start)
-        self.starters.set_visible(start and not self.buffer.get_char_count())
+        self.shortcuts.get_parent().set_reveal_child(start)
+        self.starters.get_parent().set_reveal_child(start and not self.buffer.get_char_count())
         self.slash.set_visible(not start and not self.buffer.get_char_count()
                                and not self.busy and not self.history.get_visible())
         if start:
@@ -547,12 +631,13 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             self.thread.remove(child)
         self.approvals = {}
         self.failed = self.answer_ready = False
+        self.slump(False)
         self.catch_context()
         self.permissions.hide()
         self.tools = {}
         self.response = None
         self.update_divider()
-        self.hint.set_label("Ask Hermes a question or describe a task…")
+        self.hint.set_label(random.choice(GREETINGS))
         self.buffer.set_text("")
         self.changed()
         self.editor.grab_focus()
@@ -677,6 +762,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
     def start_progress(self, text):
         self.progress = Gtk.Box(spacing=10, css_classes=["arrive"])
         self.failed = self.answer_ready = False
+        self.slump(False)
         self.catch_context()
         self.status = Gtk.Label(label=text, css_classes=["dim-label", "status"])
         self.progress.append(self.status)
@@ -779,7 +865,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             self.thread.append(label(value, "dim-label", "arrive"))
             self.hint.set_label("Start a new conversation…")
         elif kind == "ready":
-            self.status.set_label("Thinking…")
+            self.status.set_label(random.choice(WORKING))
             self.hint.set_tooltip_text(value)
         elif kind == "text" and value:
             if self.response is None:
@@ -806,8 +892,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
                 self.failed = self.failed or not self.backend.unavailable
             self.answer_ready = kind == "done" and not self.failed and not self.window.get_visible()
             self.busy = False
+            self.slumped = self.failed
             self.approvals.clear()
             self.show_permission()
+            self.slump(self.failed)
             title = "Hermes encountered an error" if kind == "error" else "Hermes finished"
             if self.failed and kind == "done":
                 title = "Hermes stopped" if value == "Stopped." else "A Hermes tool failed"

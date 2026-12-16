@@ -172,9 +172,10 @@ class Shortcuts(unittest.TestCase):
         app.screenshot.assert_called_once()
 
     def test_pip_priority(self):
+        # Argument order: approval, failed, recording, busy, caught, done, offline.
         flags = [True, True, True, True, "caught-img", True, True]
-        for i, expected in enumerate(("attention", "oops", "listening", "working",
-                                      "caught-img", "done", "asleep")):
+        for i, expected in ((2, "listening"), (0, "attention"), (3, "working"),
+                            (4, "caught-img"), (1, "oops"), (5, "done"), (6, "asleep")):
             self.assertEqual(companion.status(*flags), expected)
             flags[i] = False
         self.assertEqual(companion.status(*flags), "idle")
@@ -183,9 +184,12 @@ class Shortcuts(unittest.TestCase):
         app = Mock()
         app.get_setting.return_value = True
         app.window.get_settings.return_value.get_property.return_value = False
+        app.welcome_rows = [Mock(), Mock()]
         Launcher.update_motion(app)
         app.root.remove_css_class.assert_called_once_with("motion")
         app.reveal.set_transition_duration.assert_called_once_with(0)
+        for row in app.welcome_rows:
+            row.set_transition_duration.assert_called_once_with(0)
         app.window.get_settings.return_value.get_property.return_value = True
         app.get_setting.return_value = False
         Launcher.update_motion(app)
@@ -427,9 +431,9 @@ def gui():
             assert app.root.has_css_class("motion") == bool(
                 app.get_setting("animate") and app.window.get_settings().get_property("gtk-enable-animations"))
             app.fill("")  # Clear any keystrokes received while the test window took focus.
-            assert app.starters.get_visible()
+            assert app.welcome_shown(app.starters)
             app.starters.get_first_child().emit("clicked")
-            assert app.input().startswith("Explain") and not app.busy and not app.starters.get_visible()
+            assert app.input().startswith("Explain") and not app.busy and not app.welcome_shown(app.starters)
             app.fill("")
             assert app.pinned and app.pin_icon.get_active()
             app.pin_icon.emit("clicked")
@@ -547,10 +551,18 @@ def gui():
             assert card.get_parent() is run and len(run.groups[0][1]) == 2
             assert app.window.pip_state == "attention"
             app.decide(None, "ask", False)
-            assert app.window.pip_state == "oops"
+            assert app.window.pip_state == "working"
             while app.busy:
                 yield
             assert app.window.pip_state == "oops"
+            app.recording = True
+            app.update_pip()
+            assert app.window.pip_state == "listening"
+            app.recording = False
+            app.update_pip()
+            assert app.window.pip_state == "oops" and app.oops_timer
+            app.recover()
+            assert app.window.pip_state == "idle"
             assert app.last_answer == "**Hello** no", app.last_answer
             app.reuse_prompt(False)
             assert app.input() == "Check the example"
@@ -572,9 +584,9 @@ def gui():
             app.reset()
             assert not app.history.get_visible()
             app.fill("Follow-up")
-            assert app.shortcuts.get_visible()
+            assert app.welcome_shown(app.shortcuts)
             app.recent.emit("clicked")
-            assert not app.shortcuts.get_visible()
+            assert not app.welcome_shown(app.shortcuts)
             while not app.rows:
                 yield
             app.execute(0)
