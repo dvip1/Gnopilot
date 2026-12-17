@@ -22,6 +22,7 @@ LOCAL = {
     "new": ("Ctrl+N", "<Ctrl>n"),
     "stop": ("Ctrl+.", "<Ctrl>period"),
     "quit": ("Ctrl+Q", "<Ctrl>q"),
+    "expand": ("Ctrl+E", "<Ctrl>e"),
 }
 KEYS = {tuple(Gtk.accelerator_parse(accel)[1:]): name for name, (_, accel) in LOCAL.items()}
 

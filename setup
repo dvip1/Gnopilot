@@ -33,7 +33,7 @@ def shortcut(location):
 
 
 entry = shortcut(path)
-files = ["companion.py", "launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py", "answers.py"]
+files = ["companion.py", "launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py", "answers.py", "appmode.py"]
 files.extend(icon.relative_to(source) for icon in (source / "icons").rglob("*.svg"))
 app_icon = Path("icons/hicolor/scalable/apps/io.github.HermesLauncher.svg")
 uuid = "hermes-launcher@local"

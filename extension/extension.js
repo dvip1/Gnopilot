@@ -31,6 +31,7 @@ export default class HermesBridge extends Extension {
                 this._closed = win.connect('unmanaged', () => this._untrack());
             }
             this._bottom = null;
+            this._appCentered = false;
             this._center(win);
         });
         this._focus = global.display.connect('notify::focus-window', () => this._track());
@@ -48,6 +49,12 @@ export default class HermesBridge extends Extension {
     _center(win) {
         if (win.is_above() || win.is_fullscreen())
             return;
+        // The expanded app window is a normal resizable window: center it once when it grows,
+        // then leave moving, resizing and tiling to the user.
+        const app = win.allows_resize();
+        if (app && (this._appCentered || (win.is_maximized?.() ?? win.get_maximized?.())))
+            return;
+        this._appCentered = app;
         const area = win.get_work_area_current_monitor();
         const frame = win.get_frame_rect();
         // Grow search results above the editor. Keep the original anchor when

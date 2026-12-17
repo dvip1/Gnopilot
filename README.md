@@ -53,7 +53,9 @@ Choose **Recent chats** on the welcome screen or press Ctrl+H to search and resu
 
 Click an attachment to preview it and use × to remove it. Text selections and images offer suggestions when the input is empty. A suggestion fills the editor for review. Press Enter to send.
 
-While Hermes works, the send button becomes a red stop button. Consecutive completed tools fold into an expandable group. Active and failed actions stay visible. Expand a tool to read its output. The button beside the conversation title gives long answers more room. Scroll up to pause automatic scrolling and use the down arrow to jump to the latest reply.
+While Hermes works, the send button becomes a red stop button. Consecutive completed tools fold into an expandable group. Active and failed actions stay visible. Expand a tool to read its output. Scroll up to pause automatic scrolling and use the down arrow to jump to the latest reply.
+
+**App window.** Click the expand button beside the pin, or press **Ctrl+E**, to turn the launcher into a normal, resizable window. The same chat, draft and attachments move with it. Recent chats sit in a sidebar, and the **In this chat** panel lists your draft and sent attachments plus files Hermes mentioned, each with **Open**. In the app window, Copilot brings Hermes to the front, or minimizes it if it's already in front. Escape never hides it and clicking elsewhere doesn't dismiss it. Press Ctrl+E or the collapse button to return to the launcher. Closing the window does the same and hides Hermes. A running reply carries on, and the next Copilot press opens the launcher on that chat. The window remembers its size and whether the panel was open. Narrow or tiled windows fold the sidebars over the conversation. With the extension, the window is centered once when it opens and then left where you put it. Run `./setup --extension` and sign in again to get that.
 
 Use **Copy code** for a single fenced block or **Copy** for the full answer. With the extension, **Paste…** offers a preview and destination confirmation. **Edit prompt** restores the latest prompt and attachments. **Retry** sends them again as a new turn and asks for confirmation if the previous turn used tools. Neither action overwrites a different draft.
 
@@ -69,6 +71,7 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 | Alt+V, `/clipboard` | Attach copied text |
 | Alt+W, `/window` | Attach the previous app and window title with the extension |
 | Hold Ctrl+Space | Dictate into the draft. Watch the microphone level as you speak. Release to transcribe or press Escape to discard. Review before sending. |
+| Ctrl+E | Open the app window, or collapse it back to the launcher |
 | Ctrl+P | Keep the launcher visible on focus loss. The extension also keeps it above other windows. |
 | Ctrl+, | Preferences for appearance, motion, dismissal, notifications and shortcut settings |
 | Ctrl+Q | Quit the launcher and close the session |

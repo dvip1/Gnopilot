@@ -16,7 +16,8 @@ ACTIONS = {
     'calc': 'Calculate locally', 'skill': 'Choose a Hermes skill', 'copy': 'Copy last answer',
     'replace': 'Paste answer into previous window…', 'preferences': 'Preferences',
     'context': 'Show Hermes context', 'tools': 'List Hermes tools',
-    'compress': 'Compress this conversation', 'help': 'Hermes commands'
+    'compress': 'Compress this conversation', 'help': 'Hermes commands',
+    'expand': 'Open in a window or collapse',
 }
 ICONS = {
     'selection': 'edit-select-all-symbolic', 'clipboard': 'edit-paste-symbolic',
@@ -27,7 +28,7 @@ ICONS = {
     'skill': 'emoji-objects-symbolic', 'copy': 'edit-copy-symbolic', 'replace': 'edit-paste-symbolic',
     'preferences': 'preferences-system-symbolic', 'context': 'dialog-information-symbolic',
     'tools': 'applications-utilities-symbolic', 'compress': 'package-x-generic-symbolic',
-    'help': 'help-browser-symbolic',
+    'help': 'help-browser-symbolic', 'expand': 'view-fullscreen-symbolic',
 }
 HERMES_COMMANDS = {'context', 'tools', 'compress', 'help'}
 SEARCH = {'find', 'open', 'calc', 'history', 'skill'}
@@ -35,7 +36,7 @@ VERBS = {
     'selection': 'Attach', 'clipboard': 'Attach', 'attach': 'Choose files',
     'screen': 'Capture', 'window': 'Attach', 'new': 'New chat', 'pin': 'Toggle pin',
     'copy': 'Copy', 'replace': 'Review paste', 'preferences': 'Open',
-    'calc': 'Calculate', 'skill': 'Choose skill',
+    'calc': 'Calculate', 'skill': 'Choose skill', 'expand': 'Switch',
 }
 
 
@@ -206,7 +207,8 @@ class Palette:
             {'attach': self.choose_files, 'selection': self.selection,
              'clipboard': lambda: self.selection(True), 'screen': self.screenshot,
              'window': self.context, 'pin': self.pin, 'preferences': self.preferences,
-             'copy': self.copy_answer, 'replace': self.replace}[name]()
+             'copy': self.copy_answer, 'replace': self.replace,
+             'expand': lambda: self.set_app_mode(not self.app_mode)}[name]()
 
     def palette_button(self):
         if self.busy or not self.reveal.get_reveal_child():
@@ -239,7 +241,7 @@ class Palette:
         clear(self.results)
         for i, (title, sub, _, *extra) in enumerate(rows):
             icon, keys = (list(extra) + [None, None])[:2]
-            box = Gtk.Box(spacing=12, margin_top=7, margin_bottom=7, margin_start=10, margin_end=10)
+            box = Gtk.Box(spacing=12, margin_top=9, margin_bottom=9, margin_start=12, margin_end=12)
             if opening and i < 6:
                 box.add_css_class('stagger')
                 if i:
@@ -247,7 +249,7 @@ class Palette:
             box.append(Gtk.Image(icon_name=icon or self.default_icon(), pixel_size=16,
                                  css_classes=['row-icon']))
             box.append(Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END, xalign=0,
-                                 max_width_chars=40))
+                                 max_width_chars=40, css_classes=['row-title']))
             box.append(Gtk.Label(label=sub, ellipsize=Pango.EllipsizeMode.START, xalign=1, hexpand=True,
                                  max_width_chars=32, css_classes=['dim-label', 'row-sub']))
             if keys:
@@ -356,7 +358,8 @@ class Palette:
             app.launch([], self.window.get_display().get_app_launch_context())
             self.recent_actions.appendleft('open')
             self.leave_search()
-            self.window.hide()
+            if not self.app_mode:
+                self.window.hide()
         except GLib.Error as exc:
             self.notice(exc.message)
 
@@ -379,7 +382,8 @@ class Palette:
             Gio.AppInfo.launch_default_for_uri(path.as_uri(), self.window.get_display().get_app_launch_context())
             self.recent_actions.appendleft('find')
             self.leave_search()
-            self.window.hide()
+            if not self.app_mode:
+                self.window.hide()
         except GLib.Error as exc:
             self.notice(exc.message)
 
@@ -388,7 +392,11 @@ class Palette:
             self.sessions = sorted(value, key=lambda item: item.get('updatedAt') or '', reverse=True)
             if self.input().startswith('/history '):
                 self.refresh()
-        elif self.input().startswith('/history '):
+            self.draw_chats()
+            return
+        if self.app_mode and self.sessions is None:
+            self.chats_status.set_label(value)
+        if self.input().startswith('/history '):
             self.show_rows([], empty=value + ' Edit the query to retry.')
 
     def restore(self, item):
@@ -428,6 +436,8 @@ class Palette:
             self.navigate(key)
         elif action == 'voice':
             self.voice_start()
+        elif action == 'history' and self.app_mode:
+            self.chat_search.grab_focus()
         elif action == 'history':
             self.run_action('history')
         elif action == 'new':
@@ -437,7 +447,7 @@ class Palette:
             callbacks = {'stop': self.stop, 'quit': self.quit, 'preferences': self.preferences,
                          'pin': self.pin, 'attach': self.choose_files, 'selection': self.selection,
                          'clipboard': lambda: self.selection(True), 'screen': self.screenshot,
-                         'window': self.context}
+                         'window': self.context, 'expand': lambda: self.set_app_mode(not self.app_mode)}
             callbacks[action]()
         else:
             return False

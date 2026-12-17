@@ -195,7 +195,8 @@ class Desktop:
                             ('window', 'Attach window title'), ('clipboard', 'Attach clipboard'),
                             ('attach', 'Choose files'), ('voice', 'Dictate while held'),
                             ('history', 'Previous conversations'), ('new', 'New conversation'),
-                            ('pin', 'Pin window'), ('stop', 'Stop response'),
+                            ('pin', 'Pin window'), ('expand', 'Open in a window or collapse'),
+                            ('stop', 'Stop response'),
                             ('preferences', 'Preferences'), ('quit', 'Quit')]:
             local.add(Adw.ActionRow(title=title, subtitle=LOCAL[name][0]))
         self.modal = True
@@ -255,7 +256,7 @@ class Desktop:
         else:
             choices = []
         for title, prompt in choices:
-            button = Gtk.Button(label=title, tooltip_text=prompt, css_classes=['flat', 'caption'])
+            button = Gtk.Button(label=title, tooltip_text=prompt, css_classes=['flat', 'suggestion'])
             button.connect('clicked', lambda _, text=prompt: self.fill(text))
             self.suggestions.append(button)
         self.update_suggestions()
@@ -314,6 +315,7 @@ class Desktop:
                 self.chips.append(self.attachment_chip(*item))
         self.chips.set_visible(bool(self.items))
         self.draw_suggestions()
+        self.draw_context()
 
     def remove_item(self, _, item):
         index = self.items.index(item)
@@ -321,6 +323,7 @@ class Desktop:
         self.chips.remove(list(self.chips)[index])
         self.chips.set_visible(bool(self.items))
         self.draw_suggestions()
+        self.draw_context()
         self.editor.grab_focus()
 
     def add_file(self, file):

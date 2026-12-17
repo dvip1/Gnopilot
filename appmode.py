@@ -1,0 +1,318 @@
+"""The expanded Hermes window: recent chats, the conversation, and what the chat contains.
+
+The launcher's own widgets move into this layout and back, so the conversation, draft,
+attachments and Hermes session are never copied between two windows.
+"""
+import datetime
+from pathlib import Path
+
+from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
+
+from answers import AnswerView
+from desktop import chip_icon
+from palette import clear, ranked
+
+VERTICAL = Gtk.Orientation.VERTICAL
+SIZE = (1220, 810)
+COLUMN = 780
+
+
+def home(path):
+    text = str(path)
+    root = str(Path.home())
+    return "~" + text[len(root):] if text == root or text.startswith(root + "/") else text
+
+
+def summary(block):
+    """One line describing an attachment, without its full contents."""
+    if block["type"] == "image":
+        return block.get("mimeType", "Image")
+    if block["type"] == "resource_link":
+        return home(Gio.File.new_for_uri(block["uri"]).get_path() or block["uri"])
+    text = block.get("text", "")
+    if text.startswith(("Attached file path: ", "Attached folder path: ")):
+        return home(text.partition(": ")[2])
+    if text.startswith(("Selection:", "Clipboard:", "Previous window:")):
+        text = text.partition(":")[2]
+    return " ".join(text.split())[:120]
+
+
+def day(stamp):
+    try:
+        date = datetime.date.fromisoformat(str(stamp)[:10])
+    except ValueError:
+        return "Earlier"
+    delta = (datetime.date.today() - date).days
+    if delta <= 0:
+        return "Today"
+    if delta == 1:
+        return "Yesterday"
+    if delta < 7:
+        return date.strftime("%A")
+    return date.strftime("%-d %B %Y" if date.year != datetime.date.today().year else "%-d %B")
+
+
+def header(title):
+    return Gtk.Label(label=title, xalign=0, css_classes=["heading", "dim-label", "side-heading"])
+
+
+class AppMode:
+    def init_app_mode(self):
+        self.app_mode = False
+        self.chat_items = []
+
+        # Recent chats
+        self.chat_list = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        self.chat_list.set_header_func(self.chat_header)
+        self.chat_list.connect("row-activated", self.open_chat)
+        self.chats_status = Gtk.Label(label="Loading conversations…", wrap=True, margin_top=24,
+                                      margin_start=18, margin_end=18, css_classes=["dim-label"])
+        self.chat_list.set_placeholder(self.chats_status)
+        self.chat_search = Gtk.SearchEntry(placeholder_text="Search chats", margin_start=12, margin_end=12,
+                                           margin_bottom=6)
+        self.chat_search.connect("search-changed", lambda *_: self.draw_chats())
+        self.chat_search.connect("stop-search", lambda *_: self.editor.grab_focus())
+        new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New chat (Ctrl+N)")
+        new.connect("clicked", lambda *_: self.new_chat())
+        bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Hermes"))
+        bar.pack_end(new)
+        chats = Gtk.Box(orientation=VERTICAL)
+        chats.append(self.chat_search)
+        chats.append(Gtk.ScrolledWindow(child=self.chat_list, vexpand=True,
+                                        hscrollbar_policy=Gtk.PolicyType.NEVER))
+        sidebar = Adw.ToolbarView(content=chats)
+        sidebar.add_top_bar(bar)
+
+        # Conversation
+        self.app_title = Adw.WindowTitle(title="New chat")
+        self.center_bar = Adw.HeaderBar(show_start_title_buttons=False, title_widget=self.app_title)
+        self.panel_toggle = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic",
+                                             tooltip_text="What’s in this chat")
+        collapse = Gtk.Button(icon_name="view-restore-symbolic", tooltip_text="Collapse to launcher (Ctrl+E)")
+        collapse.connect("clicked", lambda *_: self.set_app_mode(False))
+        self.center_bar.pack_end(self.panel_toggle)
+        self.center_bar.pack_end(collapse)
+        self.clamp = Adw.Clamp(maximum_size=COLUMN, tightening_threshold=560)
+        center = Adw.ToolbarView(content=self.clamp)
+        center.add_top_bar(self.center_bar)
+
+        # In this chat
+        self.context_box = Gtk.Box(orientation=VERTICAL, spacing=8, css_classes=["context"])
+        context_bar = Adw.HeaderBar(show_start_title_buttons=False,
+                                    title_widget=Adw.WindowTitle(title="In this chat"))
+        panel = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.context_box, vexpand=True,
+                                                           hscrollbar_policy=Gtk.PolicyType.NEVER))
+        panel.add_top_bar(context_bar)
+
+        self.inner = Adw.OverlaySplitView(content=center, sidebar=panel, collapsed=False,
+                                          sidebar_position=Gtk.PackType.END,
+                                          min_sidebar_width=260, max_sidebar_width=320)
+        self.panel_toggle.bind_property("active", self.inner, "show-sidebar",
+                                        GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        # Window controls belong at the far right, on whichever pane is outermost.
+        self.inner.connect("notify::show-sidebar", lambda split, _: self.center_bar.set_show_end_title_buttons(
+            not split.get_show_sidebar()))
+        self.app_layout = Adw.OverlaySplitView(sidebar=sidebar, content=self.inner, collapsed=False,
+                                               min_sidebar_width=240, max_sidebar_width=300)
+        # The panel keeps the user's choice when the window narrows; the chat list folds away.
+        self.inner.set_pin_sidebar(True)
+        # Narrow or tiled windows fold the side panes over the conversation instead of squeezing it.
+        # This also covers the first frames of expanding, before the window has its new size.
+        for width, splits in ((1100, (self.inner,)), (820, (self.inner, self.app_layout))):
+            point = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f"max-width: {width}sp"))
+            for split in splits:
+                point.add_setter(split, "collapsed", True)
+            self.window.add_breakpoint(point)
+        self.window.connect("close-request", self.closing)
+
+    # Switching
+
+    def set_app_mode(self, on):
+        if on == self.app_mode or self.window is None:
+            return
+        if on and self.pinned:
+            # Unpin while the launcher still has focus, so the extension accepts the request.
+            self.pin_icon.set_active(False)
+        self.app_mode = self.expanded = on
+        self.expand.set_active(on)
+        if self.resize_animation:
+            self.resize_animation.skip()
+        self.window.set_content(None)
+        if on:
+            self.root.set_size_request(-1, -1)
+            self.clamp.set_child(self.root)
+            self.root.add_css_class("app")
+            self.window.set_content(self.app_layout)
+            width, height = self.app_size()
+            self.window.set_size_request(640, 480)
+            self.window.set_resizable(True)
+            self.window.set_default_size(width, height)
+            self.inner.set_show_sidebar(self.get_setting("context-panel", True))
+            if self.get_window_setting("maximized", False):
+                self.window.maximize()
+            self.history.set_max_content_height(self.room)
+            if self.sessions is None and not self.index.pending:
+                self.index.browse()
+        else:
+            self.save_app_size()
+            self.window.unmaximize()
+            self.clamp.set_child(None)
+            self.root.remove_css_class("app")
+            self.root.set_size_request(self.launcher_width, -1)
+            self.window.set_content(self.root)
+            self.window.set_size_request(self.launcher_width, 120)
+            self.window.set_default_size(self.launcher_width, -1)
+            self.window.set_resizable(False)
+        self.history.get_parent().set_vexpand(on)
+        self.handle.set_visible(not on)
+        self.heading.set_visible(not on and bool(self.title_label.get_label()))
+        for widget in (self.recent, self.expand, self.pin_icon):
+            widget.set_visible(not on)
+        self.search_title(self.reveal)
+        self.update_divider()
+        self.resize_thread()
+        self.draw_chats()
+        self.draw_context()
+        self.editor.grab_focus()
+
+    def closing(self, *_):
+        # Closing the big window returns Hermes to the launcher; any running reply carries on.
+        if self.app_mode:
+            self.set_app_mode(False)
+        return False
+
+    def get_window_setting(self, name, default):
+        try:
+            return self.config.get_boolean("window", name)
+        except GLib.Error:
+            return default
+
+    def app_size(self):
+        try:
+            width = self.config.get_integer("window", "width")
+            height = self.config.get_integer("window", "height")
+        except GLib.Error:
+            width, height = SIZE
+        return min(max(width, 640), self.screen_width - 48), min(max(height, 480), self.room)
+
+    def save_app_size(self):
+        maximized = self.window.is_maximized()
+        if not maximized and self.window.get_width() > self.launcher_width:
+            self.config.set_integer("window", "width", self.window.get_width())
+            self.config.set_integer("window", "height", self.window.get_height())
+        self.config.set_boolean("window", "maximized", maximized)
+        self.config.set_boolean("settings", "context-panel", self.inner.get_show_sidebar())
+        try:
+            self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config.save_to_file(str(self.preferences_path))
+        except (OSError, GLib.Error):
+            pass
+
+    # Recent chats
+
+    def draw_chats(self):
+        if not self.app_mode:
+            return
+        clear(self.chat_list)
+        if self.sessions is None:
+            self.chats_status.set_label("Loading conversations…")
+            return
+        query = self.chat_search.get_text().strip().casefold()
+        sessions = ranked(self.sessions, query, lambda s: (s.get("title") or s["sessionId"],))
+        self.chats_status.set_label("No matching chats." if self.sessions else "No conversations yet.")
+        for session in sessions[:80]:
+            row = Gtk.ListBoxRow(tooltip_text=session.get("title") or "Untitled chat")
+            row.session = session
+            box = Gtk.Box(orientation=VERTICAL, spacing=2, margin_top=3, margin_bottom=3)
+            box.append(Gtk.Label(label=session.get("title") or "Untitled chat", xalign=0,
+                                 ellipsize=Pango.EllipsizeMode.END))
+            stamp = str(session.get("updatedAt") or "")
+            if len(stamp) >= 16:
+                box.append(Gtk.Label(label=stamp[11:16], xalign=0, css_classes=["caption", "dim-label"]))
+            row.set_child(box)
+            self.chat_list.append(row)
+            if session["sessionId"] == self.backend.session:
+                self.chat_list.select_row(row)
+
+    def chat_header(self, row, before):
+        label = day(row.session.get("updatedAt"))
+        if before is not None and day(before.session.get("updatedAt")) == label:
+            row.set_header(None)
+        elif not isinstance(row.get_header(), Gtk.Label) or row.get_header().get_label() != label:
+            row.set_header(header(label))
+
+    def open_chat(self, _, row):
+        session = row.session
+        if session["sessionId"] == self.backend.session:
+            self.editor.grab_focus()
+            return
+        if self.busy or self.recording:
+            self.notice("Finish the current request before switching chats.")
+            self.draw_chats()
+            return
+        if self.saved_draft is None:
+            # Keep the draft; restoring a chat starts from a reset.
+            bound = self.buffer.get_iter_at_mark(self.buffer.get_selection_bound()).get_offset()
+            self.saved_draft = (self.input(), self.buffer.props.cursor_position, bound)
+        self.restore(session)
+
+    def new_chat(self):
+        if self.busy:
+            self.notice("Finish the current request before starting a new chat.")
+            return
+        self.reset()
+        self.chat_list.unselect_all()
+
+    def refresh_chats(self):
+        if self.app_mode and not self.index.pending:
+            self.index.browse()
+
+    # In this chat
+
+    def draw_context(self):
+        if not getattr(self, "app_mode", False):
+            return
+        clear(self.context_box)
+        files = {}
+        child = self.thread.get_first_child()
+        while child:
+            if isinstance(child, AnswerView):
+                files.update(dict.fromkeys(child.files))
+            child = child.get_next_sibling()
+        groups = [("In draft", self.items), ("Sent", self.chat_items)]
+        if not (self.items or self.chat_items or files):
+            empty = Adw.StatusPage(icon_name="mail-attachment-symbolic", title="Nothing attached yet",
+                                   description="Selections, screenshots and files you share appear here, "
+                                               "with files Hermes mentions.",
+                                   css_classes=["compact"], vexpand=True)
+            self.context_box.append(empty)
+            return
+        for title, items in groups:
+            if not items:
+                continue
+            self.context_box.append(header(title))
+            rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            for name, block in items:
+                row = Adw.ActionRow(title=name, subtitle=summary(block), use_markup=False,
+                                    title_lines=1, subtitle_lines=3)
+                row.add_prefix(Gtk.Image(icon_name=chip_icon(name, block)))
+                rows.append(row)
+            self.context_box.append(rows)
+        if files:
+            self.context_box.append(header("Mentioned in replies"))
+            rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            for path in files:
+                row = Adw.ActionRow(title=path.name, subtitle=home(path.parent), use_markup=False,
+                                    title_lines=1, subtitle_lines=1)
+                row.add_prefix(Gtk.Image(icon_name="text-x-generic-symbolic"))
+                button = Gtk.Button(label="Open", valign=Gtk.Align.CENTER, tooltip_text=str(path))
+                button.connect("clicked", self.open_mentioned, path)
+                row.add_suffix(button)
+                rows.append(row)
+            self.context_box.append(rows)
+
+    def open_mentioned(self, button, path):
+        try:
+            Gio.AppInfo.launch_default_for_uri(path.as_uri(), button.get_display().get_app_launch_context())
+        except GLib.Error as exc:
+            self.notice(exc.message)

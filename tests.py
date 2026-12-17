@@ -578,6 +578,27 @@ def gui():
             assert app.jump.get_visible()
             app.jump.emit("clicked")
             assert app.follow and not app.jump.get_visible()
+            # Expanded: a normal resizable window that keeps the chat and never hides on Escape.
+            assert app.app_mode and app.window.get_resizable() and app.window.get_content() is app.app_layout
+            assert app.root.get_parent() is app.clamp and not app.handle.get_visible()
+            while app.window.get_width() <= app.launcher_width:
+                yield
+            assert app.quick_key(Gdk.KEY_e, ctrl) and not app.app_mode
+            assert app.window.get_content() is app.root and not app.window.get_resizable()
+            assert app.title_label.get_label() and app.heading.get_visible()
+            app.run_action("expand")
+            assert app.app_mode and app.app_title.get_title() == app.title_label.get_label()
+            app.attach("Note", {"type": "text", "text": "Clipboard: Example"})
+            assert app.context_box.get_first_child() is not None
+            app.remove_item(None, app.items[0])
+            app.key(None, Gdk.KEY_Escape, 0, plain)
+            assert app.window.get_visible() and app.app_mode
+            app.window.close()
+            assert not app.app_mode and not app.window.get_visible()
+            app.activate()
+            assert app.window.get_visible() and not app.app_mode
+            while app.window.get_width() > app.launcher_width:
+                yield
             app.activate()
             assert not app.window.get_visible()
             app.activate()

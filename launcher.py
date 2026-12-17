@@ -10,114 +10,131 @@ from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 from answers import VISUAL_HINT, Answers, markup, tool_text
 from backend import Hermes
 import companion
+from appmode import AppMode
 from shortcuts import CAPTURES
 from desktop import Desktop
 from palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS
 
 CSS = """
+/* Tokens. One accent (the system's) marks the single primary action. Everything else sits on
+   three neutral surfaces and uses four radii: 6 keycap, 8 control, 12 card, 18 window. */
+.hermes { --surface: alpha(currentColor, .075); --raised: alpha(currentColor, .045);
+          --sunken: alpha(black, .06); --hairline: alpha(currentColor, .08); }
+
 /* Start view */
-.handle { padding: 7px; }
-.grip { background: alpha(currentColor, .18); border-radius: 2px; }
+.handle { padding: 8px 7px 4px; }
+.grip { background: alpha(currentColor, .16); border-radius: 2px; }
 .handle:hover .grip { background: var(--accent-color); }
 .pin:checked { color: var(--accent-color); background: alpha(var(--accent-color), .14); }
-.starters { padding: 0 22px 17px; }
-.starters button { font-size: .93em; font-weight: 500; border-radius: 99px; padding: 5px 14px;
-    --from: var(--accent-color); --to: var(--accent-color);
-    color: color-mix(in srgb, var(--from) 80%, currentColor);
-    background-image: linear-gradient(110deg, color-mix(in srgb, var(--from) 16%, transparent),
-                                              color-mix(in srgb, var(--to) 16%, transparent));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--from) 18%, transparent);
-    transition: background-image 160ms ease-out, transform 160ms ease-out; }
-.starters button:hover {
-    background-image: linear-gradient(110deg, color-mix(in srgb, var(--from) 28%, transparent),
-                                              color-mix(in srgb, var(--to) 28%, transparent)); }
-.starters button.t-warm { --from: var(--orange-4); --to: var(--red-3); }
-.starters button.t-violet { --from: var(--purple-3); --to: var(--blue-3); }
-.starters button.t-fresh { --from: var(--green-4); --to: var(--blue-2); }
-.motion .starters button:hover { transform: translateY(-2px) rotate(-1deg); }
-.motion .starters button:active { transform: scale(0.95); }
-.motion .pip-button:active { transform: scale(0.88); }
-.visual { padding: 12px; border-radius: 12px; background: alpha(currentColor, .045); }
-.visual .cell { padding: 7px 9px; border-bottom: 1px solid alpha(currentColor, .09); }
-.visual .node { background: alpha(var(--accent-color), .14); color: var(--accent-color);
-    min-width: 26px; min-height: 26px; border-radius: 13px; font-weight: 600; }
-.visual progressbar trough, .visual progressbar progress { min-height: 8px; border-radius: 5px; }
+.starters { padding: 0 14px 14px; }
+.starters button { border-radius: 12px; padding: 12px; background: var(--raised); font-weight: 600;
+    transition: background-color 160ms ease-out, transform 160ms ease-out; }
+.starters button:hover { background: var(--surface); }
+.starters button image { opacity: .75; }
+.motion .starters button:hover { transform: translateY(-1px); }
+.motion .starters button:active { transform: scale(0.97); }
+.motion .pip-button:active { transform: scale(0.9); }
 
-.starting .composer { padding: 9px 18px 17px 16px; }
-.starting .composer:focus-within { box-shadow: none; }
-.starting .composer textview, .starting .hint { font-size: 1.05em; }
-.shortcuts { padding: 5px 14px 7px; background: alpha(currentColor, .025);
-             box-shadow: inset 0 1px alpha(currentColor, .07); }
-.shortcuts button { padding: 4px 8px; min-height: 23px; font-size: .92em;
-                    font-weight: 400; color: alpha(currentColor, .72); }
-.shortcuts button:hover, .shortcuts button:focus-visible { color: var(--accent-color); }
+.starting .composer { padding: 6px 14px 14px; }
+.starting .composer textview, .starting .hint { font-size: 1.2em; }
+.shortcuts { padding: 6px 8px; background: var(--sunken); box-shadow: inset 0 1px var(--hairline); }
+.shortcuts button { padding: 0 10px; min-height: 32px; border-radius: 8px; font-weight: 400;
+                    color: alpha(currentColor, .8); }
+.shortcuts button:hover, .shortcuts button:focus-visible { color: currentColor; background: var(--raised); }
+.shortcuts .keycap { margin-left: 2px; }
+
 /* Composer */
-.composer { padding: 10px 12px 10px 10px; }
-.composer:focus-within { box-shadow: inset 0 2px color-mix(in srgb, var(--accent-color) 40%, transparent); }
+.composer { padding: 10px 14px; }
 .dropping { box-shadow: inset 0 0 0 2px var(--accent-color);
-            background: color-mix(in srgb, var(--accent-bg-color) 10%, transparent); }
+            background: alpha(var(--accent-bg-color), .1); }
 .composer textview, .composer text { background: transparent; }
 .motion .composer { transition: padding 240ms ease-out; }
 .motion .composer textview, .motion .hint { transition: font-size 240ms ease-out; }
 .composer textview, .hint { font-size: 1.12em; }
 .hint .keycap { font-size: 0.78em; }
-.divider { opacity: 0.55; }
-.send { min-width: 36px; min-height: 36px; padding: 0;
-        transition: background-color 160ms ease-out, color 160ms ease-out, opacity 160ms ease-out; }
-.send:disabled { opacity: 0.45; }
-.send.busy { background-color: color-mix(in srgb, var(--error-color) 16%, transparent); color: var(--error-color); }
-.send.busy:hover { background-color: color-mix(in srgb, var(--error-color) 24%, transparent); }
+.pip-button { min-width: 44px; min-height: 44px; padding: 0; border-radius: 22px; background: var(--raised);
+              transition: background-color 200ms ease-out; }
+.pip-button:hover { background: var(--surface); }
+.pip-button.attention { background: alpha(var(--warning-color), .2); }
+.pip-button.listening { background: alpha(var(--accent-bg-color), .16); }
+.pip-button.oops { background: alpha(var(--error-color), .12); }
+.divider { background: var(--hairline); }
+.send { min-width: 40px; min-height: 40px; padding: 0;
+        transition: background-color 160ms ease-out, color 160ms ease-out; }
+.send:disabled { background: var(--raised); color: alpha(currentColor, .4); }
+.send.busy { background: alpha(var(--error-color), .14); color: var(--error-color); }
+.send.busy:hover { background: alpha(var(--error-color), .22); }
 
 /* Thread */
-.conversation { padding: 5px 12px 2px 18px; }
-.conversation button { min-width: 26px; min-height: 26px; padding: 1px; }
-.thread { padding: 8px 18px 14px 18px; }
-.question { background: var(--accent-bg-color); color: var(--accent-fg-color);
-            padding: 8px 14px; border-radius: 20px 20px 6px 20px; }
-.question-files { font-size: 0.85em; opacity: 0.8; }
-.answer { line-height: 1.35; }
-.answer-actions button { min-height: 24px; min-width: 24px; padding: 2px 8px; font-size: 0.85em; }
+.conversation { padding: 6px 20px 6px 20px; }
+.conversation button { min-width: 32px; min-height: 32px; padding: 0; }
+.thread { padding: 8px 20px 16px 20px; }
+.question { background: alpha(var(--accent-bg-color), .14); padding: 10px 14px; border-radius: 12px; }
+.question-files { font-size: 0.85em; opacity: 0.75; }
+.answer { line-height: 1.4; }
+.answer-actions button { min-height: 30px; min-width: 30px; padding: 0 10px; border-radius: 8px; font-size: 0.9em; }
 .answer-actions button.done { color: var(--success-color); }
 .status { font-size: 0.92em; }
-.failure { color: var(--error-color); background: color-mix(in srgb, var(--error-color) 9%, transparent);
-           padding: 8px 12px; border-radius: 10px; }
-.tool { background: color-mix(in srgb, currentColor 5%, transparent); border-radius: 10px; padding: 0; }
-.tool title { padding: 6px 10px; border-radius: 10px; }
-.tool title:hover { background: color-mix(in srgb, currentColor 5%, transparent); }
+.failure { color: var(--error-color); background: alpha(var(--error-color), .09);
+           padding: 10px 14px; border-radius: 12px; }
+.tool { background: var(--raised); box-shadow: inset 0 0 0 1px var(--hairline); border-radius: 12px; padding: 0; }
+.tool title { padding: 8px 12px; border-radius: 12px; }
+.tool title:hover { background: var(--raised); }
+.tool .tool { box-shadow: none; background: none; }
 .tool .tool-body { padding: 2px 12px 10px 12px; font-size: 0.85em; }
 .tool .tool-state.completed { color: var(--success-color); }
 .tool .tool-state.failed { color: var(--error-color); }
+.visual { padding: 14px 16px; border-radius: 12px; background: var(--raised);
+          box-shadow: inset 0 0 0 1px var(--hairline); }
+.visual .cell { padding: 7px 9px; border-bottom: 1px solid var(--hairline); }
+.visual .node { background: alpha(var(--accent-color), .14); color: var(--accent-color);
+    min-width: 26px; min-height: 26px; border-radius: 13px; font-weight: 600; }
+.visual progressbar trough, .visual progressbar progress { min-height: 10px; border-radius: 5px; }
+.code { background: var(--surface); border-radius: 8px; padding: 8px 10px; }
 
-/* Permission card */
-.permission { margin: 0 12px 10px 12px; padding: 12px 14px; border-radius: 14px;
+/* Permission card: the same card shape, tinted with the system warning colour */
+.permission { margin: 0 14px 12px 14px; padding: 14px 16px; border-radius: 12px;
               background: color-mix(in srgb, var(--warning-color) 10%, var(--window-bg-color));
-              box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning-color) 28%, transparent); }
-.permission button.allow { background: #e0a020; color: #1f1d24; }
-.permission button.allow:hover { background: #efb443; }
-.code { background: color-mix(in srgb, currentColor 6%, transparent); border-radius: 8px; padding: 8px 10px; }
+              box-shadow: inset 0 0 0 1px alpha(var(--warning-color), .4); }
+.permission .warning-icon { color: var(--warning-color); }
+.permission button { border-radius: 8px; padding: 0 14px; min-height: 34px; }
 
 /* Palette */
 .palette list { background: transparent; }
-.palette row { border-radius: 9px; margin: 1px 6px; transition: background-color 110ms ease-out; }
-.palette row:selected { background: color-mix(in srgb, var(--accent-bg-color) 16%, transparent); }
-.palette row:selected .row-icon { color: var(--accent-color); }
-.palette .row-icon { opacity: 0.8; }
-.palette .row-sub { font-size: 0.86em; }
-.keycap { font-size: 0.8em; font-weight: 600; padding: 1px 6px; border-radius: 6px;
-          background: color-mix(in srgb, currentColor 8%, transparent);
-          box-shadow: inset 0 -1px color-mix(in srgb, currentColor 14%, transparent); }
-.palette-footer { padding: 6px 16px 8px 16px; margin-top: 4px;
-                  border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent); font-size: 0.8em; }
+.palette row { border-radius: 10px; margin: 1px 8px; transition: background-color 110ms ease-out; }
+.palette row:selected { background: alpha(var(--accent-bg-color), .14); }
+.palette row:selected .row-icon { color: var(--accent-color); opacity: 1; }
+.palette .row-icon { opacity: 0.75; }
+.palette .row-title { font-weight: 600; }
+.palette .row-sub { font-size: 0.88em; }
+.keycap { font-size: 0.8em; font-weight: 600; padding: 1px 6px; border-radius: 6px; background: var(--surface);
+          box-shadow: inset 0 -1px alpha(currentColor, .12); }
+.palette-footer { padding: 8px 20px; margin-top: 6px; background: var(--sunken);
+                  box-shadow: inset 0 1px var(--hairline); font-size: 0.82em; }
 .note { padding: 2px 0; }
 
-/* Attachment chips */
-.chip { font-weight: normal; padding: 3px 6px 3px 9px; min-height: 26px; border-radius: 99px; font-size: 0.88em;
-        background: color-mix(in srgb, var(--accent-bg-color) 12%, transparent);
-        transition: background-color 130ms ease-out; }
-.chip:hover { background: color-mix(in srgb, var(--accent-bg-color) 20%, transparent); }
+/* Attachments and suggestions */
+.chip { font-weight: normal; padding: 0 4px 0 10px; min-height: 30px; border-radius: 99px; font-size: 0.9em;
+        background: var(--surface); transition: background-color 130ms ease-out; }
+.chip:hover { background: alpha(currentColor, .11); }
 .chip .chip-close { opacity: 0.55; transition: opacity 130ms ease-out, color 130ms ease-out; }
-.chip button { padding: 0 4px; min-width: 20px; min-height: 24px; font-weight: normal; border-radius: 99px; }
+.chip button { padding: 0 4px; min-width: 22px; min-height: 26px; font-weight: normal; border-radius: 99px; }
 .chip .chip-close:hover { opacity: 1; color: var(--error-color); }
+.suggestion { border-radius: 8px; padding: 0 12px; min-height: 30px; background: var(--raised); font-weight: 500; }
+.suggestion:hover { background: var(--surface); }
+
+/* App window: the same pieces, laid out as a reading column with a floating composer */
+.app .thread { padding: 18px 24px 24px 24px; }
+.app .composer { margin: 0 16px 12px 16px; padding: 10px 12px; border-radius: 18px; background: var(--raised);
+                 box-shadow: inset 0 0 0 1px var(--hairline); }
+.app .composer:focus-within { box-shadow: inset 0 0 0 1px alpha(var(--accent-color), .45); }
+.app .starters { padding: 0 16px 12px; }
+.app .shortcuts { background: none; box-shadow: none; padding: 0 12px 12px; }
+.app .permission { margin: 0 16px 12px 16px; }
+.app .palette-footer { background: none; }
+.side-heading { margin: 14px 6px 4px 6px; font-size: .86em; }
+.context { padding: 4px 14px 18px 14px; }
+.context row { min-height: 48px; }
 
 /* Motion */
 @keyframes float-in {
@@ -185,7 +202,7 @@ def keycap(text):
     return Gtk.Label(label=text, css_classes=["keycap", "dim-label"], valign=CENTER)
 
 
-class Launcher(Adw.Application, Desktop, Palette, Answers):
+class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
     def __init__(self):
         super().__init__(application_id="io.github.HermesLauncher")
         self.initial_request = None
@@ -268,14 +285,22 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         if self.window is None:
             self.build()
         elif self.window.get_visible():
-            self.window.hide()
-            return
+            # Copilot always means "show or hide Hermes". The app window is minimized rather than
+            # closed, so its chat and size stay where they are; a later press brings it back.
+            if not self.app_mode:
+                self.window.hide()
+                return
+            if self.window.is_active() and not self.window.is_suspended():
+                self.window.minimize()
+                return
         self.present_launcher()
 
     def draw_pip(self, *_):
         state = self.window.pip_state
         label = companion.LABELS[state]
-        self.mark.set_child(companion.Pip(state, 28))
+        self.mark.set_child(companion.Pip(state, 30))
+        # The round well behind Pip picks up the state's colour, so the mood reads at a glance.
+        self.mark.set_css_classes(["flat", "circular", "pip-button", state.removesuffix("-img")])
         self.mark.set_tooltip_text(label + " · Quick actions (/) · Hold Ctrl+Space to dictate")
         self.mark.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
                                   [label, "Quick actions (/) · Hold Ctrl+Space to dictate"])
@@ -363,13 +388,15 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         monitors = display.get_monitors()
         sizes = [m.get_geometry() for m in monitors]
         width = min([730] + [m.width - 48 for m in sizes])
+        self.launcher_width = width
+        self.screen_width = min([m.width for m in sizes] or [width + 48])
         self.limit = min([480] + [int(m.height * .5) for m in sizes])
         self.room = min([1080] + [m.height for m in sizes]) - 96
         self.expanded = False
         self.resize_animation = None
         self.window = companion.LauncherWindow(application=self, title="Hermes Launcher",
             default_width=width, resizable=False, hide_on_close=True,
-            width_request=width, height_request=-1)
+            width_request=width, height_request=120)
         self.window.connect("notify::is-active", self.focus_changed)
         self.window.connect("hide", self.hidden)
         self.was_active = False
@@ -378,15 +405,16 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         keys.connect("key-pressed", self.key)
         keys.connect("key-released", self.released)
         self.window.add_controller(keys)
-        root = Gtk.Box(orientation=VERTICAL, width_request=width)
+        root = Gtk.Box(orientation=VERTICAL, width_request=width, css_classes=["hermes"])
         self.root = root
         self.fade = None
         self.welcome_rows = []
         self.grow_pending = False
         self.window.set_content(root)
-        grip = Gtk.Box(width_request=40, height_request=3, halign=CENTER, css_classes=["grip"])
-        root.append(Gtk.WindowHandle(child=grip, css_classes=["handle"],
-                                     tooltip_text="Drag to move · Pin to keep in place"))
+        grip = Gtk.Box(width_request=36, height_request=4, halign=CENTER, css_classes=["grip"])
+        self.handle = Gtk.WindowHandle(child=grip, css_classes=["handle"],
+                                       tooltip_text="Drag to move · Pin to keep in place")
+        root.append(self.handle)
         self.thread = Gtk.Box(orientation=VERTICAL, spacing=14, css_classes=["thread"])
         self.history = scroll(self.thread, self.limit)
         self.adj = self.history.get_vadjustment()
@@ -399,10 +427,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.title_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
                                      css_classes=["caption-heading", "dim-label"])
         self.heading.append(self.title_label)
-        self.expand = Gtk.ToggleButton(icon_name="view-fullscreen-symbolic",
-                                       tooltip_text="Expand conversation", css_classes=["flat", "circular"])
-        self.expand.connect("toggled", self.toggle_size)
-        self.heading.append(self.expand)
         root.append(self.heading)
         overlay = Gtk.Overlay(child=self.history)
         self.jump = Gtk.Button(icon_name="go-down-symbolic", tooltip_text="Jump to latest",
@@ -411,7 +435,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.jump.connect("clicked", self.jump_latest)
         overlay.add_overlay(self.jump)
         root.append(overlay)
-        self.permissions = Gtk.Box(orientation=VERTICAL, spacing=10, css_classes=["permission"])
+        self.permissions = Gtk.Box(orientation=VERTICAL, spacing=12, css_classes=["permission"])
         root.append(self.permissions)
         self.approvals = {}
         self.line = Gtk.Separator(css_classes=["divider"])
@@ -454,21 +478,30 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
                                          css_classes=["flat", "circular", "pin"],
                                          tooltip_text="Pin window (Ctrl+P)")
         self.pin_icon.connect("toggled", lambda button: self.set_pinned(button.get_active()))
+        # Always beside the pin, in the start view and during a chat, so it is easy to find.
+        self.expand = Gtk.ToggleButton(icon_name="view-fullscreen-symbolic", valign=CENTER,
+                                       tooltip_text="Open in a window (Ctrl+E)", css_classes=["flat", "circular"])
+        self.expand.connect("toggled", self.toggle_size)
+        bar.append(self.expand)
         bar.append(self.pin_icon)
         bar.append(self.button)
-        self.starters = Adw.WrapBox(child_spacing=8, line_spacing=6, css_classes=["starters"])
-        for title, prompt, tint in (
-            ("Explain a concept", "Explain in plain language, with an example: ", "t-warm"),
-            ("Compare options", "Compare these options in a table and recommend one: ", "t-violet"),
-            ("Plan a task", "Show me the steps to ", "t-fresh"),
+        self.starters = Gtk.Box(spacing=8, homogeneous=True, css_classes=["starters"])
+        for title, prompt, icon in (
+            ("Explain a concept", "Explain in plain language, with an example: ", "emoji-objects-symbolic"),
+            ("Compare options", "Compare these options in a table and recommend one: ", "view-dual-symbolic"),
+            ("Plan a task", "Show me the steps to ", "view-list-ordered-symbolic"),
         ):
-            button = Gtk.Button(label=title, css_classes=["flat", tint], tooltip_text=prompt.strip())
+            content = Gtk.Box(orientation=VERTICAL, spacing=10)
+            content.append(Gtk.Image(icon_name=icon, pixel_size=16, halign=Gtk.Align.START))
+            content.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+            button = Gtk.Button(child=content, css_classes=["flat"], tooltip_text=prompt.strip())
             button.connect("clicked", lambda _, draft=prompt: self.fill(draft))
             self.starters.append(button)
         root.append(self.welcome(self.starters))
         self.build_shortcuts()
         root.append(self.welcome(self.shortcuts))
         self.reveal.connect("notify::reveal-child", self.update_welcome)
+        self.init_app_mode()
         self.reset()
         for widget in (self.history, self.chips, self.mic):
             widget.connect("notify::visible", self.update_welcome)
@@ -486,7 +519,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
 
     def grow_history(self, *_):
         # The first message opens the thread from nothing, in step with the start view folding away.
-        if not self.grow_pending:
+        if not self.grow_pending or self.app_mode:
             return
         self.grow_pending = False
         if not self.root.has_css_class("motion"):
@@ -516,6 +549,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             actions.append(shortcut(action, title))
         self.shortcuts.append(actions)
         self.recent = shortcut("history", "Recent chats")
+        self.recent.get_child().append(keycap("Ctrl H"))
         self.recent.set_tooltip_text("Resume a conversation (Ctrl+H)")
         self.recent.set_valign(CENTER)
         self.shortcuts.append(self.recent)
@@ -544,7 +578,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             self.consume_selection()
         elif self.was_active and not self.modal:
             self.voice_end(True)
-            if not self.pinned and self.get_setting("dismiss"):
+            if not self.pinned and not self.app_mode and self.get_setting("dismiss"):
                 window.hide()
 
     def key(self, controller, key, code, mods):
@@ -554,7 +588,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         if self.quick_key(key, mods):
             return True
         if key == Gdk.KEY_Escape:
-            self.window.hide()
+            # Escape dismisses the launcher, but never closes the app window.
+            if self.app_mode:
+                self.editor.grab_focus()
+            else:
+                self.window.hide()
         elif (key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self.editor.has_focus()
               and not mods & Gdk.ModifierType.SHIFT_MASK):
             if not self.busy:
@@ -566,21 +604,26 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
     def search_title(self, drawer, *_):
         # The Shell extension anchors the composer while results change height.
         searching = drawer.get_reveal_child() or drawer.get_child_revealed()
-        self.window.set_title("Quick actions — Hermes Launcher" if searching else "Hermes Launcher")
+        if getattr(self, "app_mode", False):
+            self.window.set_title("Hermes")
+        else:
+            self.window.set_title("Quick actions — Hermes Launcher" if searching else "Hermes Launcher")
 
     def set_title(self, title):
         self.title_label.set_label(" ".join(title.split())[:120])
-        self.heading.show()
+        self.app_title.set_title(self.title_label.get_label())
+        self.heading.set_visible(not self.app_mode)
         self.follow = True
         self.resize_thread()
 
     def toggle_size(self, button):
-        self.expanded = button.get_active()
-        button.set_icon_name("view-restore-symbolic" if self.expanded else "view-fullscreen-symbolic")
-        button.set_tooltip_text("Compact conversation" if self.expanded else "Expand conversation")
-        self.resize_thread()
+        self.set_app_mode(button.get_active())
 
     def resize_thread(self):
+        if getattr(self, "app_mode", False):
+            # The app window's thread simply fills the space above the composer.
+            self.panel.set_max_content_height(min(320, self.room // 3))
+            return
         # Keep room for the composer, even with a permission or palette open.
         width = self.root.get_width() or self.root.get_size_request()[0]
         extras = sum(widget.measure(VERTICAL, width).natural for widget in
@@ -615,6 +658,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.latest_actions = None
         self.latest_paste = None
         self.heading.hide()
+        self.title_label.set_label("")
+        self.app_title.set_title("New chat")
+        self.chat_items = []
         self.jump.hide()
         self.history.hide()
         self.expand.set_active(False)
@@ -640,6 +686,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.hint.set_label(random.choice(GREETINGS))
         self.buffer.set_text("")
         self.changed()
+        self.draw_context()
         self.editor.grab_focus()
 
     def changed(self, *_):
@@ -664,7 +711,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.update_suggestions()
 
     def update_divider(self):
-        self.line.set_visible(self.history.get_visible() or self.reveal.get_reveal_child() or bool(self.approvals))
+        self.line.set_visible(not getattr(self, "app_mode", False) and (
+            self.history.get_visible() or self.reveal.get_reveal_child() or bool(self.approvals)))
 
     def track_scroll(self, adj):
         self.follow = adj.get_upper() - adj.get_page_size() - adj.get_value() < 24
@@ -733,6 +781,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         self.tools = {}
         self.history.show()
         self.sent_items = self.items[:]
+        self.chat_items.extend(item for item in self.sent_items if item not in self.chat_items)
         self.items.clear()
         self.draw_chips()
         self.thread.append(self.bubble(text, [name for name, _ in self.sent_items]))
@@ -910,6 +959,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             if kind == "error" and self.sent and not self.buffer.get_char_count() and not self.items:
                 self.reuse_prompt(False)
             self.changed()
+            self.draw_context()
+            self.refresh_chats()
 
     def show_permission(self):
         self.update_pip()
@@ -922,9 +973,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
             return
         ident, call = next(iter(self.approvals.items()))
         head = Gtk.Box(spacing=10)
-        head.append(companion.Pip("attention"))
+        # Pip already shows the attention mood in the composer, so the card uses the plain warning icon.
+        head.append(Gtk.Image(icon_name="dialog-warning-symbolic", pixel_size=20, valign=CENTER,
+                              css_classes=["warning-icon"]))
         titles = Gtk.Box(orientation=VERTICAL, valign=CENTER)
-        titles.append(Gtk.Label(label="Hermes wants to run an action", xalign=0, css_classes=["heading"]))
+        titles.append(Gtk.Label(label="Allow this action?", xalign=0, css_classes=["heading"]))
         name = call.get("title")
         if name:
             titles.append(Gtk.Label(label=name, xalign=0, ellipsize=Pango.EllipsizeMode.END,
@@ -938,8 +991,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers):
         code = label(details, "monospace", "caption")
         self.permissions.append(Gtk.Frame(child=scroll(code, 120), css_classes=["code", "flat"]))
         buttons = Gtk.Box(halign=END, spacing=8)
-        for allow, text, style in [(False, "Deny", "flat"), (True, "Allow once", "allow")]:
-            btn = Gtk.Button(label=text, css_classes=[style])
+        for allow, text, style in [(False, "Deny", []), (True, "Allow once", ["suggested-action"])]:
+            btn = Gtk.Button(label=text, css_classes=style)
             btn.connect("clicked", self.decide, ident, allow)
             buttons.append(btn)
         self.permissions.append(buttons)
