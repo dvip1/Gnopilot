@@ -161,7 +161,7 @@ class AppMode:
             self.root.set_size_request(self.launcher_width, -1)
             self.window.set_content(self.root)
             self.window.set_size_request(self.launcher_width, 120)
-            self.window.set_default_size(self.launcher_width, -1)
+            self.window.set_default_size(self.launcher_width, 0)
             self.window.set_resizable(False)
         self.history.get_parent().set_vexpand(on)
         self.handle.set_visible(not on)

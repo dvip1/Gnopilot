@@ -29,9 +29,9 @@ export default class HermesBridge extends Extension {
                 this._window = win;
                 this._resize = win.connect('size-changed', () => this._center(win));
                 this._closed = win.connect('unmanaged', () => this._untrack());
+                this._appCentered = false;
             }
             this._bottom = null;
-            this._appCentered = false;
             this._center(win);
         });
         this._focus = global.display.connect('notify::focus-window', () => this._track());
@@ -40,6 +40,11 @@ export default class HermesBridge extends Extension {
 
     _untrack() {
         if (this._window) {
+            // Raising the app window from a shortcut remaps it as a new window. Remember where
+            // the user put it so it comes back there instead of jumping to the centre.
+            const win = this._window;
+            const maximized = win.is_maximized?.() ?? win.get_maximized?.();
+            this._appFrame = win.allows_resize() && !maximized ? win.get_frame_rect() : null;
             this._window.disconnect(this._resize);
             this._window.disconnect(this._closed);
             this._window = null;
@@ -54,7 +59,13 @@ export default class HermesBridge extends Extension {
         const app = win.allows_resize();
         if (app && (this._appCentered || (win.is_maximized?.() ?? win.get_maximized?.())))
             return;
+        const saved = app ? this._appFrame : null;
         this._appCentered = app;
+        this._appFrame = null;
+        if (saved && saved.width === win.get_frame_rect().width) {
+            win.move_frame(false, saved.x, saved.y);
+            return;
+        }
         const area = win.get_work_area_current_monitor();
         const frame = win.get_frame_rect();
         // Grow search results above the editor. Keep the original anchor when

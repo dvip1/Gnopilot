@@ -344,6 +344,16 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             self.mark.get_child().perk()
 
     def present_launcher(self):
+        if self.app_mode and self.window.get_visible() and not self.window.is_active():
+            # Wayland won't let a shortcut raise or unminimize a window that is already mapped:
+            # the Copilot command has no activation token, so present() is ignored. A freshly
+            # mapped window does get focus, so remap it, as the launcher does on every show.
+            self.raising = True
+            self.window.hide()
+            self.raising = False
+        if not self.window.get_visible():
+            # GTK remembers a minimize across unmapping; clear it so the window maps normally.
+            self.window.unminimize()
         self.answer_ready = False
         if self.slumped and not self.oops_timer:
             self.slump(True)
@@ -567,6 +577,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             self.root.remove_css_class("starting")
 
     def hidden(self, *_):
+        if getattr(self, "raising", False):
+            return
         self.root.remove_css_class("opening")
         self.pending_selection = False
         self.voice_end(True)

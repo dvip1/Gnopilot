@@ -593,6 +593,14 @@ def gui():
             app.remove_item(None, app.items[0])
             app.key(None, Gdk.KEY_Escape, 0, plain)
             assert app.window.get_visible() and app.app_mode
+            # Copilot on a minimized app window must remap it (Wayland ignores present() there).
+            app.window.minimize()
+            while app.window.is_active():
+                yield
+            app.present_launcher()
+            assert app.window.get_visible() and app.app_mode and app.window.get_content() is app.app_layout
+            while not app.window.is_active():
+                yield
             app.window.close()
             assert not app.app_mode and not app.window.get_visible()
             app.activate()
