@@ -15,7 +15,7 @@ from . import companion
 from .agents import driver_name
 from .answers import AnswerView, export_file
 from .const import (CHATS_LISTED, CHATS_SHOWN, CHATS_SIDEBAR_WIDTH, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW,
-                    WINDOW_MIN_SIZE)
+                    WINDOW_MIN_SIZE, WINDOW_SIZE)
 from .desktop import chip_icon, keycap
 from .palette import clear, ranked
 from .history import identity, local_time
@@ -96,6 +96,7 @@ class ChatRow(Gtk.ListBoxRow):
         self.set_tooltip_text(title)
         self.title.set_label(title)
         self.time.set_label(time)
+        self.time.set_visible(bool(time))
         self.detail.set_label(" · ".join(filter(None, (driver_name(session["instance"]), place))))
 
 
@@ -170,6 +171,7 @@ class AppMode:
         self.app_mode = False
         self.chat_items = []
         self._chat_row_ids = ()
+        self._size_reset = False
 
         # Recent chats
         self.chat_list = Gtk.ListBox(css_classes=["navigation-sidebar", "chats"])
@@ -201,6 +203,7 @@ class AppMode:
             if not btn.get_active():
                 return
             self.settings.layout.sidebar_topics = self.topics_toggle.get_active()
+            self.save_settings(failure=None)
             self._chat_row_ids = ()
             self.draw_chats()
 
@@ -214,8 +217,8 @@ class AppMode:
         new.connect("clicked", lambda *_: self.new_chat())
         self.new_button = new
         bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Chats"))
-        bar.pack_end(new)
         bar.pack_end(self.main_menu())
+        bar.pack_end(new)
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh from the selected agent")
         refresh.connect("clicked", lambda *_: self.load_sessions(force=True))
         bar.pack_start(refresh)
@@ -332,8 +335,8 @@ class AppMode:
     # The empty chat: Pip, a question, and a few ways to start
 
     def build_empty_chat(self):
-        self.empty_chat = Gtk.Box(orientation=VERTICAL, spacing=10, vexpand=True, valign=Gtk.Align.CENTER,
-                                  visible=False, css_classes=["empty-chat"])
+        inner = Gtk.Box(orientation=VERTICAL, spacing=10, vexpand=True, valign=Gtk.Align.CENTER,
+                        css_classes=["empty-chat"])
         self.hero = Gtk.Button(halign=Gtk.Align.CENTER, css_classes=["flat", "pip-hero"], focus_on_click=False,
                                tooltip_text="Hi, I’m Pip")
         self.hero.connect("clicked", lambda button: button.get_child().perk())
@@ -347,6 +350,7 @@ class AppMode:
                 (Gtk.Align.START, Gtk.Align.START, 30, 6))):
             stage.add_overlay(Gtk.Label(label="✦", can_target=False, halign=halign, valign=valign,
                                         margin_start=side, margin_end=side, margin_top=top,
+                                        accessible_role=Gtk.AccessibleRole.PRESENTATION,
                                         css_classes=["sparkle", f"sparkle-{index}"]))
         self.empty_title = Gtk.Label(label="What should we work on?", css_classes=["title-1"], wrap=True,
                                      justify=Gtk.Justification.CENTER)
@@ -370,7 +374,10 @@ class AppMode:
             starts.attach(button, index % 2, index // 2, 1, 1)
         for widget in (stage, self.empty_title, self.empty_detail,
                        Adw.Clamp(child=starts, maximum_size=640, margin_top=14)):
-            self.empty_chat.append(widget)
+            inner.append(widget)
+        self.empty_chat = Gtk.ScrolledWindow(child=inner, vexpand=True, visible=False,
+                                             hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                             vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
         self.root.insert_child_after(self.empty_chat, self.heading)
         self.draw_hero()
 
@@ -479,9 +486,8 @@ class AppMode:
             self.window.set_size_request(*WINDOW_MIN_SIZE)
             self.window.set_resizable(True)
             self.window.set_default_size(target_w, target_h)
-            has_context = bool(self.items or self.chat_items)
-            panel = self.settings.layout.context_panel
-            self.inner.set_show_sidebar(has_context if panel is None else panel)
+            self._size_reset = False
+            self.apply_context_panel()
             if self.settings.layout.maximized:
                 self.window.maximize()
             self.history.set_max_content_height(self.room)
@@ -499,7 +505,6 @@ class AppMode:
             self.window.set_resizable(False)
         self.history.get_parent().set_vexpand(on)
         self.sync_empty_chat(self.root.has_css_class("starting"))
-        self.handle.set_visible(not on)
         self.heading.set_visible(not on and bool(self.title_label.get_label()))
         for widget in (self.recent, self.expand, self.pin_icon):
             widget.set_visible(not on)
@@ -546,14 +551,35 @@ class AppMode:
         layout = self.settings.layout
         return min(layout.width, self.screen_width - 48), min(layout.height, self.room)
 
+    def apply_context_panel(self):
+        if getattr(self, "inner", None) is None:
+            return
+        panel = self.settings.layout.context_panel
+        has_context = bool(self.items or self.chat_items)
+        self.inner.set_show_sidebar(has_context if panel is None else panel)
+
+    def reset_app_size(self):
+        layout = self.settings.layout
+        layout.width, layout.height = WINDOW_SIZE
+        layout.maximized = False
+        self._size_reset = True
+        if getattr(self, "app_mode", False) and self.window is not None:
+            self.window.unfullscreen()
+            self.window.unmaximize()
+            self.window.set_default_size(*self.app_size())
+        return self.save_settings(failure=None)
+
     def save_app_size(self):
         layout = self.settings.layout
-        maximized = self.window.is_maximized()
-        if not maximized and not self.window.is_fullscreen() and self.window.get_width() > self.launcher_width:
-            layout.width = max(self.window.get_width(), WINDOW_MIN_SIZE[0])
-            layout.height = max(self.window.get_height(), WINDOW_MIN_SIZE[1])
-        layout.maximized = maximized
-        layout.context_panel = self.inner.get_show_sidebar()
+        if not getattr(self, "_size_reset", False):
+            maximized = self.window.is_maximized()
+            if not maximized and not self.window.is_fullscreen() and self.window.get_width() > self.launcher_width:
+                layout.width = max(self.window.get_width(), WINDOW_MIN_SIZE[0])
+                layout.height = max(self.window.get_height(), WINDOW_MIN_SIZE[1])
+            layout.maximized = maximized
+        self._size_reset = False
+        if layout.context_panel is not None:
+            layout.context_panel = self.inner.get_show_sidebar()
         self.save_settings(failure=None)
 
     def set_reading_width(self, width):

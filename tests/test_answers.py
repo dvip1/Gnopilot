@@ -16,7 +16,8 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from gnopilot.answers import AnswerView, CodeBlock, TABLE, TOOL_OUTPUT_LIMIT, Tool, Visual, markdown_tables, markup
+from gnopilot.answers import (AnswerView, CodeBlock, FILE_SCHEME, QUOTE, RULE, TABLE, TOOL_OUTPUT_LIMIT,
+                              Tool, Visual, inline_markup, markdown_blocks, markdown_tables, markup, prose_markup)
 
 
 class MarkdownTests(unittest.TestCase):
@@ -35,6 +36,50 @@ class MarkdownTests(unittest.TestCase):
         mismatched = "| A | B |\n| --- |"
         self.assertEqual(list(markdown_tables(mismatched)), [(None, mismatched)])
 
+    def test_nested_inline_markdown_and_file_links(self):
+        sample = (
+            "**1. `./setup --interactive` breaks `path`** — "
+            "[setup](file:///nonexistent/setup#L74-L84) and "
+            "[`card_web.py`](file:///nonexistent/card_web.py) and "
+            "*italic* _under_ foo_bar_baz ~~old~~ ***both*** "
+            "[Py](https://en.wikipedia.org/wiki/Python_(programming_language))"
+        )
+        rendered = markup(sample)
+        ok, _, text, _ = Pango.parse_markup(rendered, -1, "\x00")
+        self.assertTrue(ok)
+        self.assertNotIn("file://", text)
+        self.assertIn("setup:74-84", text)
+        self.assertIn("card_web.py", text)
+        self.assertIn("foo_bar_baz", text)
+        self.assertIn("<i>italic</i>", rendered)
+        self.assertIn("<i>under</i>", rendered)
+        self.assertIn("<s>old</s>", rendered)
+        self.assertIn("<b><i>both</i></b>", rendered)
+        self.assertIn("<b>1. <span", rendered)
+
+    def test_existing_file_link_uses_safe_scheme_and_nonexistent_stays_unlinked(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            real = Path(folder) / "demo.py"
+            real.write_text("print(1)\n")
+            linked = inline_markup(f"[demo.py]({real.as_uri()}#L1-L2)", links=True)
+            self.assertIn(f'href="{FILE_SCHEME}', linked)
+            self.assertIn("demo.py:1-2", linked)
+            missing = inline_markup("[missing.py](file:///nonexistent/missing.py#L5)", links=True)
+            self.assertNotIn("<a ", missing)
+            self.assertIn("missing.py:5", missing)
+
+    def test_markdown_blocks_rules_quotes_and_tasks(self):
+        src = "Intro\n\n---\n\n> Quoted line\n> Second line\n\n- [x] Done\n  - [ ] Nested"
+        parts = list(markdown_blocks(src))
+        self.assertEqual([k for k, _ in parts], [None, RULE, QUOTE, None])
+        self.assertEqual(parts[2][1], "Quoted line\nSecond line")
+        rendered = prose_markup(parts[3][1])
+        ok, _, text, _ = Pango.parse_markup(rendered, -1, "\x00")
+        self.assertTrue(ok)
+        self.assertIn("☑", text)
+        self.assertIn("☐", text)
+
 
 @unittest.skipUnless(Gdk.Display.get_default(), "requires a display")
 class AnswerWidgetTests(unittest.TestCase):
@@ -43,13 +88,16 @@ class AnswerWidgetTests(unittest.TestCase):
         label = view.get_first_child()
         self.assertEqual(label.get_text(), "<b>&")
         self.assertIn('href="https://example.com/?a=1&amp;b=2"', label.get_label())
-        for destination in ("javascript:alert", "file:///tmp/demo", "//example.com",
+        for destination in ("javascript:alert", "//example.com",
                             "https://", 'https://example.com/"quote', "https://example.com/a b"):
             with self.subTest(destination=destination):
                 source = f"[click]({destination})"
                 view.render(source)
                 self.assertEqual(label.get_text(), source)
                 self.assertNotIn("<a ", label.get_label())
+        view.render("[click](file:///nonexistent/demo)")
+        self.assertEqual(label.get_text(), "click")
+        self.assertNotIn("<a ", label.get_label())
         view.render("[unfinished](https://example.com", streaming=True)
         self.assertNotIn("<a ", label.get_label())
 

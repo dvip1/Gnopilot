@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError,
 
 from . import const
 
-SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,43}$")
 
 
 def secure_url(value):
@@ -130,6 +130,11 @@ class Provider(Section):
     base_url: str
     models: list[str] = Field(min_length=1, max_length=50)
 
+    @field_validator("name", mode="before")
+    @classmethod
+    def tidy_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
     @field_validator("base_url")
     @classmethod
     def base_url_secure(cls, value):
@@ -204,12 +209,20 @@ def write_private(path, text):
     """Write a file only this user can read, atomically."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temp = path.with_name(path.name + ".tmp")
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.chmod(temp, 0o600)
-    os.replace(temp, path)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def settings_path():

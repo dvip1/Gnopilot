@@ -5,16 +5,18 @@ the provider's address and models from settings.ini and its key from the keyring
 request, so the key never appears in argv, the environment, settings or the protocol stream.
 It answers in text and runs no tools.
 """
+import http.client
 import json
 from pathlib import Path
 import sys
 import threading
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 
 from . import const, credentials
-from .settings import Settings
+from .settings import Settings, is_loopback
 
 # Started as `python -c BOOT <package root> <provider id>`, so it needs no PYTHONPATH.
 BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from gnopilot.api_agent import main; main(sys.argv[2])"
@@ -32,6 +34,8 @@ class ProviderError(Exception):
 def status_message(status, detail=""):
     if status in (401, 403):
         return "The provider refused the API key. Replace it in Preferences → API Providers."
+    if status in (301, 302, 303, 307, 308):
+        return "The provider redirected the request. Redirects are not followed with an API key."
     if status == 429:
         return "The provider is rate limiting requests. Try again shortly."
     if status == 404:
@@ -61,22 +65,38 @@ def content_blocks(prompt, kind):
 
 
 def linked_file(uri):
+    if not uri.startswith("file://"):
+        return f"Attached resource: {uri}"
     path = Path(urllib.request.url2pathname(uri.removeprefix("file://")))
     try:
-        text = path.read_bytes()[:512 * 1024].decode("utf-8")
+        with path.open("rb") as handle:
+            raw = handle.read(512 * 1024 + 1)
+        truncated = len(raw) > 512 * 1024
+        text = raw[:512 * 1024].decode("utf-8", "replace" if truncated else "strict")
     except (OSError, UnicodeDecodeError):
         return f"Attached file path: {path}"
     return f"Attached file {path}:\n```\n{text}\n```"
 
 
+def anthropic_max_tokens(model):
+    if model.startswith(("claude-3-opus", "claude-3-sonnet", "claude-3-haiku")):
+        return 4096
+    if model.startswith("claude-3-5"):
+        return 8192
+    return const.PROVIDER_MAX_TOKENS
+
+
 def stream_anthropic(provider, key, model, system, history, cancelled):
     try:
         import anthropic
+        import httpx
     except ImportError:
         raise ProviderError("Install the Anthropic Python SDK (python3-anthropic or pip install anthropic).")
+    http_client = httpx.Client(follow_redirects=False, timeout=const.PROVIDER_TIMEOUT)
     client = anthropic.Anthropic(api_key=key, base_url=provider.base_url,
-                                 timeout=const.PROVIDER_TIMEOUT, max_retries=2)
-    request = dict(model=model, max_tokens=const.PROVIDER_MAX_TOKENS, messages=history)
+                                 timeout=const.PROVIDER_TIMEOUT, max_retries=2,
+                                 http_client=http_client)
+    request = dict(model=model, max_tokens=anthropic_max_tokens(model), messages=history)
     if system:
         request["system"] = system
     if model in const.ANTHROPIC_FALLBACK_MODELS:
@@ -100,41 +120,46 @@ def stream_anthropic(provider, key, model, system, history, cancelled):
         raise ProviderError(status_message(429))
     except anthropic.APIStatusError as error:
         raise ProviderError(status_message(error.status_code, error.message))
-    except anthropic.APIConnectionError:
+    except (anthropic.APIConnectionError, httpx.HTTPError, OSError):
         raise ProviderError("Can't reach the provider. Check your connection and its address.")
+    except anthropic.APIError as error:
+        raise ProviderError(f"Provider error. {str(error)[:200]}".strip())
+    finally:
+        http_client.close()
 
 
 def stream_openai(provider, key, model, system, history, cancelled):
     messages = ([{"role": "system", "content": system}] if system else []) + history
     body = json.dumps({"model": model, "messages": messages, "stream": True}).encode()
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(provider.base_url + "/chat/completions", data=body, method="POST",
-                                     headers={"Authorization": f"Bearer {key}",
-                                              "Content-Type": "application/json",
-                                              "Accept": "text/event-stream"})
+                                     headers=headers)
     try:
         response = credentials.open_with_key(request, timeout=const.PROVIDER_TIMEOUT)
+        with response:
+            for raw in response:
+                if cancelled.is_set():
+                    return
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    return
+                try:
+                    choice = json.loads(data)["choices"][0]
+                except (ValueError, KeyError, IndexError, TypeError):
+                    continue
+                text = (choice.get("delta") or {}).get("content")
+                if isinstance(text, str) and text:
+                    yield text
     except urllib.error.HTTPError as error:
         with error:
             raise ProviderError(status_message(error.code, error_detail(error)))
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError):
         raise ProviderError("Can't reach the provider. Check your connection and its address.")
-    with response:
-        for raw in response:
-            if cancelled.is_set():
-                return
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                return
-            try:
-                choice = json.loads(data)["choices"][0]
-            except (ValueError, KeyError, IndexError, TypeError):
-                continue
-            text = (choice.get("delta") or {}).get("content")
-            if isinstance(text, str) and text:
-                yield text
 
 
 def error_detail(error):
@@ -207,6 +232,7 @@ class Agent:
                 "authMethods": [],
             })
         elif method == "session/new":
+            self.provider = Settings.load().provider.get(self.ident)
             if self.provider is None:
                 self.reply(ident, error="This provider was removed. Choose another agent.")
                 return
@@ -230,6 +256,14 @@ class Agent:
         elif ident is not None:
             self.send(id=ident, error={"code": -32601, "message": "Unsupported method"})
 
+    def lookup_key(self, provider):
+        try:
+            return credentials.lookup(credentials.provider_id(self.ident))
+        except (LookupError, credentials.KeyringUnavailable):
+            if provider.kind == "openai" and is_loopback(urlsplit(provider.base_url).hostname or ""):
+                return ""
+            raise
+
     def prompt(self, ident, session_id, session, prompt):
         provider = self.provider
         content = content_blocks(prompt if isinstance(prompt, list) else [], provider.kind)
@@ -238,8 +272,9 @@ class Agent:
         while session.history and session.history[0]["role"] != "user":
             session.history.pop(0)
         answer = []
+        failed = None
         try:
-            key = credentials.lookup(credentials.provider_id(self.ident))
+            key = self.lookup_key(provider)
             for text in STREAMS[provider.kind](provider, key, session.model, session.system,
                                                session.history, session.cancelled):
                 answer.append(text)
@@ -248,16 +283,20 @@ class Agent:
                     "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
                 })
         except (ProviderError, LookupError, credentials.KeyringUnavailable) as error:
-            session.history.pop()
+            failed = str(error)
+        except Exception:
+            failed = "The provider connection failed unexpectedly."
+        finally:
+            if failed is not None or not answer:
+                if session.history and session.history[-1]["role"] == "user":
+                    session.history.pop()
+            else:
+                session.history.append({"role": "assistant", "content": "".join(answer)})
             session.worker = None
-            self.reply(ident, error=str(error))
-            return
-        if answer:
-            session.history.append({"role": "assistant", "content": "".join(answer)})
+        if failed is not None:
+            self.reply(ident, error=failed)
         else:
-            session.history.pop()
-        session.worker = None
-        self.reply(ident, {"stopReason": "cancelled" if session.cancelled.is_set() else "end_turn"})
+            self.reply(ident, {"stopReason": "cancelled" if session.cancelled.is_set() else "end_turn"})
 
     def run(self, lines):
         for line in lines:

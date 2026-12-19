@@ -30,7 +30,7 @@ LOCAL = {
     "quit": ("Ctrl+Q", "<Ctrl>q"),
     "fullscreen": ("F11", "F11"),
     "expand": ("Ctrl+E", "<Ctrl>e"),
-    "shortcuts": ("Ctrl+?", "<Ctrl><Shift>question"),
+    "shortcuts": ("Ctrl+?", "<Ctrl>question"),
 }
 # The Keyboard Shortcuts window, in reading order. "slash" opens quick actions from the composer.
 GROUPS = (
@@ -45,6 +45,7 @@ GROUPS = (
 )
 QUICK = "slash"
 KEYS = {tuple(Gtk.accelerator_parse(accel)[1:]): name for name, (_, accel) in LOCAL.items()}
+KEYS[(Gdk.KEY_question, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)] = "shortcuts"
 
 
 def local_action(key, mods):

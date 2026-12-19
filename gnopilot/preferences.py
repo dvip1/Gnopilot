@@ -18,8 +18,8 @@ from .theme import palette
 
 SAVE_FAILED = "Could not save preferences. Changes apply this session only."
 CSS = """
-.choices { padding: 6px; }
-.choices.card { padding: 18px 12px; }
+.appearance-choices { padding: 6px; }
+.appearance-choices.card { padding: 18px 12px; }
 .choice { padding: 6px; border-radius: 14px; }
 .choice:selected { background: none; }
 .choice .preview { border-radius: 9px; }
@@ -106,6 +106,9 @@ class Preferences(Adw.Dialog):
         def closed(_):
             self.manager.disconnect(dark_handler)
             self.manager.disconnect(accent_handler)
+            for preview in self.previews:
+                preview.set_draw_func(None)
+            self.previews.clear()
             Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(), self.css)
             app.dialog_closed(self)
             if self.after_close:
@@ -125,13 +128,16 @@ class Preferences(Adw.Dialog):
     def update(self, section, field, value, then=None):
         model = getattr(self.settings, section)
         if getattr(model, field) == value:
+            self._last_saved = True
             return True
         try:
             setattr(model, field, value)
         except ValidationError as error:
+            self._last_saved = False
             self.toast(first_error(error))
             return False
-        if not self.app.save_settings(failure=None):
+        self._last_saved = bool(self.app.save_settings(failure=None))
+        if not self._last_saved:
             self.toast(SAVE_FAILED)
         if then:
             then()
@@ -253,7 +259,7 @@ class Preferences(Adw.Dialog):
         styles = self.choices((("system", "Follow system", halves(False, True)),
                                ("light", "Light", halves(False)),
                                ("dark", "Dark", halves(True))),
-                              self.settings.appearance.style, (152, 96),
+                              self.settings.appearance.style, (140, 88),
                               lambda ident: self.update("appearance", "style", ident, self.app.style))
         styles.add_css_class("card")
         style.add(styles)
@@ -262,7 +268,7 @@ class Preferences(Adw.Dialog):
         page.add(themes)
         current = lambda ident: lambda: [(self.colours(ident, self.manager.get_dark()), self.manager.get_dark())]
         themes.add(self.choices([(ident, name, current(ident)) for ident, (name, _, _) in THEMES.items()],
-                                self.settings.appearance.theme, (132, 84), chosen_theme))
+                                self.settings.appearance.theme, (118, 74), chosen_theme))
 
         motion = Adw.PreferencesGroup(title="Motion")
         page.add(motion)
@@ -278,15 +284,17 @@ class Preferences(Adw.Dialog):
 
     def choices(self, items, selected, size, chosen):
         """Drawn previews to pick one from, like the style choices in GNOME Settings."""
-        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, homogeneous=True,
-                           min_children_per_line=2, max_children_per_line=min(len(items), 4),
-                           column_spacing=6, row_spacing=6, css_classes=["choices"])
+        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.BROWSE, homogeneous=True,
+                           min_children_per_line=1, max_children_per_line=min(len(items), 4),
+                           column_spacing=6, row_spacing=6, css_classes=["appearance-choices"])
         for ident, name, halves in items:
             preview = WindowPreview(halves, *size)
             self.previews.append(preview)
             frame = Gtk.Overlay(child=preview, halign=Gtk.Align.CENTER)
-            frame.add_overlay(Gtk.Image(icon_name="object-select-symbolic", css_classes=["check"],
-                                        halign=Gtk.Align.END, valign=Gtk.Align.END))
+            check = Gtk.Image(icon_name="object-select-symbolic", css_classes=["check"],
+                              halign=Gtk.Align.END, valign=Gtk.Align.END,
+                              accessible_role=Gtk.AccessibleRole.PRESENTATION)
+            frame.add_overlay(check)
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             box.append(frame)
             box.append(Gtk.Label(label=name))
@@ -296,7 +304,13 @@ class Preferences(Adw.Dialog):
             grid.append(child)
             if ident == selected:
                 grid.select_child(child)
-        grid.connect("child-activated", lambda _, child: chosen(child.ident))
+
+        def on_selected(flow):
+            picked = flow.get_selected_children()
+            if picked:
+                chosen(picked[0].ident)
+
+        grid.connect("selected-children-changed", on_selected)
         return grid
 
     def layout(self, page):
@@ -311,21 +325,30 @@ class Preferences(Adw.Dialog):
 
         def regroup():
             self.app._chat_row_ids = ()
-            self.app.topics_toggle.set_active(self.settings.layout.sidebar_topics)
+            if hasattr(self.app, "topics_toggle") and hasattr(self.app, "recent_toggle"):
+                target = self.app.topics_toggle if self.settings.layout.sidebar_topics else self.app.recent_toggle
+                if target.get_active():
+                    self.app.draw_chats()
+                else:
+                    target.set_active(True)
         self.switch(sides, "layout", "sidebar_topics", "Group chats by topic",
                     "Otherwise list them by day", regroup)
         self.combo(sides, "layout", "context_panel", "“In this chat” panel",
-                   {None: "Show when the chat has attachments", True: "Always show", False: "Hide"})
+                   {None: "Show when the chat has attachments", True: "Always show", False: "Hide"},
+                   then=lambda: hasattr(self.app, "apply_context_panel") and self.app.apply_context_panel())
 
         window = Adw.PreferencesGroup(title="Window")
         page.add(window)
 
         def reset_size():
-            layout = self.settings.layout
-            layout.width, layout.height = WINDOW_SIZE
-            layout.maximized = False
-            self.toast("The window opens at its default size next time" if self.app.save_settings(failure=None)
-                       else SAVE_FAILED)
+            if hasattr(self.app, "reset_app_size"):
+                saved = self.app.reset_app_size()
+            else:
+                layout = self.settings.layout
+                layout.width, layout.height = WINDOW_SIZE
+                layout.maximized = False
+                saved = self.app.save_settings(failure=None)
+            self.toast("Window size reset" if saved else SAVE_FAILED)
         self.link(window, "Reset window size", f"{WINDOW_SIZE[0]} × {WINDOW_SIZE[1]}", reset_size,
                   "view-refresh-symbolic")
 
@@ -374,24 +397,45 @@ class Preferences(Adw.Dialog):
         page.add(add)
         self.provider_form(add)
 
+    def sync_provider(self, ident, removed=False):
+        register_providers(self.settings.provider)
+        agent_id = PROVIDER_PREFIX + ident
+        if hasattr(self.app, "catalogs"):
+            self.app.catalogs.pop(agent_id, None)
+        backend = getattr(self.app, "backend", None)
+        if not removed and backend and backend.instance_id == agent_id:
+            from .agents import DRIVERS
+            if agent_id in DRIVERS:
+                backend.driver = DRIVERS[agent_id]
+            if backend.is_unused_warm():
+                backend.close()
+        if hasattr(self.app, "update_agent_button"):
+            self.app.update_agent_button()
+
     def provider_rows(self, row, ident, provider):
-        def save(field, value):
-            data = provider.model_dump() | {field: value}
+        def save(entry, field, value):
+            current = self.settings.provider[ident]
+            data = current.model_dump() | {field: value}
             try:
-                self.settings.provider[ident] = Provider.model_validate(data)
+                updated = Provider.model_validate(data)
             except ValidationError as error:
+                entry.add_css_class("error")
                 self.toast(first_error(error))
                 return
-            register_providers(self.settings.provider)
+            entry.remove_css_class("error")
+            self.settings.provider[ident] = updated
+            row.set_title(updated.name)
+            row.set_subtitle(f"{PROVIDER_KINDS[updated.kind][0]} · {', '.join(updated.models)}")
+            entry.set_text(", ".join(updated.models) if field == "models" else str(getattr(updated, field)))
+            self.sync_provider(ident)
             if not self.app.save_settings(failure=None):
                 self.toast(SAVE_FAILED)
-            self.fill_providers()
 
         for field, title, show, parse in (("name", "Name", str, str),
                                           ("base_url", "Address", str, str),
                                           ("models", "Models, first is the default", ", ".join, words)):
             entry = Adw.EntryRow(title=title, text=show(getattr(provider, field)), show_apply_button=True)
-            entry.connect("apply", lambda e, f=field, p=parse: save(f, p(e.get_text())))
+            entry.connect("apply", lambda e, f=field, p=parse: save(e, f, p(e.get_text())))
             row.add_row(entry)
         self.key_rows(row.add_row, credentials.provider_id(ident), provider.name)
         remove = Adw.ButtonRow(title="Remove provider", css_classes=["destructive-action"])
@@ -428,15 +472,17 @@ class Preferences(Adw.Dialog):
             key = secret.get_text()
             secret.set_text("")
             self.settings.provider[ident] = provider
-            register_providers(self.settings.provider)
+            self.sync_provider(ident)
             if not self.app.save_settings(failure=None):
                 self.toast(SAVE_FAILED)
             if key:
-                credentials.store(credentials.provider_id(ident), provider.name, key,
-                                  lambda error: self.toast(error or f"{provider.name} added. Key saved."))
+                def done(error):
+                    self.toast(error or f"{provider.name} added. Key saved.")
+                    self.fill_providers()
+                credentials.store(credentials.provider_id(ident), provider.name, key, done)
             else:
                 self.toast(f"{provider.name} added. Add its API key before chatting.")
-            self.fill_providers()
+                self.fill_providers()
         button = Adw.ButtonRow(title="Add provider", css_classes=["suggested-action"])
         button.connect("activated", add)
         group.add(button)
@@ -455,7 +501,7 @@ class Preferences(Adw.Dialog):
             return
         provider = self.settings.provider.pop(ident)
         self.settings.agent.pop(f"api-{ident}", None)
-        register_providers(self.settings.provider)
+        self.sync_provider(ident, removed=True)
         if not self.app.save_settings(failure=None):
             self.toast(SAVE_FAILED)
         credentials.clear(credentials.provider_id(ident),
@@ -520,7 +566,7 @@ class Preferences(Adw.Dialog):
         text.get_buffer().set_text(self.settings.replies.instructions)
         save = Gtk.Button(label="Save", valign=Gtk.Align.CENTER, css_classes=["flat"])
         save.connect("clicked", lambda *_: self.update("replies", "instructions", buffer_text(text))
-                     and self.toast("Instructions saved. New chats use them."))
+                     and self._last_saved and self.toast("Instructions saved. New chats use them."))
         instructions.set_header_suffix(save)
         instructions.add(text)
 

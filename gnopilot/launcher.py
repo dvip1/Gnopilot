@@ -17,7 +17,8 @@ from .answers import Visual, VISUAL_HINT, Answers, tool_text
 from .backend import Hermes
 from .interactive import CARD_HINT, LEGACY_HINT, CardHost
 from . import companion
-from .appmode import AppMode
+from .agents import PROVIDER_PREFIX
+from .appmode import AppMode, recenter_niri
 from .shortcuts import CAPTURES, action_tip, configured
 from .desktop import Desktop, keycap
 from .palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS
@@ -37,14 +38,9 @@ CSS = """
    Text sizes come from its type classes (.caption, .heading, .title-1); the draft is the one
    exception. Four radii: 6 keycap, 8 control, 12 card, 18 window and composer. */
 
-/* Drag handle */
-.handle { padding: 7px 7px 2px; }
-.grip { background: var(--border-color); border-radius: 2px; }
-.handle:hover .grip { background: var(--accent-color); }
-.motion .pip-button:active { transform: scale(0.9); }
-
 /* Composer: the draft on top, a quiet toolbar underneath */
-.composer { padding: 2px 12px 10px 12px; }
+.motion .pip-button:active { transform: scale(0.9); }
+.composer { padding: 10px 12px 10px 12px; }
 .composer-tools { min-height: 34px; }
 .quiet { min-width: 32px; min-height: 32px; padding: 0; border-radius: 8px; }
 .quiet:not(:hover):not(:focus-visible):not(:checked) { color: var(--dim-fg-color, alpha(currentColor, .6)); }
@@ -108,7 +104,11 @@ CSS = """
     min-width: 26px; min-height: 26px; border-radius: 13px; font-weight: 600; }
 .visual progressbar trough, .visual progressbar progress { min-height: 10px; border-radius: 5px; }
 .code { background: var(--view-bg-color); box-shadow: inset 0 0 0 1px var(--border-color);
-        border-radius: 8px; padding: 8px 10px; }
+        border-radius: 10px; padding: 8px 12px 10px 12px; }
+.md-rule { margin: 4px 0; background: var(--border-color); }
+.md-quote { padding: 4px 12px; border-left: 3px solid var(--accent-color);
+            background: color-mix(in srgb, var(--card-bg-color) 65%, transparent);
+            border-radius: 0 8px 8px 0; }
 
 /* Permission card: the card shape, marked with the warning colour */
 .permission { margin: 0 14px 12px 14px; padding: 14px 16px; border-radius: 12px;
@@ -293,6 +293,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         self.window = None
         self.local_only = False
         self.system_hint = False
+        self._instructions_sent = False
         self.backend = Hermes(self.event)
 
     def install_launch_options(self):
@@ -457,6 +458,13 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         self.update_tool_tips()
         self.window.present()
         self.editor.grab_focus()
+        if not getattr(self, "app_mode", False) and os.environ.get("NIRI_SOCKET"):
+            def center():
+                if self.window and self.window.get_visible() and not getattr(self, "app_mode", False):
+                    recenter_niri(self.launcher_width, max(120, self.window.get_height()))
+                return False
+            GLib.idle_add(center)
+            GLib.timeout_add(40, center)
 
     def _release_idle_warm(self):
         self._idle_warm_timer = None
@@ -524,10 +532,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         self.fade = None
         self.grow_pending = False
         self.window.set_content(root)
-        grip = Gtk.Box(width_request=36, height_request=4, halign=CENTER, css_classes=["grip"])
-        self.handle = Gtk.WindowHandle(child=grip, css_classes=["handle"],
-                                       tooltip_text="Drag to move · Pin to keep in place")
-        root.append(self.handle)
         self.thread = Gtk.Box(orientation=VERTICAL, spacing=14, css_classes=["thread"])
         self.history = scroll(self.thread, self.limit)
         self.adj = self.history.get_vadjustment()
@@ -904,6 +908,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         self.saved_draft = None
         self.sent = ""
         self.sent_items = []
+        self._instructions_sent = False
         self.latest_actions = None
         self.latest_paste = None
         self.heading.hide()
@@ -1090,7 +1095,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                 space_ctx = space_prompt_context(self.scratch_dir(), self.active_space)
             elif not self._space_context_sent and self.active_space:
                 space_ctx = space_prompt_context(self.scratch_dir(), self.active_space)
-        instructions = self.settings.replies.instructions.strip() if not self.backend.session else ""
+        instructions = (self.settings.replies.instructions.strip()
+                        if not self._instructions_sent and not text.startswith("/") else "")
         if not self.backend.session:
             self.prepare_bridge()
             # Agents that accept a system prompt addition carry the visual hint for the whole
@@ -1101,12 +1107,16 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
             if instructions and system_append:
                 sys_parts.insert(0, instructions)
                 instructions = ""
+                self._instructions_sent = True
             if space_ctx and self.backend.initialized and self.backend.status.system_prompt_append:
                 sys_parts.append(space_ctx.strip())
                 space_ctx = ""
                 self._space_context_sent = True
             self.backend.system_prompt_append = "\n\n".join(sys_parts)
-        prompt = text + instructions_hint(instructions) if instructions and not text.startswith("/") else text
+        prompt = text
+        if instructions:
+            prompt += instructions_hint(instructions)
+            self._instructions_sent = True
         if visuals:
             if not self.system_hint:
                 prompt += VISUAL_HINT
@@ -1407,7 +1417,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
             if kind == "error":
                 self.hint.set_label("Start a new conversation…")
                 if self.backend.status.auth == "unauthenticated":
-                    self.offer_action(value or "Sign in to continue.", "Sign in", self.show_setup)
+                    if self.backend.instance_id.startswith(PROVIDER_PREFIX):
+                        self.offer_action(value or "Check your API key in Preferences → API Providers.",
+                                          "API Providers", lambda: self.preferences("providers"))
+                    else:
+                        self.offer_action(value or "Sign in to continue.", "Sign in", self.show_setup)
             self.answer_actions()
             snap, self._space_snapshot = self._space_snapshot, None
             if kind == "done" and not value and snap is not None:

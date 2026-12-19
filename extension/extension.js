@@ -22,6 +22,23 @@ export default class GnopilotBridge extends Extension {
             (_c, _name, owner) => this._owner = owner, () => this._owner = null);
         this._service = Gio.DBusExportedObject.wrapJSObject(XML, this);
         this._service.export(Gio.DBus.session, '/io/github/Gnopilot/Bridge');
+        this._created = global.display.connect('window-created', (_display, win) => {
+            if (win?.get_gtk_application_id() !== APP || win.get_transient_for())
+                return;
+            const actor = win.get_compositor_private();
+            if (!actor)
+                return;
+            this._disconnectFirstFrame();
+            const id = actor.connect('first-frame', () => {
+                this._disconnectFirstFrame();
+                if (this._valid(win) && !win.allows_resize()) {
+                    this._center(win, true);
+                    this._scheduleCenter(win);
+                }
+            });
+            this._firstFrameActor = actor;
+            this._firstFrame = id;
+        });
         this._map = global.window_manager.connect('map', (_manager, actor) => {
             const win = actor.meta_window;
             if (win?.get_gtk_application_id() !== APP || win.get_transient_for())
@@ -35,6 +52,7 @@ export default class GnopilotBridge extends Extension {
             }
             this._bottom = null;
             this._center(win, true);
+            this._scheduleCenter(win);
         });
         this._focus = global.display.connect('notify::focus-window', () => this._track());
         this._track();
@@ -115,7 +133,47 @@ export default class GnopilotBridge extends Extension {
         }
     }
 
+    _disconnectFirstFrame() {
+        if (this._firstFrame && this._firstFrameActor) {
+            try {
+                this._firstFrameActor.disconnect(this._firstFrame);
+            } catch (_error) {
+                // Actor already disposed
+            }
+        }
+        this._firstFrame = 0;
+        this._firstFrameActor = null;
+    }
+
+    _cancelCenterTimers() {
+        if (this._centerIdle) {
+            GLib.Source.remove(this._centerIdle);
+            this._centerIdle = 0;
+        }
+        if (this._centerTimer) {
+            GLib.Source.remove(this._centerTimer);
+            this._centerTimer = 0;
+        }
+    }
+
+    _scheduleCenter(win) {
+        this._cancelCenterTimers();
+        this._centerIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._centerIdle = 0;
+            if (this._window === win && this._valid(win) && !win.allows_resize())
+                this._center(win, true);
+            return GLib.SOURCE_REMOVE;
+        });
+        this._centerTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 40, () => {
+            this._centerTimer = 0;
+            if (this._window === win && this._valid(win) && !win.allows_resize())
+                this._center(win, true);
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
     _untrack() {
+        this._cancelCenterTimers();
         if (this._window) {
             // Raising the app window from a shortcut remaps it as a new window. Remember where
             // the user put it so it comes back there instead of jumping to the centre.
@@ -138,12 +196,13 @@ export default class GnopilotBridge extends Extension {
     }
 
     _center(win, initial = false) {
-        if (win.is_above() || win.is_fullscreen())
+        if (win.is_fullscreen())
             return;
         // The expanded app window is a normal resizable window: center it once when it grows,
-        // then leave moving, resizing and tiling to the user.
+        // then leave moving, resizing and tiling to the user. The compact launcher has no drag
+        // handle and always stays centered on the focused monitor.
         const app = win.allows_resize();
-        if (app && (this._appCentered || (win.is_maximized?.() ?? win.get_maximized?.())))
+        if (app && (win.is_above() || this._appCentered || (win.is_maximized?.() ?? win.get_maximized?.())))
             return;
         if (!app && this._appCentered)
             this._bottom = null;
@@ -151,21 +210,23 @@ export default class GnopilotBridge extends Extension {
         this._appCentered = app;
         this._appFrame = null;
         const monitor = app ? win.get_monitor() : this._targetMonitor(win, initial);
-        const area = win.get_work_area_for_monitor(monitor);
+        const area = Main.layoutManager.getWorkAreaForMonitor(monitor) ?? win.get_work_area_for_monitor(monitor);
         const frame = win.get_frame_rect();
+        if (frame.width <= 0 || frame.height <= 0)
+            return;
         if (saved && saved.width === frame.width) {
             const x = Math.min(Math.max(area.x, saved.x), Math.max(area.x, area.x + area.width - frame.width));
             const y = Math.min(Math.max(area.y, saved.y), Math.max(area.y, area.y + area.height - frame.height));
-            win.move_frame(false, x, y);
+            win.move_frame(true, x, y);
             return;
         }
         // Grow search results above the editor. Keep the original anchor when
         // a tall list hits the top edge and a shorter query brings it back.
         const centered = area.y + Math.max(0, Math.round((area.height - frame.height) / 2));
-        if (this._bottom == null || win.get_title() !== 'Quick actions — Gnopilot')
+        if (initial || this._bottom == null || win.get_title() !== 'Quick actions — Gnopilot')
             this._bottom = centered + frame.height;
         const bottom = Math.min(area.y + area.height, this._bottom);
-        win.move_frame(false, area.x + Math.max(0, Math.round((area.width - frame.width) / 2)),
+        win.move_frame(true, area.x + Math.max(0, Math.round((area.width - frame.width) / 2)),
             Math.max(area.y, bottom - frame.height));
     }
 
@@ -293,7 +354,9 @@ export default class GnopilotBridge extends Extension {
         this._button.destroy();
         this._button = this._monitor = null;
         this._revealed = false;
+        this._disconnectFirstFrame();
         this._untrack();
+        global.display.disconnect(this._created);
         global.window_manager.disconnect(this._map);
         Gio.bus_unwatch_name(this._watch);
         global.display.disconnect(this._focus);

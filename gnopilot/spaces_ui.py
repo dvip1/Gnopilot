@@ -121,6 +121,8 @@ class SpacesUI:
                 self.space_button_icon.set_from_icon_name("folder-symbolic")
                 self.space_button_label.set_label("Auto (Scratch)")
                 btn.remove_css_class("set")
+        if getattr(self, "empty_chat", None) is not None and self.root.has_css_class("starting"):
+            self.sync_empty_chat(True)
 
     def apply_space(self, space_key, *, announce=True, allow_undo=True):
         """Set or move the active chat's space, updating cwd, SQLite history, sidebar, and panel."""

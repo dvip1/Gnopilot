@@ -287,6 +287,8 @@ class Onboarding:
         self.agent_button.set_tooltip_text(f"{summary}\nAgent, model and thinking")
         self.agent_button.update_property([Gtk.AccessibleProperty.LABEL],
                                           [f"{summary}. Agent, model and thinking"])
+        if getattr(self, "empty_chat", None) is not None and self.root.has_css_class("starting"):
+            self.sync_empty_chat(True)
 
     def _popover_focus_key(self):
         if not self.window or not getattr(self, "popover_rows", None):

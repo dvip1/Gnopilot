@@ -2,7 +2,7 @@
 import difflib
 import os
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 import re
 import xml.etree.ElementTree as ET
 from itertools import groupby
@@ -14,16 +14,24 @@ from .interactive import Card
 
 VERTICAL = Gtk.Orientation.VERTICAL
 CODE = '<span font_family="monospace" background="#808080" bgalpha="16%">'
+FILE_CHIP = '<span font_family="monospace" background="#808080" bgalpha="13%">'
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-INLINE = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^)\n]+)\)")
-BULLET = re.compile(r"(?m)^([ \t]*)[-*+][ \t]+(?=\S)")
-NUMBERED = re.compile(r"(?m)^([ \t]*\d+[.)])[ \t]+")
-HEADING = re.compile(r"(?m)^(#{1,6})[ \t]+(.+)$")
+RULE_LINE = re.compile(r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+QUOTE_LINE = re.compile(r"^ {0,3}>[ ]?(.*)$")
+HEADING_LINE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*$")
+TASK_LINE = re.compile(r"^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(.*)$")
+BULLET_LINE = re.compile(r"^([ \t]*)[-*+][ \t]+(?=\S)(.*)$")
+NUMBERED_LINE = re.compile(r"^([ \t]*)(\d+[.)])[ \t]+(.*)$")
+FILE_SCHEME = "gnopilot-file://"
+LINE_FRAGMENT = re.compile(r"^L(\d+)(?:-L?(\d+))?$", re.I)
+PATH_LINE_SUFFIX = re.compile(r":(\d+(?:-\d+)?)$")
 
 
 PENDING = object()
 CARD = object()
 TABLE = object()
+RULE = object()
+QUOTE = object()
 TABLE_RULE = re.compile(r":?-{3,}:?")
 
 
@@ -68,37 +76,278 @@ def web_link(url):
         return False
 
 
+def parse_file_link(url):
+    """Parse a file:// or local path Markdown link into (Path, line_suffix) or None."""
+    if not url or any(ord(c) < 32 or c == "\x7f" for c in url):
+        return None
+    line_suffix = ""
+    if url.startswith("file://"):
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
+        if parsed.netloc not in ("", "localhost") or not parsed.path:
+            return None
+        raw_path = unquote(parsed.path)
+        if parsed.fragment:
+            m = LINE_FRAGMENT.match(parsed.fragment)
+            if m:
+                line_suffix = f"{m[1]}-{m[2]}" if m[2] else m[1]
+    elif url.startswith(("/", "~/")):
+        raw_path = url
+        m = PATH_LINE_SUFFIX.search(raw_path)
+        if m:
+            line_suffix = m[1]
+            raw_path = raw_path[:m.start()]
+    else:
+        return None
+    if not raw_path or "\x00" in raw_path:
+        return None
+    try:
+        return Path(raw_path).expanduser(), line_suffix
+    except (OSError, ValueError):
+        return None
+
+
+def existing_local_path(path):
+    try:
+        resolved = path.resolve(strict=True)
+        if resolved.is_file() or resolved.is_dir():
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def format_file_label(label, path, line_suffix):
+    """Clean display text for a file link: basename or label, plus :line if absent."""
+    text = label.strip()
+    if len(text) >= 2 and text[0] == "`" and text[-1] == "`":
+        text = text[1:-1].strip()
+    if text.startswith("file://"):
+        text = path.name or text
+    elif text.startswith("/") and "/" in text[1:]:
+        root = str(Path.home())
+        if text == root or text.startswith(root + "/"):
+            text = "~" + text[len(root):]
+    if line_suffix and not re.search(r"(?::|#L)\d+(?:-L?\d+)?$", text, re.I):
+        text = f"{text}:{line_suffix}"
+    return text
+
+
+def _scan_link(text, pos):
+    """Scan [label](dest) at pos, supporting nested brackets, <dest> and balanced parens."""
+    n = len(text)
+    if pos >= n or text[pos] != "[":
+        return None
+    i = pos + 1
+    depth = 1
+    while i < n and text[i] != "\n":
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            end = text.find("`", i + 1)
+            if end == -1 or "\n" in text[i:end]:
+                i += 1
+            else:
+                i = end + 1
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    if depth != 0 or i + 1 >= n or text[i + 1] != "(":
+        return None
+    label = text[pos + 1:i]
+    j = i + 2
+    if j < n and text[j] == "<":
+        end = text.find(">", j + 1)
+        if end == -1 or "\n" in text[j:end] or end + 1 >= n or text[end + 1] != ")":
+            return None
+        return label, text[j + 1:end], end + 2
+    paren = 0
+    k = j
+    while k < n and text[k] != "\n":
+        ch = text[k]
+        if ch == "\\" and k + 1 < n:
+            k += 2
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0:
+                return label, text[j:k], k + 1
+            paren -= 1
+        k += 1
+    return None
+
+
+def _find_delim(text, start, delim, word_boundary=False):
+    """Find matching closing delimiter on the same line, skipping code spans."""
+    n = len(text)
+    dlen = len(delim)
+    i = start
+    while i < n and text[i] != "\n":
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            ticks = 1
+            while i + ticks < n and text[i + ticks] == "`":
+                ticks += 1
+            close = text.find("`" * ticks, i + ticks)
+            if close != -1 and "\n" not in text[i:close]:
+                i = close + ticks
+                continue
+        if text.startswith(delim, i) and i > start and not text[i - 1].isspace():
+            after = i + dlen
+            if not word_boundary or after >= n or not (text[after].isalnum() or text[after] == "_"):
+                return i
+        i += 1
+    return -1
+
+
 def inline_markup(text, links=False):
+    """Recursive inline Markdown to Pango/Gtk.Label markup with safe web and file links."""
     parts = []
-    offset = 0
-    for match in INLINE.finditer(text):
-        parts.append(GLib.markup_escape_text(text[offset:match.start()]))
-        code, bold, label, url = match.groups()
-        if code is not None:
-            part = CODE + GLib.markup_escape_text(code) + "</span>"
-        elif bold is not None:
-            part = "<b>" + GLib.markup_escape_text(bold) + "</b>"
-        elif web_link(url):
-            label = GLib.markup_escape_text(label)
-            part = f'<a href="{GLib.markup_escape_text(url)}">{label}</a>' if links else label
-        else:
-            part = GLib.markup_escape_text(match[0])
-        parts.append(part)
-        offset = match.end()
-    parts.append(GLib.markup_escape_text(text[offset:]))
+    n = len(text)
+    i = 0
+    buf = []
+
+    def flush():
+        if buf:
+            parts.append(GLib.markup_escape_text("".join(buf)))
+            buf.clear()
+
+    while i < n:
+        ch = text[i]
+        # Backslash escape of ASCII punctuation
+        if ch == "\\" and i + 1 < n and text[i + 1] in r"\`*_{}[]()#+-.!~|":
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        # Inline code span (`...` or ``...``)
+        if ch == "`":
+            ticks = 1
+            while i + ticks < n and text[i + ticks] == "`":
+                ticks += 1
+            close = text.find("`" * ticks, i + ticks)
+            if close != -1 and "\n" not in text[i:close]:
+                code = text[i + ticks:close]
+                if len(code) >= 2 and code.startswith(" ") and code.endswith(" ") and code.strip():
+                    code = code[1:-1]
+                flush()
+                parts.append(CODE + GLib.markup_escape_text(code) + "</span>")
+                i = close + ticks
+                continue
+        # Markdown link [label](url)
+        if ch == "[":
+            scanned = _scan_link(text, i)
+            if scanned is not None:
+                label, url, end = scanned
+                if web_link(url):
+                    flush()
+                    rendered = inline_markup(label, links=False)
+                    parts.append(f'<a href="{GLib.markup_escape_text(url)}">{rendered}</a>' if links else rendered)
+                    i = end
+                    continue
+                file_ref = parse_file_link(url)
+                if file_ref is not None:
+                    path, line_suffix = file_ref
+                    flush()
+                    display = GLib.markup_escape_text(format_file_label(label, path, line_suffix))
+                    resolved = existing_local_path(path) if links else None
+                    if resolved is not None:
+                        href = FILE_SCHEME + quote(str(resolved), safe="/")
+                        if line_suffix:
+                            href += "#L" + line_suffix
+                        parts.append(f'<a href="{GLib.markup_escape_text(href)}">'
+                                     f'{FILE_CHIP}{display}</span></a>')
+                    else:
+                        parts.append(f"{FILE_CHIP}{display}</span>")
+                    i = end
+                    continue
+        # Strikethrough ~~...~~
+        if text.startswith("~~", i) and i + 2 < n and not text[i + 2].isspace():
+            close = _find_delim(text, i + 2, "~~")
+            if close != -1:
+                flush()
+                parts.append("<s>" + inline_markup(text[i + 2:close], links=links) + "</s>")
+                i = close + 2
+                continue
+        # Bold+Italic ***...***
+        if text.startswith("***", i) and i + 3 < n and not text[i + 3].isspace():
+            close = _find_delim(text, i + 3, "***")
+            if close != -1:
+                flush()
+                parts.append("<b><i>" + inline_markup(text[i + 3:close], links=links) + "</i></b>")
+                i = close + 3
+                continue
+        # Bold **...** or __...__
+        if text.startswith(("**", "__"), i) and i + 2 < n and not text[i + 2].isspace():
+            delim = text[i:i + 2]
+            boundary = delim == "__"
+            if not boundary or i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"):
+                close = _find_delim(text, i + 2, delim, word_boundary=boundary)
+                if close != -1:
+                    flush()
+                    parts.append("<b>" + inline_markup(text[i + 2:close], links=links) + "</b>")
+                    i = close + 2
+                    continue
+        # Italic *...* or _..._
+        if ch in ("*", "_") and i + 1 < n and text[i + 1] != ch and not text[i + 1].isspace():
+            boundary = ch == "_"
+            if not boundary or i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"):
+                close = _find_delim(text, i + 1, ch, word_boundary=boundary)
+                if close != -1:
+                    flush()
+                    parts.append("<i>" + inline_markup(text[i + 1:close], links=links) + "</i>")
+                    i = close + 1
+                    continue
+        buf.append(ch)
+        i += 1
+    flush()
     return "".join(parts)
+
+
+def _indent_level(prefix):
+    spaces = len(prefix.replace("\t", "    "))
+    return min(spaces // 2, 3)
 
 
 def prose_markup(text, links=False):
     """Escape model content before inserting Pango or Gtk.Label markup."""
-    def heading(match):
-        size = ("x-large", "large", "medium")[min(len(match[1]), 3) - 1]
-        return f'<span size="{size}" weight="bold">{match[2]}</span>'
-
-    text = inline_markup(text, links)
-    text = BULLET.sub(r"\1•  ", text)
-    text = NUMBERED.sub(r"<b>\1</b>  ", text)
-    return HEADING.sub(heading, text)
+    out = []
+    bullets = ("•", "◦", "▪", "▪")
+    for line in text.split("\n"):
+        if match := HEADING_LINE.match(line):
+            level = len(match[1])
+            inner = inline_markup(match[2], links)
+            if level <= 3:
+                size = ("x-large", "large", "medium")[level - 1]
+                out.append(f'<span size="{size}" weight="bold">{inner}</span>')
+            else:
+                out.append(f"<b>{inner}</b>")
+        elif match := TASK_LINE.match(line):
+            pad = "   " * _indent_level(match[1])
+            mark = "☑" if match[2].lower() == "x" else "☐"
+            out.append(f"{pad}{mark}  {inline_markup(match[3], links)}")
+        elif match := BULLET_LINE.match(line):
+            level = _indent_level(match[1])
+            pad = "   " * level
+            out.append(f"{pad}{bullets[level]}  {inline_markup(match[2], links)}")
+        elif match := NUMBERED_LINE.match(line):
+            pad = "   " * _indent_level(match[1])
+            out.append(f"{pad}<b>{GLib.markup_escape_text(match[2])}</b>  {inline_markup(match[3], links)}")
+        else:
+            out.append(inline_markup(line, links))
+    return "\n".join(out)
 
 
 def table_cells(line):
@@ -139,6 +388,46 @@ def markdown_tables(text, streaming=False):
     prose = "\n".join(lines[start:]).strip("\n")
     if prose:
         yield None, prose
+
+
+def markdown_blocks(text, streaming=False):
+    """Split prose into pipe tables, horizontal rules, blockquotes, and text."""
+    for kind, content in markdown_tables(text, streaming=streaming):
+        if kind is not None:
+            yield kind, content
+            continue
+        lines = content.split("\n")
+        stable = len(lines) - int(streaming)
+        prose = []
+
+        def emit_prose():
+            chunk = "\n".join(prose).strip("\n")
+            prose.clear()
+            if chunk:
+                yield None, chunk
+
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            if index < stable and RULE_LINE.match(line):
+                yield from emit_prose()
+                yield RULE, ""
+                index += 1
+                continue
+            if QUOTE_LINE.match(line):
+                yield from emit_prose()
+                quoted = []
+                while index < len(lines):
+                    qm = QUOTE_LINE.match(lines[index])
+                    if not qm:
+                        break
+                    quoted.append(qm[1])
+                    index += 1
+                yield QUOTE, "\n".join(quoted).strip("\n")
+                continue
+            prose.append(line)
+            index += 1
+        yield from emit_prose()
 
 
 def markup(text):
@@ -226,7 +515,7 @@ class CopyButton(Gtk.Button):
 
 
 class Visual(Gtk.Box):
-    def __init__(self, kind, rows, markdown=False):
+    def __init__(self, kind, rows, markdown=False, on_link=None):
         super().__init__(orientation=VERTICAL, spacing=8, css_classes=["visual"])
         grid = Gtk.Grid(row_spacing=8 if kind == "steps" else 0, column_spacing=6)
         if kind == "table":
@@ -249,6 +538,8 @@ class Visual(Gtk.Box):
             for j, value in enumerate(row):
                 cell = selectable("cell" if kind != "steps" else "answer")
                 if markdown:
+                    if on_link:
+                        cell.connect("activate-link", on_link)
                     cell.set_markup(inline_markup(value, links=True))
                 else:
                     cell.set_text(value)
@@ -275,10 +566,12 @@ class CodeBlock(Gtk.Box):
         self.language = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.END,
                                   css_classes=["caption", "dim-label"])
         bar.append(self.language)
-        self.body = selectable("monospace")
+        self.body = Gtk.Label(selectable=True, wrap=False, xalign=0, css_classes=["monospace"])
         bar.append(CopyButton("Copy code", self.body.get_text))
         self.append(bar)
-        self.append(self.body)
+        scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                    vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
+        self.append(scroll)
 
 
 # Only offer local documents and media, never arbitrary URI schemes or launchers.
@@ -347,8 +640,8 @@ class AnswerView(Gtk.Box):
         parts = [
             part
             for i, (lang, body) in enumerate(source_parts)
-            for part in (markdown_tables(body, streaming and i == len(source_parts) - 1
-                                          and not text.endswith("\n"))
+            for part in (markdown_blocks(body, streaming and i == len(source_parts) - 1
+                                         and not text.endswith("\n"))
                          if lang is None else [(lang, body)])
         ]
         for i, (lang, body) in enumerate(parts):
@@ -356,7 +649,7 @@ class AnswerView(Gtk.Box):
                 widget, old = self.parts[i]
                 if old == (lang, body):
                     continue
-                if lang in ("hermes-html", CARD, TABLE) or lang != old[0]:
+                if lang in ("hermes-html", CARD, TABLE, RULE) or lang != old[0]:
                     while len(self.parts) > i:
                         self.remove(self.parts.pop()[0])
             if i == len(self.parts):
@@ -367,11 +660,20 @@ class AnswerView(Gtk.Box):
                     source.body.set_text(body)
                     widget = Card(self.host, body, source)
                 elif lang is TABLE:
-                    widget = Visual("table", body, markdown=True)
+                    widget = Visual("table", body, markdown=True, on_link=self.activate_link)
+                elif lang is RULE:
+                    widget = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL, css_classes=["md-rule"])
+                elif lang is QUOTE:
+                    label = selectable("answer", "dim-label")
+                    label.connect("activate-link", self.activate_link)
+                    widget = Gtk.Box(orientation=VERTICAL, css_classes=["md-quote"])
+                    widget.append(label)
                 elif data:
                     widget = Visual(*data)
                 elif lang in (None, PENDING):
                     widget = selectable("answer")
+                    if lang is None:
+                        widget.connect("activate-link", self.activate_link)
                 else:
                     widget = CodeBlock()
                 self.append(widget)
@@ -380,6 +682,8 @@ class AnswerView(Gtk.Box):
                 widget.set_text("Preparing visual…")
             elif lang is None:
                 widget.set_markup(prose_markup(body, links=True))
+            elif lang is QUOTE:
+                widget.get_first_child().set_markup(prose_markup(body, links=True))
             elif isinstance(widget, CodeBlock):
                 widget.language.set_text(lang or "Code")
                 widget.body.set_text(body)
@@ -409,6 +713,33 @@ class AnswerView(Gtk.Box):
             row.append(folder)
             self.files[path] = row
             self.append(row)
+
+    def activate_link(self, widget, uri):
+        if not uri.startswith(FILE_SCHEME):
+            return False
+        raw = unquote(urlsplit(uri).path)
+        if not raw or "\x00" in raw or any(ord(c) < 32 for c in raw):
+            return True
+        path = existing_local_path(Path(raw))
+        if path is None:
+            self.notice(f"File not found: {Path(raw).name}")
+            return True
+        context = widget.get_display().get_app_launch_context()
+        try:
+            if path.is_dir():
+                Gio.AppInfo.launch_default_for_uri(path.as_uri(), context)
+            elif export_file(str(path)) == path:
+                Gio.AppInfo.launch_default_for_uri(path.as_uri(), context)
+            else:
+                # Never execute scripts or binaries from a reply link; open in text editor or folder.
+                editor = Gio.AppInfo.get_default_for_type("text/plain", False)
+                if editor:
+                    editor.launch_uris([path.as_uri()], context)
+                else:
+                    Gio.AppInfo.launch_default_for_uri(path.parent.as_uri(), context)
+        except GLib.Error as exc:
+            self.notice(exc.message)
+        return True
 
     def open_file(self, button, path, folder=False):
         if export_file(str(path)) != path:

@@ -10,11 +10,13 @@ import urllib.request
 
 import gi
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
+from gi.repository import Gdk  # noqa: E402
 
 from gnopilot import actions, api_agent, credentials, theme  # noqa: E402
 from gnopilot.settings import Provider, Settings, secure_url, Voice  # noqa: E402
-from gnopilot.shortcuts import GROUPS, LOCAL, shortcuts_dialog  # noqa: E402
+from gnopilot.shortcuts import GROUPS, LOCAL, local_action, shortcuts_dialog  # noqa: E402
 
 LEGACY = """[settings]
 notify=false
@@ -119,6 +121,12 @@ class ShortcutsTests(unittest.TestCase):
     def test_window_lists_every_local_shortcut(self):
         listed = {name for _, items in GROUPS for name, _ in items} - {"quick"}
         self.assertEqual(listed, set(LOCAL))
+        self.assertEqual(local_action(Gdk.KEY_question, Gdk.ModifierType.CONTROL_MASK), "shortcuts")
+        self.assertEqual(local_action(Gdk.KEY_question,
+                                      Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK), "shortcuts")
+
+    @unittest.skipUnless(Gdk.Display.get_default(), "requires a display")
+    def test_shortcuts_dialog_builds(self):
         self.assertIsNotNone(shortcuts_dialog())
 
 
@@ -157,7 +165,9 @@ class ProviderAgentTests(unittest.TestCase):
         return session
 
     def test_streams_text_and_keeps_history(self):
-        session = self.run_turn(fake_stream(["Hel", "lo"]), lambda ident: "K")
+        with patch.object(api_agent.Settings, "load") as load:
+            load.return_value.provider = {"work": self.agent.provider}
+            session = self.run_turn(fake_stream(["Hel", "lo"]), lambda ident: "K")
         replies = self.messages()
         self.assertTrue(replies[0]["result"]["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"])
         self.assertEqual(replies[1]["result"]["models"]["currentModelId"], "m1")
@@ -171,10 +181,33 @@ class ProviderAgentTests(unittest.TestCase):
     def test_missing_key_is_a_sign_in_error_and_never_echoed(self):
         def missing(ident):
             raise LookupError("No API key saved. Add one in Preferences.")
-        self.run_turn(fake_stream([]), missing)
+        with patch.object(api_agent.Settings, "load") as load:
+            load.return_value.provider = {"work": self.agent.provider}
+            self.run_turn(fake_stream([]), missing)
         error = self.messages()[-1]["error"]
         self.assertEqual(error["code"], -32000)
         self.assertIn("API key", error["message"])
+
+    def test_loopback_openai_allows_missing_key_and_midstream_crash_recovers(self):
+        local = Provider(name="Ollama", kind="openai", base_url="http://127.0.0.1:11434/v1", models=["llama3"])
+        self.agent.provider = local
+
+        def boom(*_):
+            raise RuntimeError("unexpected disconnect")
+            yield  # pragma: no cover
+
+        def missing(ident):
+            raise LookupError("No API key saved.")
+
+        with patch.object(api_agent.Settings, "load") as load:
+            load.return_value.provider = {"work": local}
+            session = self.run_turn(fake_stream(["ok"], expect_key=""), missing)
+        self.assertEqual(self.messages()[-1]["result"], {"stopReason": "end_turn"})
+        with patch.object(api_agent.Settings, "load") as load:
+            load.return_value.provider = {"work": local}
+            self.run_turn(boom, missing)
+        self.assertIn("error", self.messages()[-1])
+        self.assertIsNone(self.agent.sessions[session].worker)
 
     def test_http_errors_hide_the_response(self):
         self.assertNotIn("sk-", api_agent.status_message(401, "Incorrect API key provided: sk-abc"))
@@ -233,14 +266,18 @@ class RedirectTests(unittest.TestCase):
             def log_message(self, *_):
                 pass
         server = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
-        threading.Thread(target=server.handle_request, daemon=True).start()
-        request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/", data=b"x",
-                                         headers={"Authorization": "Bearer SECRET"})
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            credentials.open_with_key(request, timeout=5)
-        self.assertEqual(caught.exception.code, 307)
-        caught.exception.close()
-        server.server_close()
+        try:
+            threading.Thread(target=server.handle_request, daemon=True).start()
+            request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/", data=b"x",
+                                             headers={"Authorization": "Bearer SECRET"})
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                credentials.open_with_key(request, timeout=5)
+            try:
+                self.assertEqual(caught.exception.code, 307)
+            finally:
+                caught.exception.close()
+        finally:
+            server.server_close()
 
 
 if __name__ == "__main__":

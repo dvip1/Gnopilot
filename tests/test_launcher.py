@@ -812,7 +812,7 @@ def gui():
             assert app.follow and not app.jump.get_visible()
             # Expanded: a normal resizable window that keeps the chat and never hides on Escape.
             assert app.app_mode and app.window.get_resizable() and app.window.get_content() is app.app_layout
-            assert app.root.get_parent() is app.clamp and not app.handle.get_visible()
+            assert app.root.get_parent() is app.clamp and not hasattr(app, "handle")
             # The same composer, minus the compact-only controls the window already has.
             assert not (app.recent.get_visible() or app.expand.get_visible() or app.pin_icon.get_visible())
             assert app.agent_button.get_visible() and app.mic_button.get_visible()

@@ -57,6 +57,9 @@ def store(ident, label, secret, callback):
     if not secret:
         callback("Enter a key first.")
         return
+    if any(ch in secret for ch in "\r\n"):
+        callback("API keys must be a single line.")
+        return
 
     def done(_, result):
         try:

@@ -183,7 +183,10 @@ class Desktop:
     def style(self):
         """Apply the light or dark choice and the app theme to every Gnopilot window."""
         if self.themes is None:
-            self.themes = Themes(Gdk.Display.get_default())
+            display = Gdk.Display.get_default()
+            if display is None:
+                return
+            self.themes = Themes(display)
         self.themes.apply(self.settings.appearance.style, self.settings.appearance.theme)
 
     def protected(self, app_name):
@@ -193,12 +196,29 @@ class Desktop:
         return any(word in name for word in self.settings.capture.protected_apps)
 
     def preferences(self, page=None):
+        if not self.window:
+            return
+        if not self.window.get_visible() and hasattr(self, 'present_launcher'):
+            self.present_launcher()
+        visible = self.window.get_visible_dialog()
+        if isinstance(visible, Preferences):
+            if page:
+                visible.stack.set_visible_child_name(page)
+            return
+        if visible is not None:
+            return
         dialog = Preferences(self)
         if page:
             dialog.stack.set_visible_child_name(page)
         dialog.present(self.window)
 
     def show_shortcuts(self):
+        if not self.window:
+            return
+        if not self.window.get_visible() and hasattr(self, 'present_launcher'):
+            self.present_launcher()
+        if self.window.get_visible_dialog() is not None:
+            return
         dialog = shortcuts_dialog()
         self.open_modal(dialog)
         dialog.connect('closed', self.dialog_closed)

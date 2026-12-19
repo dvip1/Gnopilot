@@ -1,10 +1,14 @@
 """Miniature Gnopilot windows, drawn for the style and theme choices in Preferences."""
 import math
 
-from gi.repository import Gdk, Gtk
+import gi
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gtk  # noqa: E402
 
 
 def rounded(cr, x, y, width, height, radius):
+    radius = max(0.0, min(radius, width / 2, height / 2))
     cr.new_sub_path()
     cr.arc(x + width - radius, y + radius, radius, -math.pi / 2, 0)
     cr.arc(x + width - radius, y + height - radius, radius, 0, math.pi / 2)
@@ -52,16 +56,23 @@ def paint(cr, width, height, colours, dark):
     fill(cr, accent, right - 8, height - 15, 6, 6, 3)
 
 
+def _draw_preview(area, cr, width, height):
+    """Module-level draw callback avoids a C-to-Python ref cycle keeping WindowPreview alive."""
+    area.draw(cr, width, height)
+
+
 class WindowPreview(Gtk.DrawingArea):
     """Draws one or more halves side by side; halves() returns [(colours, dark), …] when drawing."""
 
     def __init__(self, halves, width, height):
         super().__init__(content_width=width, content_height=height, css_classes=["preview"])
         self.halves = halves
-        self.set_draw_func(self.draw)
+        self.set_draw_func(_draw_preview)
 
-    def draw(self, _, cr, width, height):
+    def draw(self, cr, width, height):
         halves = self.halves()
+        if not halves or width <= 0 or height <= 0:
+            return
         rounded(cr, 0, 0, width, height, 9)
         cr.clip()
         step = width / len(halves)
@@ -70,9 +81,9 @@ class WindowPreview(Gtk.DrawingArea):
             cr.rectangle(index * step, 0, step, height)
             cr.clip()
             paint(cr, width, height, colours, dark)
+            ink = 1.0 if dark else 0.0
+            cr.set_source_rgba(ink, ink, ink, 0.14 if dark else 0.12)
+            cr.set_line_width(1)
+            rounded(cr, 0.5, 0.5, width - 1, height - 1, 8.5)
+            cr.stroke()
             cr.restore()
-        ink = 1.0 if halves[-1][1] else 0.0
-        cr.set_source_rgba(ink, ink, ink, 0.12)
-        cr.set_line_width(1)
-        rounded(cr, 0.5, 0.5, width - 1, height - 1, 8.5)
-        cr.stroke()

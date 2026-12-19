@@ -43,8 +43,9 @@ class Themes:
         self.manager = Adw.StyleManager.get_default()
         self.provider = Gtk.CssProvider()
         self.theme = DEFAULT_THEME
-        Gtk.StyleContext.add_provider_for_display(display, self.provider,
-                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(display, self.provider,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
         self.manager.connect("notify::dark", lambda *_: self.refresh())
 
     def apply(self, style, theme):

@@ -13,10 +13,12 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 
 from . import credentials
 from .const import VOICE_MAX_UPLOAD, VOICE_TIMEOUT
+from .settings import is_loopback
 
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
        ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
@@ -161,7 +163,10 @@ def transcribe_hosted(wav, voice):
     try:
         key = credentials.lookup(credentials.VOICE)
     except (LookupError, credentials.KeyringUnavailable) as error:
-        raise RuntimeError(f"Hosted dictation: {error}") from None
+        if is_loopback(urlsplit(voice.endpoint).hostname or ""):
+            key = ""
+        else:
+            raise RuntimeError(f"Hosted dictation: {error}") from None
     fields = {"model": voice.hosted_model, **({"language": voice.language} if voice.language else {})}
     boundary = uuid.uuid4().hex
     body = b"".join(
@@ -169,8 +174,10 @@ def transcribe_hosted(wav, voice):
          for name, value in fields.items()]
         + [f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="voice.wav"\r\n'
            f"Content-Type: audio/wav\r\n\r\n".encode(), audio, f"\r\n--{boundary}--\r\n".encode()])
-    request = urllib.request.Request(voice.endpoint, data=body, method="POST", headers={
-        "Authorization": f"Bearer {key}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(voice.endpoint, data=body, method="POST", headers=headers)
     try:
         with credentials.open_with_key(request, timeout=VOICE_TIMEOUT) as response:
             text = json.loads(response.read(1 << 20)).get("text", "")
@@ -178,6 +185,8 @@ def transcribe_hosted(wav, voice):
         error.close()
         if error.code in (401, 403):
             raise RuntimeError("The dictation service refused the API key. Replace it in Preferences → Voice.") from None
+        if error.code in (301, 302, 303, 307, 308):
+            raise RuntimeError("The dictation service redirected the request. Redirects are not followed with an API key.") from None
         raise RuntimeError(f"Dictation service error {error.code}.") from None
     except (urllib.error.URLError, OSError, ValueError, AttributeError):
         raise RuntimeError("Can't reach the dictation service. Check its address in Preferences → Voice.") from None

@@ -10,7 +10,7 @@ import threading
 
 from gi.repository import GLib
 
-from .agents import DRIVERS, Status, auth_method_kind, environment, mapping, records
+from .agents import DRIVERS, PROVIDER_PREFIX, Status, auth_method_kind, environment, mapping, records
 from .const import AGENT_STOP_GRACE, CHATS_LISTED, MAX_BUFFER, MAX_LINE, MAX_MESSAGES, MAX_OUTGOING
 from .doctor import VERSION
 
@@ -479,7 +479,8 @@ class Hermes:
             detail = str(err.get("message") or "Agent error.")
             if err.get("code") == -32000:
                 self.status.auth = "unauthenticated"
-                detail = "Sign in to continue."
+                if not self.instance_id.startswith(PROVIDER_PREFIX):
+                    detail = "Sign in to continue."
             if method == "session/list":
                 self._listed("error", detail)
             elif method == "session/close":
