@@ -98,7 +98,7 @@ Schedule these separately when the owner is ready. No phase 1–4 task requires 
 - [ ] **7.2 Expand through 1,000 profiles.** Follow the [distribution gates](distribution_plan.md#2-milestones) for 25 → 250 → 1,000 profiles. Before 250, run 1,000 scripted turns with resets and require under 20% settled memory growth, no orphans, cross-chat output or stuck controls. Report missing outcomes separately. Stop promotion on any safety incident.
 - [ ] **7.3 Rehearse withdrawal before 10,000.** A second maintainer must be able to withdraw, diagnose and restore a release without seeing chat contents. Only after the rehearsal and 1,000-profile gate pass, promote the same tested build to 10,000.
 
-**Independent backlog** — Additional verified adapters, Claude integration, the agent registry, Studio player refinements and remaining [UI improvements](uiux_plan.md#3-prioritized-improvement-roadmap) can ship separately. None blocks the first usable release.
+**Independent backlog** — See [phase2.md](phase2.md) for the post-v1 roadmap (unmodified-CLI Claude Code and Codex integrations, custom ACP agent registration, Studio refinements, RPM packaging, and remaining [UI improvements](uiux_plan.md#3-prioritized-improvement-roadmap)). None blocks the first usable release.
 
 ## Running the GUI suite locally
 
