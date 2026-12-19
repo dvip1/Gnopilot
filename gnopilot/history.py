@@ -35,13 +35,37 @@ class History:
                 instance TEXT, sessionId TEXT, title TEXT, cwd TEXT, updatedAt TEXT,
                 PRIMARY KEY(instance,sessionId))""")
             db.execute("PRAGMA user_version=1")
+        db.execute("""CREATE TABLE IF NOT EXISTS chat_spaces (
+            instance TEXT, sessionId TEXT, space TEXT,
+            PRIMARY KEY(instance,sessionId))""")
         db.row_factory = sqlite3.Row
         return db
 
     def recent(self):
         with closing(self._open()) as db:
             return [dict(r) for r in db.execute(
-                "SELECT * FROM chats ORDER BY updatedAt DESC,instance,sessionId")]
+                """SELECT c.instance, c.sessionId, c.title, c.cwd, c.updatedAt, s.space
+                   FROM chats c
+                   LEFT JOIN chat_spaces s
+                     ON c.instance = s.instance AND c.sessionId = s.sessionId
+                   ORDER BY c.updatedAt DESC, c.instance, c.sessionId""")]
+
+    def set_space(self, instance, session_id, space):
+        """Persist or clear the space assignment for a single conversation."""
+        if not instance or not session_id:
+            return
+        with closing(self._open()) as db, db:
+            if space:
+                db.execute(
+                    """INSERT INTO chat_spaces (instance, sessionId, space) VALUES (?, ?, ?)
+                       ON CONFLICT(instance, sessionId) DO UPDATE SET space=excluded.space""",
+                    (instance, session_id, space),
+                )
+            else:
+                db.execute(
+                    "DELETE FROM chat_spaces WHERE instance=? AND sessionId=?",
+                    (instance, session_id),
+                )
 
     def merge(self, instance, rows):
         def entries():
@@ -62,3 +86,17 @@ class History:
                 title=COALESCE(excluded.title,chats.title),
                 cwd=COALESCE(chats.cwd,excluded.cwd),
                 updatedAt=MAX(chats.updatedAt,excluded.updatedAt)""", entries())
+            space_rows = [
+                (instance, row["sessionId"], row["space"])
+                for row in rows
+                if isinstance(row, dict)
+                and isinstance(row.get("sessionId"), str) and row["sessionId"]
+                and isinstance(row.get("space"), str) and row["space"]
+            ]
+            if space_rows:
+                db.executemany(
+                    """INSERT INTO chat_spaces (instance, sessionId, space) VALUES (?, ?, ?)
+                       ON CONFLICT(instance, sessionId) DO UPDATE SET
+                       space=COALESCE(chat_spaces.space, excluded.space)""",
+                    space_rows,
+                )

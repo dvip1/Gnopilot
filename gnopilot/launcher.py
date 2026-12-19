@@ -21,6 +21,16 @@ from .appmode import AppMode
 from .shortcuts import CAPTURES, action_tip, configured
 from .desktop import Desktop
 from .palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS
+from .spaces import (
+    detect_space_change,
+    effective_cwd,
+    get_space,
+    snapshot_scratch,
+    space_prompt_context,
+    strip_space_hint,
+    write_readme,
+)
+from .spaces_ui import SpacesUI
 
 CSS = """
 /* Tokens. One accent (the system's) marks the single primary action. Everything else sits on
@@ -165,6 +175,44 @@ CSS = """
 .context { padding: 4px 14px 18px 14px; }
 .context row { min-height: 48px; }
 
+/* Spaces: Topics sidebar, breadcrumb, composer pill, filing badge, and README layers */
+.sidebar-switch { border-radius: 9px; }
+.sidebar-switch button { min-height: 28px; font-size: 0.88em; font-weight: 600; padding: 0 8px; }
+.topic-header { margin: 8px 6px 2px 6px; }
+.topic-header-btn { padding: 2px 6px; min-height: 28px; border-radius: 8px; }
+.topic-name { font-weight: 700; font-size: 0.92em; }
+.topic-add { min-width: 26px; min-height: 26px; padding: 0; border-radius: 7px; opacity: 0.55; }
+.topic-add:hover, .topic-add:focus-visible { opacity: 1; }
+.topic-chat-row { padding-left: 16px; }
+row.collapsed-anchor { min-height: 0; padding: 0; margin: 0; }
+.app-titlebox .title { font-weight: 700; font-size: 0.96em; }
+.space-crumb button { min-height: 20px; min-width: 20px; padding: 0 6px; font-size: 0.82em;
+                      color: alpha(currentColor, .62); border-radius: 99px; }
+.space-crumb .crumb-main { border-radius: 99px 0 0 99px; padding-right: 4px; }
+.space-crumb .crumb-drop { border-radius: 0 99px 99px 0; padding-left: 3px; padding-right: 6px; }
+.space-crumb button:hover { color: currentColor; background: var(--surface); }
+.space-pill { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; font-weight: 500;
+              font-size: 0.88em; color: alpha(currentColor, .7);
+              box-shadow: inset 0 0 0 1px var(--hairline); margin-right: 2px; }
+.space-pill:hover { color: currentColor; background: var(--raised); }
+.space-pill.set { color: var(--accent-color); background: alpha(var(--accent-bg-color), .12);
+                  box-shadow: inset 0 0 0 1px alpha(var(--accent-color), .35); }
+.filed { padding: 3px 6px 3px 10px; border-radius: 99px; background: var(--raised);
+         box-shadow: inset 0 0 0 1px var(--hairline); font-size: 0.86em; color: alpha(currentColor, .72); }
+.filed-icon { color: var(--accent-color); }
+.filed-act { min-height: 24px; min-width: 24px; padding: 0 8px; border-radius: 99px; font-size: 0.95em;
+             font-weight: 600; }
+.space-tag { font-size: 0.72em; font-weight: 700; padding: 2px 7px; border-radius: 99px;
+             background: var(--surface); color: alpha(currentColor, .7); }
+.space-tag.accent { background: alpha(var(--accent-bg-color), .18); color: var(--accent-color); }
+.space-accent-icon { color: var(--accent-color); }
+.space-action { min-height: 32px; font-size: 0.9em; }
+.space-empty-card { padding: 14px 12px; border-radius: 12px; background: var(--raised); }
+.layer-num { min-width: 22px; min-height: 22px; border-radius: 11px; font-size: 0.78em; font-weight: 700;
+             background: var(--surface); color: alpha(currentColor, .75); }
+.readme-view { font-size: 0.86em; border-radius: 8px; background: var(--sunken); }
+.readme-view.editing { box-shadow: inset 0 0 0 1px alpha(var(--accent-color), .45); }
+
 /* Motion */
 @keyframes float-in {
     from { opacity: 0; transform: translateY(6px); }
@@ -238,7 +286,7 @@ def keycap(text):
     return Gtk.Label(label=text, css_classes=["keycap", "dim-label"], valign=CENTER)
 
 
-class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
+class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, SpacesUI):
     def __init__(self):
         super().__init__(application_id="io.github.Gnopilot", flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.initial_request = None
@@ -394,10 +442,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             self.mark.get_child().perk()
 
     def present_launcher(self):
-        if self.app_mode and self.window.get_visible() and not self.window.is_active():
-            # Wayland won't let a shortcut raise or unminimize a window that is already mapped:
-            # the Copilot command has no activation token, so present() is ignored. A freshly
-            # mapped window does get focus, so remap it, as the launcher does on every show.
+        if self.window.get_visible() and not self.window.is_active():
+            # Wayland won't let a shortcut raise, unminimize, or move an already-mapped window to
+            # the focused monitor: the command has no activation token, so present() is ignored.
+            # Remapping lets the compositor place it fresh in the center of the focused monitor.
             self.raising = True
             self.window.hide()
             self.raising = False
@@ -576,6 +624,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         line.append(overlay)
         bar.append(self.build_tools())
         self.reveal.connect("notify::reveal-child", self.update_welcome)
+        self.init_spaces_ui()
         self.init_app_mode()
         self.reset()
         for widget in (self.history, self.chips, self.mic):
@@ -602,6 +651,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         # The app window keeps recent chats in its sidebar instead.
         self.recent = self.tool_buttons["history"]
         tools.append(Gtk.Box(hexpand=True))
+        tools.append(self.build_space_button())
         tools.append(self.build_agent_button())
         self.mic_button = self.quiet_button("audio-input-microphone-symbolic", "Dictate", self.toggle_voice)
         self.mic_button.add_css_class("mic-button")
@@ -719,6 +769,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         elif (self.was_active and not getattr(self, "raising", False) and not self.modal
               and not window.get_visible_dialog()
               and not (getattr(self, "agent_popover", None) and self.agent_popover.get_visible())
+              and not (getattr(self, "_space_popover", None) and self._space_popover.get_visible())
               and not (getattr(self, "agent_button", None) and self.agent_button.get_active())
               and not (self.card_host.active and self.card_host.active.dialog)):
             self.voice_end(True)
@@ -874,9 +925,15 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.voice_end(True)
         self.show_rows([])
         self.backend.new_session()
+        self.close_space_popover()
+        self.active_space = None
+        self._space_snapshot = None
+        self._space_context_sent = False
+        self.backend.set_cwd(None)
         self.system_hint = False
         self.backend.system_prompt_append = ""
         self.update_agent_button()
+        self.update_space_ui()
         self.items.clear()
         self.draw_chips()
         self.last_answer = ""
@@ -1030,13 +1087,27 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.hint.set_label("Ask a follow-up…")
         self.editor.grab_focus()
         visuals = not text.startswith("/") and self.get_setting("visuals")
+        self._space_snapshot = snapshot_scratch(self.scratch_dir())
+        space_ctx = ""
+        if not text.startswith("/"):
+            if not self.backend.session:
+                if self.active_space:
+                    self.backend.set_cwd(effective_cwd(self.scratch_dir(), self.active_space))
+                space_ctx = space_prompt_context(self.scratch_dir(), self.active_space)
+            elif not self._space_context_sent and self.active_space:
+                space_ctx = space_prompt_context(self.scratch_dir(), self.active_space)
         if not self.backend.session:
             self.prepare_bridge()
             # Agents that accept a system prompt addition carry the visual hint for the whole
             # session, so it stays out of the visible prompt. Others get it with each message.
             self.system_hint = bool(visuals and self.backend.initialized
                                     and self.backend.status.system_prompt_append)
-            self.backend.system_prompt_append = VISUAL_HINT.strip() if self.system_hint else ""
+            sys_parts = [VISUAL_HINT.strip()] if self.system_hint else []
+            if space_ctx and self.backend.initialized and self.backend.status.system_prompt_append:
+                sys_parts.append(space_ctx.strip())
+                space_ctx = ""
+                self._space_context_sent = True
+            self.backend.system_prompt_append = "\n\n".join(sys_parts)
         prompt = text
         if visuals:
             if not self.system_hint:
@@ -1045,6 +1116,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
                 prompt += CARD_HINT
             if self.visual_bridge and self.backend.mcp_servers:
                 prompt += self.visual_bridge.begin(self.backend.instance_id, self.backend.session)
+        if space_ctx:
+            prompt += space_ctx
+            self._space_context_sent = True
         self.backend.submit(prompt, [item for _, item in self.sent_items])
 
     def prepare_bridge(self):
@@ -1217,7 +1291,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             if self.last_answer:
                 self.add(self.copy_bar(self.last_answer))
                 self.last_answer = ""
-            message = self.bubble(strip_hint(text).removesuffix(CARD_HINT).removesuffix(LEGACY_HINT).removesuffix(VISUAL_HINT).removesuffix(VISUAL_HINT.replace("Launcher GUI", "Hermes GUI")))
+            message = self.bubble(strip_hint(strip_space_hint(text)).removesuffix(CARD_HINT).removesuffix(LEGACY_HINT).removesuffix(VISUAL_HINT).removesuffix(VISUAL_HINT.replace("Launcher GUI", "Hermes GUI")))
         else:
             message = self.answer_view(text, replay=True)
             self.last_answer = text
@@ -1263,6 +1337,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             if self.visual_bridge:
                 self.visual_bridge.bind(self.backend.instance_id, self.backend.session)
             self.update_agent_button()
+            self.update_space_ui()
             self.refresh_attachment_support()
             self.import_agent_chats()
         elif kind == "thinking":
@@ -1320,6 +1395,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
                 title = "Agent stopped" if value == "Stopped." else "An agent tool failed"
             self.inform(title, "oops" if self.failed else "asleep" if kind == "error" else "done")
             self.update_agent_button()
+            self.update_space_ui()
             self.refresh_attachment_support()
             if self.visual_bridge:
                 if kind == "done" and not value and self.backend.turn_complete:
@@ -1335,6 +1411,36 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
                 if self.backend.status.auth == "unauthenticated":
                     self.offer_action(value or "Sign in to continue.", "Sign in", self.show_setup)
             self.answer_actions()
+            snap, self._space_snapshot = self._space_snapshot, None
+            if kind == "done" and not value and snap is not None:
+                change = detect_space_change(self.scratch_dir(), snap, self.active_space)
+                if change is not None:
+                    prev_space = self.active_space
+                    self.active_space = change.space
+                    info = get_space(self.scratch_dir(), change.space)
+                    crumb = info.breadcrumb if info else change.space
+                    if change.space != prev_space:
+                        self.append_filed_pill(
+                            f"Filed in <b>{GLib.markup_escape_text(crumb)}</b> · README.md updated",
+                            icon_name="folder-symbolic",
+                            on_view=True,
+                            on_change=True,
+                        )
+                    else:
+                        def revert_readme(ch=change):
+                            if ch.previous_text is not None:
+                                write_readme(self.scratch_dir(), ch.space, ch.previous_text)
+                            elif ch.readme_path.exists():
+                                ch.readme_path.unlink(missing_ok=True)
+                            self.draw_context()
+
+                        self.append_filed_pill(
+                            f"Context updated · <b>{GLib.markup_escape_text(change.space)}/README.md</b>",
+                            icon_name="document-edit-symbolic",
+                            on_view=True,
+                            on_undo=revert_readme,
+                        )
+            self.update_space_ui()
             if kind == "error" and self.sent and not self.backend.outcome_unknown and not self.buffer.get_char_count() and not self.items:
                 self.reuse_prompt(False)
             self.changed()

@@ -484,6 +484,9 @@ class Palette:
         self.recent_actions.appendleft('history')
         draft, items = self.saved_draft, self.items[:]
         self.reset()
+        self.active_space = self.chat_space(item)
+        self._space_context_sent = True
+        self.update_space_ui()
         self.set_title(item.get('title') or 'Previous conversation')
         self.busy = True
         self.sent = ''

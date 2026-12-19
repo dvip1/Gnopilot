@@ -34,7 +34,7 @@ export default class GnopilotBridge extends Extension {
                 this._appCentered = false;
             }
             this._bottom = null;
-            this._center(win);
+            this._center(win, true);
         });
         this._focus = global.display.connect('notify::focus-window', () => this._track());
         this._track();
@@ -128,7 +128,16 @@ export default class GnopilotBridge extends Extension {
         }
     }
 
-    _center(win) {
+    _targetMonitor(win, initial) {
+        if (initial) {
+            if (this._valid(this._previous))
+                return this._previous.get_monitor();
+            return global.display.get_current_monitor();
+        }
+        return win.get_monitor();
+    }
+
+    _center(win, initial = false) {
         if (win.is_above() || win.is_fullscreen())
             return;
         // The expanded app window is a normal resizable window: center it once when it grows,
@@ -136,10 +145,13 @@ export default class GnopilotBridge extends Extension {
         const app = win.allows_resize();
         if (app && (this._appCentered || (win.is_maximized?.() ?? win.get_maximized?.())))
             return;
+        if (!app && this._appCentered)
+            this._bottom = null;
         const saved = app ? this._appFrame : null;
         this._appCentered = app;
         this._appFrame = null;
-        const area = win.get_work_area_current_monitor();
+        const monitor = app ? win.get_monitor() : this._targetMonitor(win, initial);
+        const area = win.get_work_area_for_monitor(monitor);
         const frame = win.get_frame_rect();
         if (saved && saved.width === frame.width) {
             const x = Math.min(Math.max(area.x, saved.x), Math.max(area.x, area.x + area.width - frame.width));
