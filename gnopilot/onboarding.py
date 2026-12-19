@@ -8,7 +8,8 @@ import threading
 
 from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
-from .agents import DRIVERS, PROVIDER_PREFIX, auth_method_kind, driver_name, environment, register_providers
+from .agents import (DRIVERS, PROVIDER_PREFIX, auth_method_kind, driver_icon, driver_name, environment,
+                     register_providers)
 from .backend import Hermes
 from .settings import AgentPrefs, write_private
 from . import doctor
@@ -88,7 +89,10 @@ class Onboarding:
         self.agent_dialog = None
         self.visual_bridge = None
         self.auth_link = None
+        self.popover_rows = {}
         self._auth_row = None
+        self._auth_link_button = None
+        self._auth_copy_button = None
         self._auth_cancel_button = None
         self._auth_toast = None
         self._cwd_row = None
@@ -221,6 +225,8 @@ class Onboarding:
 
     def build_agent_button(self):
         content = Gtk.Box(spacing=4)
+        self.agent_icon = Gtk.Image(pixel_size=16, css_classes=["agent-icon"], margin_end=2)
+        content.append(self.agent_icon)
         self.agent_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=18)
         self.agent_thinking_label = Gtk.Label(visible=False, css_classes=["dim-label"])
         content.append(self.agent_label)
@@ -277,6 +283,10 @@ class Onboarding:
             if choices["mode"]:
                 details.append("Mode: " + choices["modes"].get(choices["mode"], choices["mode"]))
         self.agent_label.set_label(title)
+        # The quick launcher stays plain; the app window names the agent with its icon.
+        known = getattr(self, "app_mode", False) and not self.local_only and not backend.unavailable
+        self.agent_icon.set_from_icon_name(driver_icon(backend.instance_id) if known else "")
+        self.agent_icon.set_visible(known)
         if model and thinking:
             self.agent_thinking_label.set_label("· " + thinking)
             self.agent_thinking_label.set_visible(True)
@@ -403,6 +413,11 @@ class Onboarding:
         buttons = {}
         for value, name in options.items():
             button = Gtk.ToggleButton(label=name, active=value == current, focus_on_click=False)
+            if key == "agent" and value in DRIVERS:
+                content = Gtk.Box(spacing=6)
+                content.append(Gtk.Image(icon_name=driver_icon(value), pixel_size=14, css_classes=["agent-icon"]))
+                content.append(Gtk.Label(label=name))
+                button.set_child(content)
             if group is None:
                 group = button
             else:
@@ -484,8 +499,9 @@ class Onboarding:
                 return False
         self.save_preference(category, value)
         self.update_agent_button()
-        if category == "model" and "model" in self.popover_rows:
-            for row in self.popover_rows["model"]:
+        popover_rows = getattr(self, "popover_rows", None) or {}
+        if category == "model" and "model" in popover_rows:
+            for row in popover_rows["model"]:
                 row.get_child().get_last_child().set_opacity(1 if row.value == value else 0)
         return True
 
@@ -505,7 +521,7 @@ class Onboarding:
                 self._auth_link_button.set_visible(True)
                 self._auth_copy_button.set_visible(True)
             self.dismiss_auth_toast()
-            toast = Adw.Toast(title="Sign-in link ready", button_label="Copy link", timeout=0)
+            toast = Adw.Toast(title="Sign-in link ready", button_label="Copy link", timeout=0, use_markup=False)
             toast.connect("button-clicked", lambda *_: self.copy_link(url))
             toast.connect("dismissed", lambda t: setattr(self, "_auth_toast", None) if self._auth_toast is t else None)
             self._auth_toast = toast
@@ -517,7 +533,7 @@ class Onboarding:
     def copy_link(self, url):
         self.window.get_clipboard().set(url)
         if self.agent_dialog:
-            self.agent_dialog.add_toast(Adw.Toast(title="Link copied. Paste it into your browser."))
+            self.agent_dialog.add_toast(Adw.Toast(title="Link copied. Paste it into your browser.", use_markup=False))
 
     def copy_link_button(self, url_getter):
         button = Gtk.Button(label="Copy link", valign=Gtk.Align.CENTER, css_classes=["flat"],
@@ -529,16 +545,21 @@ class Onboarding:
             button.set_label("Copy link")
             return False
 
+        def cancel_timer(*_):
+            if timer[0] is not None:
+                GLib.source_remove(timer[0])
+                timer[0] = None
+
         def copied(*_):
             url = url_getter()
             if not url:
                 return
             self.copy_link(url)
             button.set_label("Copied")
-            if timer[0] is not None:
-                GLib.source_remove(timer[0])
+            cancel_timer()
             timer[0] = GLib.timeout_add(1400, restore)
         button.connect("clicked", copied)
+        button.connect("unmap", cancel_timer)
         return button
 
     def open_link(self, url):
@@ -616,7 +637,7 @@ class Onboarding:
         cmd = shlex.join(driver.install)
         if self.agent_dialog:
             self.window.get_clipboard().set(cmd)
-            self.agent_dialog.add_toast(Adw.Toast(title=f"Command copied: {cmd}"))
+            self.agent_dialog.add_toast(Adw.Toast(title=f"Command copied: {cmd}", use_markup=False))
 
     def run_install_command(self, _, driver):
         if not driver.install:
@@ -624,26 +645,27 @@ class Onboarding:
         argv = terminal_wrap(driver.install)
         if not argv:
             if self.agent_dialog:
-                self.agent_dialog.add_toast(Adw.Toast(title="No terminal found. Run: " + shlex.join(driver.install)))
+                self.agent_dialog.add_toast(Adw.Toast(title="No terminal found. Run: " + shlex.join(driver.install), use_markup=False))
             return
         try:
             spawn_reaped(argv, env=environment(), cwd=Path.home())
         except OSError:
             if self.agent_dialog:
-                self.agent_dialog.add_toast(Adw.Toast(title="Cannot start Terminal. Run: " + shlex.join(driver.install)))
+                self.agent_dialog.add_toast(Adw.Toast(title="Cannot start Terminal. Run: " + shlex.join(driver.install), use_markup=False))
             return
         if self.agent_dialog:
-            self.agent_dialog.add_toast(Adw.Toast(title="Install started in Terminal. Choose Retry when finished."))
+            self.agent_dialog.add_toast(Adw.Toast(title="Install started in Terminal. Choose Retry when finished.", use_markup=False))
 
     def setup_closed(self, dialog):
         self.dismiss_auth_toast()
         self.agent_dialog = self._auth_row = self._auth_cancel_button = None
+        self._auth_link_button = self._auth_copy_button = None
         self._cwd_row = self._cwd_reset_button = None
         self.dialog_closed(dialog)
 
     def choose_agent(self, _, key):
         if key != "local" and not DRIVERS[key].resolve():
-            self.agent_dialog.add_toast(Adw.Toast(title="CLI still missing. Check installation and PATH."))
+            self.agent_dialog.add_toast(Adw.Toast(title="CLI still missing. Check installation and PATH.", use_markup=False))
             return
         if key == self.backend.instance_id and not self.local_only:
             self.backend.warm()
@@ -666,7 +688,7 @@ class Onboarding:
             else:
                 message = "Agent updated"
             if self.agent_dialog:
-                self.agent_dialog.add_toast(Adw.Toast(title=message))
+                self.agent_dialog.add_toast(Adw.Toast(title=message, use_markup=False))
             else:
                 self.notice(message)
 
@@ -697,6 +719,9 @@ class Onboarding:
 
         def reset_working_dir(*_):
             backend.set_cwd(None)
+            self.active_space = None
+            if hasattr(self, "update_space_ui"):
+                self.update_space_ui()
             cwd_row.set_subtitle("Scratch space (default)")
             reset_dir.set_visible(False)
 
@@ -763,7 +788,7 @@ class Onboarding:
                 copy = Gtk.Button(label="Copy command", valign=Gtk.Align.CENTER, css_classes=["flat"])
                 copy.connect("clicked", lambda *_: (self.window.get_clipboard().set(command),
                                                     self.agent_dialog and self.agent_dialog.add_toast(
-                                                        Adw.Toast(title="Command copied. Run it in a terminal."))))
+                                                        Adw.Toast(title="Command copied. Run it in a terminal.", use_markup=False))))
                 row.add_suffix(copy)
             sign_in.add_row(row)
             options.append(row)
@@ -831,7 +856,7 @@ class Onboarding:
             if not self.choose_setting(category, value):
                 if chosen[0] in keys:
                     row.set_selected(keys.index(chosen[0]))
-                self.agent_dialog.add_toast(Adw.Toast(title="Wait for the agent to finish, then try again."))
+                self.agent_dialog.add_toast(Adw.Toast(title="Wait for the agent to finish, then try again.", use_markup=False))
                 return
             chosen[0] = value
 
@@ -840,7 +865,7 @@ class Onboarding:
 
     def sign_out(self, completed):
         if self.backend.session:
-            self.agent_dialog.add_toast(Adw.Toast(title="Start a new chat before signing out."))
+            self.agent_dialog.add_toast(Adw.Toast(title="Start a new chat before signing out.", use_markup=False))
             return
         if not self.backend.logout(completed):
             completed("error", "Sign out unavailable. Retry when the agent is ready.")
@@ -857,6 +882,11 @@ class Onboarding:
                 path = folder.get_path() if folder else None
                 if path:
                     self.backend.set_cwd(path)
+                    from .spaces import infer_space_from_cwd
+                    if hasattr(self, "scratch_dir"):
+                        self.active_space = infer_space_from_cwd(self.scratch_dir(), self.backend.selected_cwd)
+                        if hasattr(self, "update_space_ui"):
+                            self.update_space_ui()
                     row.set_subtitle(self.backend.selected_cwd)
                     if reset_btn is not None:
                         reset_btn.set_visible(bool(self.backend.selected_cwd and not self.backend.session))
@@ -867,7 +897,7 @@ class Onboarding:
     def retry_agent(self):
         if self.backend.session:
             if self.agent_dialog:
-                self.agent_dialog.add_toast(Adw.Toast(title="Start a new chat before reconnecting."))
+                self.agent_dialog.add_toast(Adw.Toast(title="Start a new chat before reconnecting.", use_markup=False))
             return
         self.backend.close()
         self.backend.warm()

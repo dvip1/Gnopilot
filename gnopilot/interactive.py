@@ -104,9 +104,21 @@ class CardHost:
         try:
             self.receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
             receipt.touch(mode=0o600)
+            self._prune_receipts()
         except OSError:
             self.app.notice("This illustration won't be available after reopening.")
         return True
+
+    def _prune_receipts(self, limit=500):
+        try:
+            entries = [p for p in self.receipts.iterdir() if p.is_file() and not p.is_symlink()]
+            if len(entries) <= limit:
+                return
+            entries.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            for old in entries[limit:]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def stop(self):
         if self.active:
@@ -117,7 +129,7 @@ class Card(Gtk.Box):
     def __init__(self, host, body, source):
         super().__init__(orientation=VERTICAL, spacing=10, css_classes=['visual'])
         self.host, self.body = host, body
-        self.view = self.dialog = self.watch = self.style_id = None
+        self.view = self.dialog = self.watch = self.style_id = self._teardown = None
         bar = Gtk.Box(spacing=6)
         self.append(bar)
         bar.append(Gtk.Image(icon_name='applications-graphics-symbolic'))
@@ -158,8 +170,8 @@ class Card(Gtk.Box):
             self.status.hide()
             self.source.set_expanded(False)
             style = Adw.StyleManager.get_default()
-            card_web.theme(view, style.get_dark())
-            self.style_id = style.connect('notify::dark', lambda s, _: card_web.theme(view, s.get_dark()))
+            card_web.theme(view, style.get_dark(), scrollable=False)
+            self.style_id = style.connect('notify::dark', self._on_dark_changed)
             view.connect('web-process-terminated', self.terminated)
             scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
             scroll.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -170,9 +182,14 @@ class Card(Gtk.Box):
             def resize(height):
                 if self.view is view and not self.dialog and abs(view.get_size_request()[1] - height) > 1:
                     view.set_size_request(-1, height)
-            card_web.load(view, self.body, lambda error: self.failed(view, error), resize=resize)
+            self._teardown = card_web.load(view, self.body, lambda error: self.failed(view, error), resize=resize)
         except (OSError, ImportError, ValueError, TypeError, GLib.Error, AttributeError, RuntimeError):
             self.stop('Could not start the isolated renderer.')
+
+    def _on_dark_changed(self, style, _):
+        if self.view is not None:
+            from . import card_web
+            card_web.theme(self.view, style.get_dark(), scrollable=bool(self.dialog))
 
     def scroll(self, controller, dx, dy):
         if self.dialog:
@@ -224,6 +241,8 @@ class Card(Gtk.Box):
         self.stage.remove(self.view)
         self.view.set_vexpand(True)
         layout.set_content(self.view)
+        from . import card_web
+        card_web.theme(self.view, Adw.StyleManager.get_default().get_dark(), scrollable=True)
         dialog.connect('close-request', self.collapse)
         def close_on_key(_, key, code, mods):
             if key == Gdk.KEY_Escape or (key == Gdk.KEY_w and mods & Gdk.ModifierType.CONTROL_MASK):
@@ -241,10 +260,15 @@ class Card(Gtk.Box):
         if self.view is not None:
             self.view.set_vexpand(False)
             self.stage.append(self.view)
+            from . import card_web
+            card_web.theme(self.view, Adw.StyleManager.get_default().get_dark(), scrollable=False)
         self.dialog = None
         return False
 
     def stop(self, message=None):
+        teardown, self._teardown = self._teardown, None
+        if teardown is not None:
+            teardown()
         view, self.view = self.view, None
         if self.watch:
             GLib.source_remove(self.watch)

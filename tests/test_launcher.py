@@ -101,7 +101,12 @@ class Shortcuts(unittest.TestCase):
     def test_focused_keys(self):
         alt = Gdk.ModifierType.ALT_MASK
         shift_ctrl = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
-        self.assertEqual(len(LOCAL), len(KEYS))
+        self.assertEqual(set(LOCAL), set(KEYS.values()))
+        for name, (_, accelerator) in LOCAL.items():
+            valid, key, mods = Gtk.accelerator_parse(accelerator)
+            self.assertTrue(valid, accelerator)
+            self.assertEqual(local_action(key, mods), name)
+        self.assertEqual(local_action(Gdk.KEY_question, shift_ctrl), "shortcuts")
         self.assertEqual(local_action(Gdk.KEY_s, alt), "selection")
         self.assertEqual(local_action(Gdk.KEY_a, alt), "screen")
         self.assertEqual(local_action(Gdk.KEY_w, alt), "window")
@@ -644,7 +649,7 @@ def gui():
             while not app.window.get_height():
                 yield
             # One calm composer card: no starter cards, prose or keycap bar in the start view.
-            assert 110 <= app.window.get_height() <= 160, app.window.get_height()
+            assert 80 <= app.window.get_height() <= 120, app.window.get_height()
             while app.root.get_opacity() <= 0.95:
                 yield
             assert app.root.has_css_class("motion") == bool(
@@ -927,7 +932,7 @@ def gui():
             assert app.window.pip_state == "idle"
             app.reset()
             yield
-            assert 110 <= app.window.get_height() <= 160, app.window.get_height()
+            assert 80 <= app.window.get_height() <= 120, app.window.get_height()
             with unittest.mock.patch.object(app.settings.replies, "visuals", True):
                 app.fill("visual example")
                 app.action()
@@ -949,7 +954,9 @@ def gui():
     steps = exercise()
     GLib.timeout_add(200, lambda: next(steps, False) is None)
     def timed_out():
-        failures.append(TimeoutError(f"GUI stalled at line {steps.gi_frame.f_lineno}"))
+        failures.append(TimeoutError(f"GUI stalled at line {steps.gi_frame.f_lineno}, "
+                                     f"fullscreen={app.window.is_fullscreen()}, "
+                                     f"width={app.window.get_width()}, target={app.launcher_width}"))
         app.quit()
     GLib.timeout_add_seconds(25, timed_out)
     app.run([sys.argv[0]])

@@ -18,13 +18,16 @@ import uuid
 from . import const, credentials
 from .settings import Settings, is_loopback
 
-# Started as `python -c BOOT <package root> <provider id>`, so it needs no PYTHONPATH.
-BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from gnopilot.api_agent import main; main(sys.argv[2])"
+# Started as `python -P -c BOOT <package root> <provider id>`, so it needs no PYTHONPATH
+# and never imports untrusted modules from the current working directory.
+BOOT = ("import sys; sys.path[:] = [sys.argv[1], *(p for p in sys.path if p)]; "
+        "from gnopilot.api_agent import main; main(sys.argv[2])")
 PACKAGE_ROOT = str(Path(__file__).resolve().parents[1])
+MAX_SSE_LINE = 1 << 20
 
 
 def command(ident):
-    return (sys.executable, "-c", BOOT, PACKAGE_ROOT, ident)
+    return (sys.executable, "-P", "-c", BOOT, PACKAGE_ROOT, ident)
 
 
 class ProviderError(Exception):
@@ -86,6 +89,55 @@ def anthropic_max_tokens(model):
     return const.PROVIDER_MAX_TOKENS
 
 
+class CancelSignal(threading.Event):
+    """A threading.Event that can also close active network handles immediately on cancel."""
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._closers = []
+
+    def add_closer(self, close):
+        with self._lock:
+            if self.is_set():
+                immediate = True
+            else:
+                self._closers.append(close)
+                immediate = False
+        if immediate:
+            try:
+                close()
+            except Exception:
+                pass
+
+    def remove_closer(self, close):
+        with self._lock:
+            try:
+                self._closers.remove(close)
+            except ValueError:
+                pass
+
+    def set(self):
+        with self._lock:
+            closers = list(self._closers)
+            self._closers.clear()
+            super().set()
+        for close in closers:
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def _register_closer(cancelled, close):
+    if hasattr(cancelled, "add_closer"):
+        cancelled.add_closer(close)
+
+
+def _unregister_closer(cancelled, close):
+    if hasattr(cancelled, "remove_closer"):
+        cancelled.remove_closer(close)
+
+
 def stream_anthropic(provider, key, model, system, history, cancelled):
     try:
         import anthropic
@@ -93,6 +145,7 @@ def stream_anthropic(provider, key, model, system, history, cancelled):
     except ImportError:
         raise ProviderError("Install the Anthropic Python SDK (python3-anthropic or pip install anthropic).")
     http_client = httpx.Client(follow_redirects=False, timeout=const.PROVIDER_TIMEOUT)
+    _register_closer(cancelled, http_client.close)
     client = anthropic.Anthropic(api_key=key, base_url=provider.base_url,
                                  timeout=const.PROVIDER_TIMEOUT, max_retries=2,
                                  http_client=http_client)
@@ -121,10 +174,15 @@ def stream_anthropic(provider, key, model, system, history, cancelled):
     except anthropic.APIStatusError as error:
         raise ProviderError(status_message(error.status_code, error.message))
     except (anthropic.APIConnectionError, httpx.HTTPError, OSError):
+        if cancelled.is_set():
+            return
         raise ProviderError("Can't reach the provider. Check your connection and its address.")
     except anthropic.APIError as error:
+        if cancelled.is_set():
+            return
         raise ProviderError(f"Provider error. {str(error)[:200]}".strip())
     finally:
+        _unregister_closer(cancelled, http_client.close)
         http_client.close()
 
 
@@ -136,10 +194,19 @@ def stream_openai(provider, key, model, system, history, cancelled):
         headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(provider.base_url + "/chat/completions", data=body, method="POST",
                                      headers=headers)
+    response = None
     try:
         response = credentials.open_with_key(request, timeout=const.PROVIDER_TIMEOUT)
+        _register_closer(cancelled, response.close)
         with response:
-            for raw in response:
+            while True:
+                if cancelled.is_set():
+                    return
+                raw = response.readline(MAX_SSE_LINE + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_SSE_LINE:
+                    raise ProviderError("The provider sent an unexpectedly long response line.")
                 if cancelled.is_set():
                     return
                 line = raw.decode("utf-8", "replace").strip()
@@ -158,8 +225,13 @@ def stream_openai(provider, key, model, system, history, cancelled):
     except urllib.error.HTTPError as error:
         with error:
             raise ProviderError(status_message(error.code, error_detail(error)))
-    except (urllib.error.URLError, http.client.HTTPException, OSError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        if cancelled.is_set():
+            return
         raise ProviderError("Can't reach the provider. Check your connection and its address.")
+    finally:
+        if response is not None:
+            _unregister_closer(cancelled, response.close)
 
 
 def error_detail(error):
@@ -183,11 +255,12 @@ def system_prompt(params):
 
 
 class Session:
-    def __init__(self, model, system=""):
+    def __init__(self, model, provider, system=""):
         self.model = model
+        self.provider = provider
         self.system = system
         self.history = []
-        self.cancelled = threading.Event()
+        self.cancelled = CancelSignal()
         self.worker = None
 
 
@@ -207,13 +280,17 @@ class Agent:
             self.output.flush()
 
     def reply(self, ident, result=None, error=None):
+        if ident is None:
+            return
         if error is not None:
             self.send(id=ident, error={"code": -32000 if "API key" in error else -32603, "message": error})
         else:
             self.send(id=ident, result=result or {})
 
     def models(self, session):
-        return {"availableModels": [{"modelId": m, "name": m} for m in self.provider.models],
+        provider = session.provider or self.provider
+        names = provider.models if provider else []
+        return {"availableModels": [{"modelId": m, "name": m} for m in names],
                 "currentModelId": session.model}
 
     def handle(self, message):
@@ -237,11 +314,18 @@ class Agent:
                 self.reply(ident, error="This provider was removed. Choose another agent.")
                 return
             session_id = uuid.uuid4().hex
-            session = self.sessions[session_id] = Session(self.provider.models[0], system_prompt(params))
+            session = self.sessions[session_id] = Session(self.provider.models[0], self.provider,
+                                                          system_prompt(params))
             self.reply(ident, {"sessionId": session_id, "models": self.models(session)})
-        elif method == "session/set_model" and session and params.get("modelId") in self.provider.models:
-            session.model = params["modelId"]
-            self.reply(ident)
+        elif method == "session/set_model" and session:
+            provider = self.provider or session.provider
+            if provider is None:
+                self.reply(ident, error="This provider was removed. Choose another agent.")
+            elif params.get("modelId") in provider.models:
+                session.model = params["modelId"]
+                self.reply(ident)
+            else:
+                self.reply(ident, error="Unsupported model.")
         elif method == "session/prompt" and session and not session.worker:
             session.cancelled.clear()
             session.worker = threading.Thread(target=self.prompt, daemon=True,
@@ -265,15 +349,19 @@ class Agent:
             raise
 
     def prompt(self, ident, session_id, session, prompt):
-        provider = self.provider
-        content = content_blocks(prompt if isinstance(prompt, list) else [], provider.kind)
-        session.history.append({"role": "user", "content": content})
-        del session.history[:-const.PROVIDER_MAX_HISTORY]
-        while session.history and session.history[0]["role"] != "user":
-            session.history.pop(0)
         answer = []
         failed = None
+        pushed_user = False
         try:
+            provider = self.provider or session.provider
+            if provider is None:
+                raise ProviderError("This provider was removed. Choose another agent.")
+            content = content_blocks(prompt if isinstance(prompt, list) else [], provider.kind)
+            session.history.append({"role": "user", "content": content})
+            pushed_user = True
+            del session.history[:-const.PROVIDER_MAX_HISTORY]
+            while session.history and session.history[0]["role"] != "user":
+                session.history.pop(0)
             key = self.lookup_key(provider)
             for text in STREAMS[provider.kind](provider, key, session.model, session.system,
                                                session.history, session.cancelled):
@@ -287,10 +375,10 @@ class Agent:
         except Exception:
             failed = "The provider connection failed unexpectedly."
         finally:
-            if failed is not None or not answer:
+            if pushed_user and (failed is not None or not answer):
                 if session.history and session.history[-1]["role"] == "user":
                     session.history.pop()
-            else:
+            elif pushed_user and answer:
                 session.history.append({"role": "assistant", "content": "".join(answer)})
             session.worker = None
         if failed is not None:
@@ -302,10 +390,13 @@ class Agent:
         for line in lines:
             try:
                 message = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(message, dict):
-                self.handle(message)
+                try:
+                    self.handle(message)
+                except Exception:
+                    self.reply(message.get("id"), error="The provider connection failed unexpectedly.")
 
 
 def main(ident):

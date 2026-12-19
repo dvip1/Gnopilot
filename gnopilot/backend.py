@@ -13,6 +13,7 @@ from gi.repository import GLib
 from .agents import DRIVERS, PROVIDER_PREFIX, Status, auth_method_kind, environment, mapping, records
 from .const import AGENT_STOP_GRACE, CHATS_LISTED, MAX_BUFFER, MAX_LINE, MAX_MESSAGES, MAX_OUTGOING
 from .doctor import VERSION
+from .settings import secure_url
 
 # MAX_LINE and MAX_BUFFER bound byte counts, MAX_MESSAGES and MAX_OUTGOING message counts.
 # An outgoing prompt can contain eight 4 MiB images encoded as base64.
@@ -76,8 +77,9 @@ class Hermes:
             raise FileNotFoundError(self.driver.name)
         Path(self._scratch).mkdir(parents=True, exist_ok=True, mode=0o700)
         self._started_command = command
+        proc_cwd = "/" if self.instance_id.startswith(PROVIDER_PREFIX) else self._scratch
         self.process = subprocess.Popen(
-            command, cwd=self._scratch, env=environment(), stdin=subprocess.PIPE,
+            command, cwd=proc_cwd, env=environment(), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True
         )
         self.unavailable = False
@@ -116,9 +118,14 @@ class Hermes:
                     self.disconnected(proc)
                     return False
                 if line.startswith(AUTH_URL_PREFIX):
-                    url = line[len(AUTH_URL_PREFIX):].decode("utf-8", "replace").strip()
-                    if url.startswith(("https://", "http://")):
-                        self.event("auth_url", url)
+                    if self.pending == "authenticate" or self.status.auth == "unauthenticated":
+                        url = line[len(AUTH_URL_PREFIX):].decode("utf-8", "replace").strip()
+                        try:
+                            url = secure_url(url)
+                        except ValueError:
+                            url = ""
+                        if url:
+                            self.event("auth_url", url)
                     continue
                 try:
                     msg = json.loads(line)
@@ -153,7 +160,6 @@ class Hermes:
                 pass
             finally:
                 enqueue(b"")
-                proc.wait()
 
         for target in (write, read):
             threading.Thread(target=target, daemon=True).start()
@@ -451,7 +457,7 @@ class Hermes:
                 self.event("tool", update)
         elif method == "session/request_permission" and ident is not None:
             options = {o["kind"]: o["optionId"] for o in records(params.get("options"))
-                       if isinstance(o.get("kind"), str) and isinstance(o.get("optionId"), str)}
+                       if isinstance(o.get("kind"), str) and isinstance(o.get("optionId"), str) and o["optionId"]}
             key = (self.turn_id, ident)
             if active and ("allow_once" in options or "allow_always" in options) and isinstance(params.get("toolCall"), dict):
                 self.permissions[key] = options
@@ -489,11 +495,13 @@ class Hermes:
                 self.pending = None
                 self._early_updates.clear()
                 self._probed("error", detail)
-            elif self._pending_prefs or (method in ("session/set_config_option", "session/set_model") and self.queued and not self._control):
+            elif method in ("session/set_config_option", "session/set_model") and self.queued and not self._control:
                 # Saved preference no longer valid on this agent; continue with agent default.
                 self.pending = None
-                if not self._apply_next_preference() and self.queued and self.process is proc:
-                    self.prompt()
+                if not self._apply_next_preference():
+                    self.event("ready", self.model)
+                    if self.queued and self.process is proc:
+                        self.prompt()
             else:
                 self.fail("Stopped." if self.stopping else detail)
             return
@@ -603,15 +611,23 @@ class Hermes:
                 self._catalog_changed()
             cb("done", "")
 
+    def permission_scope(self, key):
+        options = self.permissions.get(key) or {}
+        if "allow_once" in options:
+            return "once"
+        if "allow_always" in options:
+            return "always"
+        return "once"
+
     def decide(self, key, allow):
         options = self.permissions.pop(key, None)
         if options is None or key[0] != self.turn_id:
             return
         if allow:
-            option = options.get("allow_once") or options.get("allow_always")
+            option = options["allow_once"] if "allow_once" in options else options.get("allow_always")
         else:
-            option = options.get("reject_once") or options.get("reject_always")
-        outcome = ({"outcome": "selected", "optionId": option} if option is not None
+            option = options["reject_once"] if "reject_once" in options else options.get("reject_always")
+        outcome = ({"outcome": "selected", "optionId": option} if option
                    else {"outcome": "cancelled"})
         self.send(id=key[1], result={"outcome": outcome})
 
@@ -676,27 +692,36 @@ class Hermes:
         self.permissions.clear()
         self._stop_watchdog()
         self.title = ""
+        self._pending_prefs.clear()
         self._early_updates.clear()
         self.status.clear_session()
         callbacks = self._list_callback, self._control, self._probe
         self._list_callback = self._control = self._probe = None
         if proc:
             if outgoing is not None:
+                while True:
+                    try:
+                        outgoing.get_nowait()
+                    except queue.Empty:
+                        break
                 try:
                     outgoing.put_nowait(None)
                 except queue.Full:
                     pass
             def signal_group(sig):
+                if proc.poll() is not None:
+                    return
                 try:
                     if proc.pid > 0:
                         os.killpg(proc.pid, sig)
                     else:
                         proc.send_signal(sig)
                 except (ProcessLookupError, PermissionError, OSError):
-                    try:
-                        proc.send_signal(sig)
-                    except OSError:
-                        pass
+                    if proc.poll() is None:
+                        try:
+                            proc.send_signal(sig)
+                        except OSError:
+                            pass
 
             signal_group(signal.SIGTERM)
 

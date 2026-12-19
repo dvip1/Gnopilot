@@ -143,14 +143,22 @@ def transcribe(wav, voice):
     python = whisper_python()
     if Path(python).is_file():
         args = [wav, voice.model, voice.device, voice.precision, str(voice.beam_size), voice.language]
-        proc = subprocess.run([python, "-c", LOCAL_WHISPER, *args], capture_output=True, text=True,
-                              timeout=VOICE_TIMEOUT)
+        try:
+            proc = subprocess.run([python, "-P", "-c", LOCAL_WHISPER, *args], capture_output=True, text=True,
+                                  timeout=VOICE_TIMEOUT, cwd=str(Path(wav).parent))
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Local dictation timed out.") from None
         if proc.returncode == 0:
             return proc.stdout.strip()
         raise RuntimeError(f"Dictation failed. Check the local {voice.model} model and recording device.")
     if shutil.which("whisper-cli") and os.getenv("WHISPER_MODEL"):
-        return subprocess.check_output(["whisper-cli", "-m", os.environ["WHISPER_MODEL"],
-                                        "-f", wav, "-nt"], text=True, timeout=VOICE_TIMEOUT).strip()
+        try:
+            return subprocess.check_output(["whisper-cli", "-m", os.environ["WHISPER_MODEL"],
+                                            "-f", wav, "-nt"], text=True, timeout=VOICE_TIMEOUT).strip()
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Local dictation timed out.") from None
+        except subprocess.CalledProcessError:
+            raise RuntimeError("Local whisper-cli dictation failed.") from None
     raise RuntimeError("Local Whisper unavailable. Run ./setup --voice and check the model cache.")
 
 

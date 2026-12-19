@@ -1,8 +1,11 @@
 """Local chat metadata. Never cache messages, drafts or credentials."""
 import datetime as dt
+import os
 from pathlib import Path
 import sqlite3
 from contextlib import closing
+
+from .spaces import normalize_space
 
 
 def local_time(stamp):
@@ -24,8 +27,12 @@ class History:
 
     def _open(self):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
         self.path.touch(mode=0o600, exist_ok=True)
-        db = sqlite3.connect(self.path, timeout=0.1)
+        db = sqlite3.connect(self.path, timeout=5.0)
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, 1):
             db.close()
@@ -35,9 +42,13 @@ class History:
                 instance TEXT, sessionId TEXT, title TEXT, cwd TEXT, updatedAt TEXT,
                 PRIMARY KEY(instance,sessionId))""")
             db.execute("PRAGMA user_version=1")
-        db.execute("""CREATE TABLE IF NOT EXISTS chat_spaces (
-            instance TEXT, sessionId TEXT, space TEXT,
-            PRIMARY KEY(instance,sessionId))""")
+        has_spaces = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_spaces'"
+        ).fetchone()
+        if not has_spaces:
+            db.execute("""CREATE TABLE IF NOT EXISTS chat_spaces (
+                instance TEXT, sessionId TEXT, space TEXT,
+                PRIMARY KEY(instance,sessionId))""")
         db.row_factory = sqlite3.Row
         return db
 
@@ -54,12 +65,13 @@ class History:
         """Persist or clear the space assignment for a single conversation."""
         if not instance or not session_id:
             return
+        norm = normalize_space(space) if space else None
         with closing(self._open()) as db, db:
-            if space:
+            if norm:
                 db.execute(
                     """INSERT INTO chat_spaces (instance, sessionId, space) VALUES (?, ?, ?)
                        ON CONFLICT(instance, sessionId) DO UPDATE SET space=excluded.space""",
-                    (instance, session_id, space),
+                    (instance, session_id, norm),
                 )
             else:
                 db.execute(
@@ -68,6 +80,7 @@ class History:
                 )
 
     def merge(self, instance, rows):
+        rows = list(rows)
         def entries():
             for row in rows:
                 if not isinstance(row, dict):
@@ -86,13 +99,14 @@ class History:
                 title=COALESCE(excluded.title,chats.title),
                 cwd=COALESCE(chats.cwd,excluded.cwd),
                 updatedAt=MAX(chats.updatedAt,excluded.updatedAt)""", entries())
-            space_rows = [
-                (instance, row["sessionId"], row["space"])
-                for row in rows
-                if isinstance(row, dict)
-                and isinstance(row.get("sessionId"), str) and row["sessionId"]
-                and isinstance(row.get("space"), str) and row["space"]
-            ]
+            space_rows = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                sid = row.get("sessionId")
+                norm = normalize_space(row.get("space"))
+                if isinstance(sid, str) and sid and norm:
+                    space_rows.append((instance, sid, norm))
             if space_rows:
                 db.executemany(
                     """INSERT INTO chat_spaces (instance, sessionId, space) VALUES (?, ?, ?)

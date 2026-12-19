@@ -8,6 +8,7 @@ import ipaddress
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Literal, get_origin
 from urllib.parse import urlsplit
 
@@ -19,12 +20,22 @@ from . import const
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,43}$")
 
 
-def secure_url(value):
+def secure_url(value, *, allow_query=True):
     """Accept https, or http only to this computer. Credentials never ride in a URL."""
     value = value.strip()
+    if not value or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in value):
+        raise ValueError("Use a valid URL without spaces or control characters")
     parts = urlsplit(value)
-    if parts.username or parts.password or not parts.hostname:
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None or not parts.hostname:
         raise ValueError("Use an address without a user name or password")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("Use a valid port number") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("Use a valid port number")
+    if parts.fragment or (not allow_query and parts.query):
+        raise ValueError("Use a base address without query parameters or fragments")
     if parts.scheme == "https":
         return value.rstrip("/")
     if parts.scheme == "http" and is_loopback(parts.hostname):
@@ -138,7 +149,7 @@ class Provider(Section):
     @field_validator("base_url")
     @classmethod
     def base_url_secure(cls, value):
-        return secure_url(value)
+        return secure_url(value, allow_query=False)
 
     @field_validator("models")
     @classmethod
@@ -209,13 +220,18 @@ def write_private(path, text):
     """Write a file only this user can read, atomically."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
     try:
-        os.fchmod(fd, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temp, path)
     except BaseException:
         try:
@@ -244,6 +260,8 @@ class Settings(BaseModel):
 
     # The file as loaded, so keys this version doesn't know survive a save.
     _keyfile: GLib.KeyFile = PrivateAttr(default_factory=GLib.KeyFile)
+    _loaded_groups: set[str] = PrivateAttr(default_factory=set)
+    _corrupt_source: Path | None = PrivateAttr(default=None)
 
     @classmethod
     def load(cls, path=None):
@@ -253,15 +271,20 @@ class Settings(BaseModel):
             legacy = path.parent.parent / const.LEGACY_CONFIG_DIR / const.SETTINGS_FILE
             source = legacy if legacy.exists() else path
         keyfile = GLib.KeyFile()
+        corrupt = None
         try:
             keyfile.load_from_file(str(source), GLib.KeyFileFlags.KEEP_COMMENTS)
-        except GLib.Error:
-            pass
-        return cls.from_keyfile(keyfile)
+        except GLib.Error as err:
+            if not (err.matches(GLib.file_error_quark(), GLib.FileError.NOENT)):
+                corrupt = source
+        settings = cls.from_keyfile(keyfile)
+        settings._corrupt_source = corrupt
+        return settings
 
     @classmethod
     def from_keyfile(cls, keyfile):
         values = {}
+        loaded_groups = set()
         for name, model in SECTIONS.items():
             data = {}
             for field in model.model_fields:
@@ -283,9 +306,11 @@ class Settings(BaseModel):
                             if (v := read(keyfile, group, model, f)) is not None}
                     if entry := tolerant(model, data):
                         entries[ident] = entry
+                        loaded_groups.add(group)
             values[prefix] = entries
         settings = cls(**values)
         settings._keyfile = keyfile
+        settings._loaded_groups = loaded_groups
         return settings
 
     def to_keyfile(self):
@@ -298,10 +323,14 @@ class Settings(BaseModel):
         for prefix in COLLECTIONS:
             entries = getattr(self, prefix)
             for group in keyfile.get_groups()[0]:
-                if group.startswith(prefix + ":") and group.removeprefix(prefix + ":") not in entries:
+                if (group.startswith(prefix + ":") and group in self._loaded_groups
+                        and group.removeprefix(prefix + ":") not in entries):
                     keyfile.remove_group(group)
+                    self._loaded_groups.discard(group)
             for ident, entry in entries.items():
-                store(keyfile, f"{prefix}:{ident}", entry)
+                group = f"{prefix}:{ident}"
+                store(keyfile, group, entry)
+                self._loaded_groups.add(group)
         for group in keyfile.get_groups()[0]:
             if not keyfile.get_keys(group)[0]:
                 keyfile.remove_group(group)
@@ -309,8 +338,17 @@ class Settings(BaseModel):
 
     def save(self, path=None):
         """Write settings.ini, readable only by this user. Raises OSError on failure."""
+        target = Path(path or settings_path())
+        if self._corrupt_source is not None and target == self._corrupt_source and target.is_file():
+            backup = target.with_name(target.name + ".bak")
+            try:
+                if not backup.exists():
+                    write_private(backup, target.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+            self._corrupt_source = None
         text = self.to_keyfile().to_data()[0]
-        write_private(path or settings_path(), text)
+        write_private(target, text)
 
 
 def read_bool(keyfile, group, name):

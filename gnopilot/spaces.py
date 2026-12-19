@@ -10,13 +10,15 @@ Every ACP agent (Hermes, Antigravity, etc.) reads and updates the same plain Mar
 files, giving cross-agent memory that stays transparent and human-editable.
 """
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import re
+import tempfile
 
 MAX_DEPTH = 2
 MAX_LAYER_CHARS = 4000
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
-REPO_LINE_RE = re.compile(r"^\s*(?:path|repo)\s*:\s*(.+?)\s*$", re.IGNORECASE)
+REPO_LINE_RE = re.compile(r"^(?:path|repo)\s*:\s*(.+?)\s*$", re.IGNORECASE)
 SPACE_HINT_START = "\n\n[Gnopilot workspace context]\n"
 SPACE_HINT_END = "\n[/Gnopilot workspace context]"
 SPACE_HINT_RE = re.compile(
@@ -76,13 +78,22 @@ def parse_title(text, fallback_slug):
 
 
 def parse_linked_repo(text):
-    """Extract an external repository/project path from `path:` or `repo:` in README.md."""
+    """Extract an external repository/project path from YAML frontmatter or legacy header."""
     if not text:
         return None
     lines = text.splitlines()
-    # Inspect YAML frontmatter (if present) or the first 20 lines of the file.
-    limit = min(len(lines), 24)
-    for line in lines[:limit]:
+    candidates = []
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:24]:
+            if line.strip() == "---":
+                break
+            candidates.append(line)
+    elif len(lines) >= 3 and lines[0].startswith("# ") and not lines[1].strip():
+        # Legacy starter layout: "# Title\n\npath: /abs/path"
+        candidates.append(lines[2])
+    home = Path.home().resolve()
+    blocked = {Path("/"), home, home / ".ssh", home / ".gnupg", home / ".aws", home / ".config"}
+    for line in candidates:
         m = REPO_LINE_RE.match(line)
         if not m:
             continue
@@ -90,15 +101,78 @@ def parse_linked_repo(text):
         if not raw:
             continue
         candidate = Path(raw).expanduser()
-        if candidate.is_absolute():
-            return candidate
+        if not candidate.is_absolute():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved in blocked:
+            continue
+        return candidate
     return None
 
 
-def read_readme(path, max_chars=None):
-    """Read a README.md file safely, returning '' if absent or unreadable."""
+def _is_safe_file(path, root=None):
+    """Reject symlinks and (when root is given) any path escaping scratch/."""
+    path = Path(path)
+    if path.is_symlink():
+        return False
+    if root is not None:
+        base = Path(root).resolve()
+        cur = path
+        while cur != cur.parent:
+            if cur.is_symlink():
+                return False
+            try:
+                if cur.resolve() == base:
+                    break
+            except OSError:
+                return False
+            cur = cur.parent
+        try:
+            path.resolve().relative_to(base)
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def _write_private_file(path, content, *, root=None):
+    """Write a README file atomically with 0o600 permissions, refusing symlinks."""
+    path = Path(path)
+    if path.is_symlink() or (root is not None and not _is_safe_file(path.parent, root)):
+        raise ValueError("Refusing to write through a symlink or outside scratch directory")
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        try:
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(str(content))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def read_readme(path, max_chars=None, *, root=None):
+    """Read a README.md file safely without following symlinks, returning '' if absent."""
+    path = Path(path)
+    if not _is_safe_file(path, root):
+        return ""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read() if max_chars is None else handle.read(max_chars + 1)
     except OSError:
         return ""
     if max_chars is not None and len(text) > max_chars:
@@ -134,7 +208,12 @@ class SpaceInfo:
 
 def _safe_child(scratch, *parts):
     root = Path(scratch).resolve()
-    target = (root.joinpath(*parts)).resolve()
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError("Symlink not permitted inside scratch directory")
+    target = cur.resolve()
     try:
         target.relative_to(root)
     except ValueError as exc:
@@ -156,10 +235,10 @@ def list_spaces(scratch):
         if entry.name.startswith(".") or not entry.is_dir() or entry.is_symlink():
             continue
         topic = normalize_space(entry.name)
-        if not topic or "/" in topic:
+        if not topic or "/" in topic or entry.name != topic:
             continue
         readme = entry / "README.md"
-        text = read_readme(readme)
+        text = read_readme(readme, root=root)
         linked = parse_linked_repo(text)
         subs = []
         if linked is None:
@@ -171,8 +250,8 @@ def list_spaces(scratch):
                 if sub.name.startswith(".") or not sub.is_dir() or sub.is_symlink():
                     continue
                 sub_key = normalize_space(f"{topic}/{sub.name}")
-                if sub_key and "/" in sub_key:
-                    subs.append(sub_key.split("/")[1])
+                if sub_key and "/" in sub_key and sub.name == sub_key.split("/")[1]:
+                    subs.append(sub.name)
         result.append(SpaceInfo(
             key=topic,
             topic=topic,
@@ -194,13 +273,17 @@ def get_space(scratch, space):
     topic, subtopic = split_space(key)
     root = Path(scratch)
     topic_dir = root / topic
+    if topic_dir.is_symlink():
+        return None
     topic_readme = topic_dir / "README.md"
-    topic_text = read_readme(topic_readme)
+    topic_text = read_readme(topic_readme, root=root)
     linked = parse_linked_repo(topic_text)
     if subtopic:
         sub_dir = topic_dir / subtopic
+        if sub_dir.is_symlink():
+            return None
         sub_readme = sub_dir / "README.md"
-        sub_text = read_readme(sub_readme)
+        sub_text = read_readme(sub_readme, root=root)
         sub_linked = parse_linked_repo(sub_text) or linked
         return SpaceInfo(
             key=key,
@@ -216,8 +299,9 @@ def get_space(scratch, space):
         try:
             for sub in sorted(topic_dir.iterdir(), key=lambda p: p.name.lower()):
                 if not sub.name.startswith(".") and sub.is_dir() and not sub.is_symlink():
-                    if normalize_space(f"{topic}/{sub.name}"):
-                        subs.append(sub.name.lower())
+                    sub_key = normalize_space(f"{topic}/{sub.name}")
+                    if sub_key and "/" in sub_key and sub.name == sub_key.split("/")[1]:
+                        subs.append(sub.name)
         except OSError:
             pass
     return SpaceInfo(
@@ -244,13 +328,15 @@ def ensure_space(scratch, space, *, title=None, linked_repo=None, initial_note=N
     topic_dir = _safe_child(root, topic)
     topic_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     topic_readme = topic_dir / "README.md"
-    if not topic_readme.exists():
+    if topic_readme.is_symlink():
+        raise ValueError("Refusing to write through a symlink README.md")
+    if not os.path.lexists(topic_readme):
         heading = (title if (title and not subtopic) else humanize(topic))
-        lines = [f"# {heading}", ""]
+        lines = []
         if linked_repo and not subtopic:
             repo_str = shorten_home(Path(linked_repo).expanduser().resolve())
-            lines.append(f"path: {repo_str}")
-            lines.append("")
+            lines.extend(["---", f"path: {repo_str}", "---", ""])
+        lines.extend([f"# {heading}", ""])
         if initial_note and not subtopic:
             lines.append(initial_note.strip())
             lines.append("")
@@ -260,13 +346,15 @@ def ensure_space(scratch, space, *, title=None, linked_repo=None, initial_note=N
         else:
             lines.append(f"Notes, preferences, and ongoing context for {heading.lower()}.")
             lines.append("")
-        topic_readme.write_text("\n".join(lines), encoding="utf-8")
+        _write_private_file(topic_readme, "\n".join(lines), root=root)
 
     if subtopic:
         sub_dir = _safe_child(root, topic, subtopic)
         sub_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         sub_readme = sub_dir / "README.md"
-        if not sub_readme.exists():
+        if sub_readme.is_symlink():
+            raise ValueError("Refusing to write through a symlink README.md")
+        if not os.path.lexists(sub_readme):
             heading = title or humanize(subtopic)
             lines = [f"# {heading}", "", f"(inherits ../{topic}/README.md)", ""]
             if initial_note:
@@ -275,7 +363,7 @@ def ensure_space(scratch, space, *, title=None, linked_repo=None, initial_note=N
             else:
                 lines.append(f"Focused notes and context for {heading.lower()}.")
                 lines.append("")
-            sub_readme.write_text("\n".join(lines), encoding="utf-8")
+            _write_private_file(sub_readme, "\n".join(lines), root=root)
 
     return get_space(root, key)
 
@@ -283,7 +371,7 @@ def ensure_space(scratch, space, *, title=None, linked_repo=None, initial_note=N
 def write_readme(scratch, space, content):
     """Safely write README.md for an existing or newly created space."""
     info = ensure_space(scratch, space)
-    info.readme.write_text(str(content), encoding="utf-8")
+    _write_private_file(info.readme, str(content), root=scratch)
     return get_space(scratch, info.key)
 
 
@@ -296,10 +384,10 @@ def context_layers(scratch, space):
     root = Path(scratch)
     layers = []
     topic_readme = root / topic / "README.md"
-    layers.append((f"{topic}/README.md", topic_readme, read_readme(topic_readme, MAX_LAYER_CHARS)))
+    layers.append((f"{topic}/README.md", topic_readme, read_readme(topic_readme, MAX_LAYER_CHARS, root=root)))
     if subtopic:
         sub_readme = root / topic / subtopic / "README.md"
-        layers.append((f"{topic}/{subtopic}/README.md", sub_readme, read_readme(sub_readme, MAX_LAYER_CHARS)))
+        layers.append((f"{topic}/{subtopic}/README.md", sub_readme, read_readme(sub_readme, MAX_LAYER_CHARS, root=root)))
     return layers
 
 
@@ -341,21 +429,24 @@ def infer_space_from_cwd(scratch, cwd):
         return None
     except ValueError:
         pass
-    # Match against any linked project space in scratch/
+    # Match against any linked project space in scratch/, preferring the most specific path.
+    best = None
     for info in list_spaces(root):
         if info.linked_repo:
             try:
                 repo = info.linked_repo.resolve()
             except OSError:
                 continue
-            if resolved == repo:
-                return info.key
-            try:
-                resolved.relative_to(repo)
-                return info.key
-            except ValueError:
-                pass
-    return None
+            matched = resolved == repo
+            if not matched:
+                try:
+                    resolved.relative_to(repo)
+                    matched = True
+                except ValueError:
+                    pass
+            if matched and (best is None or len(repo.parts) > best[0]):
+                best = (len(repo.parts), info.key)
+    return best[1] if best else None
 
 
 def space_prompt_context(scratch, space):
@@ -418,17 +509,20 @@ def snapshot_scratch(scratch):
     if not root.is_dir():
         return snap
     for info in list_spaces(root):
-        _record_readme(snap, info.key, info.readme)
+        _record_readme(snap, info.key, info.readme, root)
         for sub in info.subtopics:
             sub_key = f"{info.key}/{sub}"
-            _record_readme(snap, sub_key, info.directory / sub / "README.md")
+            _record_readme(snap, sub_key, info.directory / sub / "README.md", root)
     return snap
 
 
-def _record_readme(snap, key, readme):
+def _record_readme(snap, key, readme, root=None):
+    if not _is_safe_file(readme, root):
+        snap[key] = None
+        return
     try:
-        stat = readme.stat()
-        snap[key] = (stat.st_mtime_ns, stat.st_size, read_readme(readme, MAX_LAYER_CHARS * 2))
+        stat = readme.lstat()
+        snap[key] = (stat.st_mtime_ns, stat.st_size, read_readme(readme, MAX_LAYER_CHARS * 2, root=root))
     except OSError:
         snap[key] = None
 

@@ -18,7 +18,7 @@ FILE_CHIP = '<span font_family="monospace" size="90%" background="#808080" bgalp
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 RULE_LINE = re.compile(r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 QUOTE_LINE = re.compile(r"^ {0,3}>[ ]?(.*)$")
-HEADING_LINE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*$")
+HEADING_LINE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
 TASK_LINE = re.compile(r"^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(.*)$")
 BULLET_LINE = re.compile(r"^([ \t]*)[-*+][ \t]+(?=\S)(.*)$")
 NUMBERED_LINE = re.compile(r"^([ \t]*)(\d+[.)])[ \t]+(.*)$")
@@ -35,8 +35,29 @@ QUOTE = object()
 ALERT = object()
 HEADING = object()
 LIST = object()
-TABLE_RULE = re.compile(r":?-{3,}:?")
+TABLE_RULE = re.compile(r":?-{1,}:?")
 ALERT_MARKER = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\n|$)", re.I)
+MAX_INLINE_DEPTH = 16
+
+
+def _heading_match(line):
+    """Parse an ATX heading in linear time, stripping optional closing #'s only after whitespace."""
+    match = HEADING_LINE.match(line)
+    if not match:
+        return None
+    level = len(match[1])
+    text = match[2].rstrip(" \t")
+    if text:
+        i = len(text)
+        while i > 0 and text[i - 1] == "#":
+            i -= 1
+        if i == 0:
+            text = ""
+        elif i < len(text) and text[i - 1] in (" ", "\t"):
+            text = text[:i].rstrip(" \t")
+    if not text:
+        return None
+    return level, text
 
 
 def blocks(text, streaming=False):
@@ -48,11 +69,16 @@ def blocks(text, streaming=False):
         if not match:
             lines.append(line)
         elif fence is None:
+            cand_fence, info = match.groups()
+            # CommonMark §4.5: backtick fence info strings cannot contain backticks.
+            if cand_fence[0] == "`" and "`" in info:
+                lines.append(line)
+                continue
             prose = "\n".join(lines).strip("\n")
             if prose:
                 yield None, prose
             lines = []
-            fence, info = match.groups()
+            fence = cand_fence
             language = info.strip().split(maxsplit=1)[0] if info.strip() else ""
         elif match[1].startswith(fence) and not match[2].strip():
             yield PENDING if streaming and language == "hermes-ui" else language, "\n".join(lines)
@@ -139,38 +165,68 @@ def format_file_label(label, path, line_suffix):
     return text
 
 
-def _scan_link(text, pos):
-    """Scan [label](dest) at pos, supporting nested brackets, <dest> and balanced parens."""
-    n = len(text)
-    if pos >= n or text[pos] != "[":
-        return None
-    i = pos + 1
-    depth = 1
-    while i < n and text[i] != "\n":
+def _match_brackets_on_line(text, start, end):
+    """Precompute matching '[' -> ']' indices on one line in O(N), skipping escapes and code spans."""
+    pairs = {}
+    stack = []
+    i = start
+    while i < end:
         ch = text[i]
-        if ch == "\\" and i + 1 < n:
+        if ch == "\\" and i + 1 < end:
             i += 2
             continue
         if ch == "`":
-            end = text.find("`", i + 1)
-            if end == -1 or "\n" in text[i:end]:
+            close = text.find("`", i + 1, end)
+            if close == -1:
                 i += 1
             else:
-                i = end + 1
+                i = close + 1
             continue
         if ch == "[":
-            depth += 1
-        elif ch == "]":
-            depth -= 1
-            if depth == 0:
-                break
+            stack.append(i)
+        elif ch == "]" and stack:
+            pairs[stack.pop()] = i
         i += 1
-    if depth != 0 or i + 1 >= n or text[i + 1] != "(":
+    return pairs
+
+
+def _scan_link(text, pos, pairs=None, eol=None):
+    """Scan [label](dest) at pos, supporting nested brackets, <dest> and balanced parens."""
+    n = len(text) if eol is None else eol
+    if pos >= n or text[pos] != "[":
         return None
+    if pairs is not None:
+        i = pairs.get(pos)
+        if i is None or i + 1 >= n or text[i + 1] != "(":
+            return None
+    else:
+        i = pos + 1
+        depth = 1
+        while i < n and text[i] != "\n":
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "`":
+                end = text.find("`", i + 1, n)
+                if end == -1 or "\n" in text[i:end]:
+                    i += 1
+                else:
+                    i = end + 1
+                continue
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0 or i + 1 >= n or text[i + 1] != "(":
+            return None
     label = text[pos + 1:i]
     j = i + 2
     if j < n and text[j] == "<":
-        end = text.find(">", j + 1)
+        end = text.find(">", j + 1, n)
         if end == -1 or "\n" in text[j:end] or end + 1 >= n or text[end + 1] != ")":
             return None
         return label, text[j + 1:end], end + 2
@@ -191,9 +247,9 @@ def _scan_link(text, pos):
     return None
 
 
-def _find_delim(text, start, delim, word_boundary=False):
+def _find_delim(text, start, delim, word_boundary=False, eol=None):
     """Find matching closing delimiter on the same line, skipping code spans."""
-    n = len(text)
+    n = len(text) if eol is None else eol
     dlen = len(delim)
     i = start
     while i < n and text[i] != "\n":
@@ -205,11 +261,15 @@ def _find_delim(text, start, delim, word_boundary=False):
             ticks = 1
             while i + ticks < n and text[i + ticks] == "`":
                 ticks += 1
-            close = text.find("`" * ticks, i + ticks)
+            close = text.find("`" * ticks, i + ticks, n)
             if close != -1 and "\n" not in text[i:close]:
                 i = close + ticks
                 continue
         if text.startswith(delim, i) and i > start and not text[i - 1].isspace():
+            # Do not split a '**' or '__' run when looking for single '*' or '_'.
+            if dlen == 1 and (text[i - 1] == delim or (i + 1 < n and text[i + 1] == delim)):
+                i += 1
+                continue
             after = i + dlen
             if not word_boundary or after >= n or not (text[after].isalnum() or text[after] == "_"):
                 return i
@@ -217,19 +277,38 @@ def _find_delim(text, start, delim, word_boundary=False):
     return -1
 
 
-def inline_markup(text, links=False):
+def inline_markup(text, links=False, _depth=0):
     """Recursive inline Markdown to Pango/Gtk.Label markup with safe web and file links."""
+    if _depth >= MAX_INLINE_DEPTH:
+        return GLib.markup_escape_text(text)
     parts = []
     n = len(text)
     i = 0
     buf = []
+    line_start = 0
+    line_end = text.find("\n")
+    if line_end == -1:
+        line_end = n
+    bracket_pairs = None
+    missing_delims = set()
 
     def flush():
         if buf:
             parts.append(GLib.markup_escape_text("".join(buf)))
             buf.clear()
 
+    def advance_line(pos):
+        nonlocal line_start, line_end, bracket_pairs, missing_delims
+        if pos > line_end:
+            line_start = pos
+            nxt = text.find("\n", pos)
+            line_end = n if nxt == -1 else nxt
+            bracket_pairs = None
+            missing_delims = set()
+
     while i < n:
+        if i > line_end:
+            advance_line(i)
         ch = text[i]
         # Backslash escape of ASCII punctuation
         if ch == "\\" and i + 1 < n and text[i + 1] in r"\`*_{}[]()#+-.!~|":
@@ -239,10 +318,10 @@ def inline_markup(text, links=False):
         # Inline code span (`...` or ``...``)
         if ch == "`":
             ticks = 1
-            while i + ticks < n and text[i + ticks] == "`":
+            while i + ticks < line_end and text[i + ticks] == "`":
                 ticks += 1
-            close = text.find("`" * ticks, i + ticks)
-            if close != -1 and "\n" not in text[i:close]:
+            close = text.find("`" * ticks, i + ticks, line_end)
+            if close != -1:
                 code = text[i + ticks:close]
                 if len(code) >= 2 and code.startswith(" ") and code.endswith(" ") and code.strip():
                     code = code[1:-1]
@@ -252,12 +331,14 @@ def inline_markup(text, links=False):
                 continue
         # Markdown link [label](url)
         if ch == "[":
-            scanned = _scan_link(text, i)
+            if bracket_pairs is None:
+                bracket_pairs = _match_brackets_on_line(text, line_start, line_end)
+            scanned = _scan_link(text, i, bracket_pairs, line_end)
             if scanned is not None:
                 label, url, end = scanned
                 if web_link(url):
                     flush()
-                    rendered = inline_markup(label, links=False)
+                    rendered = inline_markup(label, links=False, _depth=_depth + 1)
                     parts.append(f'<a href="{GLib.markup_escape_text(url)}">{rendered}</a>' if links else rendered)
                     i = end
                     continue
@@ -278,42 +359,48 @@ def inline_markup(text, links=False):
                     i = end
                     continue
         # Strikethrough ~~...~~
-        if text.startswith("~~", i) and i + 2 < n and not text[i + 2].isspace():
-            close = _find_delim(text, i + 2, "~~")
+        if "~~" not in missing_delims and text.startswith("~~", i) and i + 2 < line_end and not text[i + 2].isspace():
+            close = _find_delim(text, i + 2, "~~", eol=line_end)
             if close != -1:
                 flush()
-                parts.append("<s>" + inline_markup(text[i + 2:close], links=links) + "</s>")
+                parts.append("<s>" + inline_markup(text[i + 2:close], links=links, _depth=_depth + 1) + "</s>")
                 i = close + 2
                 continue
+            missing_delims.add("~~")
         # Bold+Italic ***...***
-        if text.startswith("***", i) and i + 3 < n and not text[i + 3].isspace():
-            close = _find_delim(text, i + 3, "***")
+        if "***" not in missing_delims and text.startswith("***", i) and i + 3 < line_end and not text[i + 3].isspace():
+            close = _find_delim(text, i + 3, "***", eol=line_end)
             if close != -1:
                 flush()
-                parts.append("<b><i>" + inline_markup(text[i + 3:close], links=links) + "</i></b>")
+                parts.append("<b><i>" + inline_markup(text[i + 3:close], links=links, _depth=_depth + 1) + "</i></b>")
                 i = close + 3
                 continue
+            missing_delims.add("***")
         # Bold **...** or __...__
-        if text.startswith(("**", "__"), i) and i + 2 < n and not text[i + 2].isspace():
+        if text.startswith(("**", "__"), i) and i + 2 < line_end and not text[i + 2].isspace():
             delim = text[i:i + 2]
             boundary = delim == "__"
-            if not boundary or i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"):
-                close = _find_delim(text, i + 2, delim, word_boundary=boundary)
+            if delim not in missing_delims and (
+                    not boundary or i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                close = _find_delim(text, i + 2, delim, word_boundary=boundary, eol=line_end)
                 if close != -1:
                     flush()
-                    parts.append("<b>" + inline_markup(text[i + 2:close], links=links) + "</b>")
+                    parts.append("<b>" + inline_markup(text[i + 2:close], links=links, _depth=_depth + 1) + "</b>")
                     i = close + 2
                     continue
+                missing_delims.add(delim)
         # Italic *...* or _..._
-        if ch in ("*", "_") and i + 1 < n and text[i + 1] != ch and not text[i + 1].isspace():
+        if ch in ("*", "_") and i + 1 < line_end and text[i + 1] != ch and not text[i + 1].isspace():
             boundary = ch == "_"
-            if not boundary or i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"):
-                close = _find_delim(text, i + 1, ch, word_boundary=boundary)
+            if ch not in missing_delims and (
+                    not boundary or i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+                close = _find_delim(text, i + 1, ch, word_boundary=boundary, eol=line_end)
                 if close != -1:
                     flush()
-                    parts.append("<i>" + inline_markup(text[i + 1:close], links=links) + "</i>")
+                    parts.append("<i>" + inline_markup(text[i + 1:close], links=links, _depth=_depth + 1) + "</i>")
                     i = close + 1
                     continue
+                missing_delims.add(ch)
         buf.append(ch)
         i += 1
     flush()
@@ -330,9 +417,9 @@ def prose_markup(text, links=False):
     out = []
     bullets = ("•", "◦", "▪", "▪")
     for line in text.split("\n"):
-        if match := HEADING_LINE.match(line):
-            level = len(match[1])
-            inner = inline_markup(match[2], links)
+        if heading := _heading_match(line):
+            level, heading_text = heading
+            inner = inline_markup(heading_text, links)
             if level <= 3:
                 size = ("x-large", "large", "medium")[level - 1]
                 out.append(f'<span size="{size}" weight="bold">{inner}</span>')
@@ -358,11 +445,36 @@ def table_cells(line):
     line = line.strip()
     if "|" not in line:
         return []
+    cells = []
+    buf = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n and line[i + 1] in ("|", "\\"):
+            buf.append(line[i + 1])
+            i += 2
+            continue
+        if ch == "|":
+            cells.append("".join(buf).strip())
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
     if line.startswith("|"):
-        line = line[1:]
-    if line.endswith("|") and not line.endswith(r"\|"):
-        line = line[:-1]
-    return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line)]
+        cells.pop(0)
+    # Strip trailing empty cell from a closing unescaped pipe.
+    if cells and cells[-1] == "" and line.endswith("|"):
+        backslashes = 0
+        j = len(line) - 2
+        while j >= 0 and line[j] == "\\":
+            backslashes += 1
+            j -= 1
+        if backslashes % 2 == 0:
+            cells.pop()
+    return cells
 
 
 def markdown_tables(text, streaming=False):
@@ -452,10 +564,10 @@ def split_prose_blocks(text):
 
     lines = text.split("\n")
     for idx, line in enumerate(lines):
-        if match := HEADING_LINE.match(line):
+        if heading := _heading_match(line):
             yield from flush_para()
             yield from flush_list()
-            yield HEADING, (len(match[1]), match[2])
+            yield HEADING, heading
         elif match := TASK_LINE.match(line):
             yield from flush_para()
             mark = "☑" if match[2].lower() == "x" else "☐"
@@ -628,7 +740,7 @@ def _token_regex(family):
         if family in ("python", "shell"):
             parts.append(r"(?P<comment>#[^\n]*)")
         elif family == "c_like":
-            parts.append(r"(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)")
+            parts.append(r"(?P<comment>//[^\n]*|/\*[\s\S]*?(?:\*/|\Z))")
         elif family == "sql":
             parts.append(r"(?P<comment>--[^\n]*)")
         parts.append(r'(?P<string>"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')')
@@ -741,6 +853,9 @@ class Visual(Gtk.Box):
 class CodeBlock(Gtk.Box):
     def __init__(self):
         super().__init__(orientation=VERTICAL, spacing=2, css_classes=["code"])
+        self._language = ""
+        self._code = ""
+        self._style_id = None
         bar = Gtk.Box(spacing=4, css_classes=["code-header", "answer-actions"])
         self.language = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.END,
                                   css_classes=["caption", "dim-label", "monospace"])
@@ -757,6 +872,20 @@ class CodeBlock(Gtk.Box):
                                          vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
         self.append(self.scroll)
 
+    def do_root(self):
+        Gtk.Box.do_root(self)
+        if self._style_id is None:
+            self._style_id = Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
+
+    def do_unroot(self):
+        if self._style_id is not None:
+            Adw.StyleManager.get_default().disconnect(self._style_id)
+            self._style_id = None
+        Gtk.Box.do_unroot(self)
+
+    def _on_theme_changed(self, *_):
+        self.body.set_markup(highlight_code(self._code, self._language))
+
     def _on_wrap_toggled(self, button):
         wrapped = button.get_active()
         self.body.set_wrap(wrapped)
@@ -766,14 +895,16 @@ class CodeBlock(Gtk.Box):
         )
 
     def set_code(self, language, body):
+        self._language = language
+        self._code = body
         self.language.set_text(language or "Code")
         self.body.set_markup(highlight_code(body, language))
 
 
-# Only offer local documents and media, never arbitrary URI schemes or launchers.
+# Only offer inert local documents and media — never active web formats, scripts or binaries.
 EXPORT_TYPES = set("""
     .xlsx .xls .ods .csv .tsv .docx .doc .odt .rtf .pdf .pptx .ppt .odp
-    .txt .md .json .html .htm .png .jpg .jpeg .gif .webp .svg .mp3 .wav
+    .txt .md .json .png .jpg .jpeg .gif .webp .mp3 .wav
     .mp4 .webm .mov .zip .epub
 """.split())
 FILE_REFERENCE = re.compile(
@@ -829,19 +960,38 @@ class AnswerView(Gtk.Box):
         return lbl
 
     def _sync_list(self, box, items):
-        while child := box.get_first_child():
-            box.remove(child)
-        for level, kind, marker, text in items:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
-                          margin_start=level * 16, css_classes=["md-li"])
-            mark = Gtk.Label(label=marker, valign=Gtk.Align.START, xalign=0,
-                             css_classes=["md-marker", f"md-marker-{kind}"])
-            body = self._linked_label("answer")
-            body.set_hexpand(True)
-            body.set_markup(inline_markup(text, links=True))
-            row.append(mark)
-            row.append(body)
-            box.append(row)
+        rows = getattr(box, "_items", None)
+        if rows is None:
+            rows = box._items = []
+        for idx, item in enumerate(items):
+            level, kind, marker, text = item
+            if idx < len(rows):
+                row, mark, body, prev = rows[idx]
+                if prev == item:
+                    continue
+                if prev[0] != level:
+                    row.set_margin_start(level * 16)
+                if prev[1] != kind:
+                    mark.set_css_classes(["md-marker", f"md-marker-{kind}"])
+                if prev[2] != marker:
+                    mark.set_label(marker)
+                if prev[3] != text:
+                    body.set_markup(inline_markup(text, links=True))
+                rows[idx] = (row, mark, body, item)
+            else:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                              margin_start=level * 16, css_classes=["md-li"])
+                mark = Gtk.Label(label=marker, valign=Gtk.Align.START, xalign=0,
+                                 css_classes=["md-marker", f"md-marker-{kind}"])
+                body = self._linked_label("answer")
+                body.set_hexpand(True)
+                body.set_markup(inline_markup(text, links=True))
+                row.append(mark)
+                row.append(body)
+                box.append(row)
+                rows.append((row, mark, body, item))
+        while len(rows) > len(items):
+            box.remove(rows.pop()[0])
 
     def render(self, text, streaming=False, completed=False, replay=False):
         # Replies grow by appending tokens. Preserve selections and copy feedback in earlier blocks.

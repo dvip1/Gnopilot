@@ -65,11 +65,12 @@ def confined():
     return False
 
 
-def theme(view, dark):
+def theme(view, dark, *, scrollable=False):
     fg, bg, accent = ('#f5f5f5', '#29292d', '#87baff') if dark else ('#202124', '#fafafa', '#185abc')
+    overflow = 'auto' if scrollable else 'hidden'
     css = (f":root{{--fg:{fg}!important;--bg:{bg}!important;--accent:{accent}!important;"
            f"color-scheme:{'dark' if dark else 'light'}!important}}"
-           "html,body{overflow:hidden!important;background:var(--bg);color:var(--fg)}")
+           f"html,body{{overflow:{overflow};background:var(--bg);color:var(--fg)}}")
     muted, left, right, good, warm = (
         ('#b6bac6', '#78bcff', '#c2a3ff', '#6cddbc', '#ffc476') if dark else
         ('#555f70', '#1564b5', '#7944bd', '#04765e', '#a04d00'))
@@ -150,23 +151,44 @@ def studio(view, resize):
         def measure(_, value):
             if value.is_number() and 0 < value.to_double() <= 10000:
                 resize(max(150, min(520, int(value.to_double()) + 2)))
-        manager.connect('script-message-received::geometry', measure)
+        handler_id = manager.connect('script-message-received::geometry', measure)
         manager.register_script_message_handler('geometry', 'hermes-layout')
         manager.add_script(WebKit.UserScript.new_for_world(MEASURE, frames, times.END,
                                                           'hermes-layout', None, None))
 
+        def cleanup():
+            nonlocal handler_id
+            if handler_id:
+                manager.disconnect(handler_id)
+                handler_id = 0
+            try:
+                manager.unregister_script_message_handler('geometry', 'hermes-layout')
+            except Exception:
+                pass
+        return cleanup
+    return None
+
 
 def load(view, document, failed, observer='', resize=None):
-    """Only the trusted outer document receives host calls. The frame has an opaque origin."""
+    """Only the trusted outer document receives host calls. The frame has an opaque origin.
+
+    Returns a teardown callback that disconnects signal handlers and unregisters script handlers.
+    """
+    handler = 0
+    studio_cleanup = None
+
     def ready(widget, stage):
+        nonlocal handler
         if stage != WebKit.LoadEvent.FINISHED:
             return
-        view.disconnect(handler)
+        if handler:
+            widget.disconnect(handler)
+            handler = 0
         if not confined():
             failed('WebKit isolation unavailable')
             return
         script = observer + '\ndocument.querySelector("iframe").srcdoc=' + json.dumps(document) + ';true'
-        view.evaluate_javascript(script, -1, None, None, None, injected)
+        widget.evaluate_javascript(script, -1, None, None, None, injected)
 
     def injected(widget, result):
         try:
@@ -175,9 +197,20 @@ def load(view, document, failed, observer='', resize=None):
             failed('Could not load illustration')
 
     if re.search(r'<html\b[^>]*\bdata-studio\b|<hermes-sort\b|Hermes\.player\(', document, re.I):
-        studio(view, resize)
+        studio_cleanup = studio(view, resize)
     handler = view.connect('load-changed', ready)
     view.load_html(SHELL, None)
+
+    def teardown():
+        nonlocal handler, studio_cleanup
+        if handler:
+            view.disconnect(handler)
+            handler = 0
+        if studio_cleanup:
+            cb, studio_cleanup = studio_cleanup, None
+            cb()
+
+    return teardown
 
 
 def probe():

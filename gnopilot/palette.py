@@ -12,6 +12,7 @@ from .history import History, local_time
 import sqlite3
 from .const import CHATS_LISTED
 from .shortcuts import LOCAL, local_action
+from .spaces import shorten_home
 
 ACTIONS = {
     'selection': 'Attach selected text', 'clipboard': 'Attach copied text',
@@ -198,6 +199,8 @@ class Palette:
         names = sorted(ACTIONS, key=lambda n: -weights[n])
         if self.local_only or self.backend.driver.id != 'hermes':
             names = [n for n in names if n not in HERMES_COMMANDS and n != 'skill']
+        if getattr(self, 'app_mode', False):
+            names = [n for n in names if n != 'pin']
         matches = ranked(names, query, lambda n: (n, ACTIONS[n]))
         remote = [] if self.local_only else [
             ('/' + name, self.backend.driver.name, lambda n=name: self.agent_command(n), 'go-up-symbolic', None)
@@ -415,7 +418,7 @@ class Palette:
             return
         def found(matches):
             if self.search_id == token:
-                self.show_rows([(p.name, str(p.parent).replace(str(Path.home()), '~', 1),
+                self.show_rows([(p.name, shorten_home(p.parent),
                                  lambda path=p: self.open_path(path),
                                  'folder-symbolic' if p.is_dir() else 'text-x-generic-symbolic')
                                 for p in matches], 'Open', 'No matching local files. Try a shorter name.', matches)
@@ -480,10 +483,10 @@ class Palette:
 
     def restore(self, item):
         if self.navigation_blocked("switching chats"):
-            return
+            return False
         if item['instance'] != self.backend.instance_id or self.local_only:
             if not self.select_agent(item['instance'], restoring=True):
-                return
+                return False
         self.recent_actions.appendleft('history')
         draft, items = self.saved_draft, self.items[:]
         self.reset()
@@ -504,6 +507,7 @@ class Palette:
         self.changed()
         self.prepare_bridge()
         self.backend.browse(item['sessionId'], item.get('cwd'))
+        return True
 
     def quick_key(self, key, mods):
         action = local_action(key, mods)
@@ -523,7 +527,7 @@ class Palette:
               and key in (Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Return, Gdk.KEY_KP_Enter)):
             self.navigate(key)
         elif action == 'voice':
-            self.voice_start()
+            self.voice_start(hold=True)
         elif action == 'fullscreen':
             self.toggle_fullscreen()
         elif action == 'history' and self.app_mode:
@@ -544,5 +548,5 @@ class Palette:
         return True
 
     def released(self, controller, key, code, mods):
-        if key in (Gdk.KEY_space, Gdk.KEY_Control_L, Gdk.KEY_Control_R):
+        if getattr(self, "voice_hold", False) and key in (Gdk.KEY_space, Gdk.KEY_Control_L, Gdk.KEY_Control_R):
             self.voice_end()

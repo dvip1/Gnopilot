@@ -471,14 +471,18 @@ class Desktop:
         self.draw_context()
 
     def remove_item(self, _, item):
+        if item not in self.items:
+            return
         index = self.items.index(item)
         self.items.pop(index)
-        chip = list(self.chips)[index]
-        popover = chip.get_first_child().get_popover()
-        if popover is not None:
-            popover.popdown()
-            self.close_modal(popover)
-        self.chips.remove(chip)
+        chips = list(self.chips)
+        if index < len(chips):
+            chip = chips[index]
+            popover = chip.get_first_child().get_popover()
+            if popover is not None:
+                popover.popdown()
+                self.close_modal(popover)
+            self.chips.remove(chip)
         self.chips.set_visible(bool(self.items))
         self.draw_suggestions()
         self.draw_context()
@@ -625,16 +629,44 @@ class Desktop:
     def screenshot(self):
         if self.screenshot_pending:
             return
-        self.screenshot_pending = True
         bus = self.get_dbus_connection()
+        unique = bus.get_unique_name() if bus is not None else None
+        if not unique:
+            self.notice('Screenshot unavailable without a D-Bus session.')
+            return
+        self.screenshot_pending = True
         token = 'hermes' + uuid.uuid4().hex
-        peer = bus.get_unique_name()[1:].replace('.', '_')
+        peer = unique[1:].replace('.', '_')
         path = f'/org/freedesktop/portal/desktop/request/{peer}/{token}'
 
         generation = self.generation
-        def response(conn, sender, obj, iface, method, args):
+        sub_id = [0]
+        owner_id = [0]
+        timeout_id = [0]
+
+        def finish(restore=True, message=None):
+            if not self.screenshot_pending:
+                return False
             self.screenshot_pending = False
-            bus.signal_unsubscribe(subscription)
+            if sub_id[0]:
+                bus.signal_unsubscribe(sub_id[0])
+                sub_id[0] = 0
+            if owner_id[0]:
+                bus.signal_unsubscribe(owner_id[0])
+                owner_id[0] = 0
+            if timeout_id[0]:
+                GLib.source_remove(timeout_id[0])
+                timeout_id[0] = 0
+            if restore and generation == self.generation:
+                self.present_launcher()
+                if message:
+                    self.notice(message)
+            return False
+
+        def response(conn, sender, obj, iface, method, args):
+            if not self.screenshot_pending:
+                return
+            finish(restore=False)
             if generation != self.generation:
                 return
             self.present_launcher()
@@ -646,24 +678,37 @@ class Desktop:
             elif status != 1:
                 self.notice('Screenshot unavailable')
 
+        def portal_changed(conn, sender, obj, iface, method, args):
+            name, _old, new = args.unpack()
+            if name == PORTAL and not new:
+                finish(restore=True, message='Screenshot cancelled (desktop portal stopped).')
+
         def started(conn, result):
             try:
-                conn.call_finish(result)
+                returned = conn.call_finish(result)
+                handle = returned.unpack()[0] if returned and returned.n_children() else ''
+                if handle and handle != path and self.screenshot_pending:
+                    if sub_id[0]:
+                        bus.signal_unsubscribe(sub_id[0])
+                    sub_id[0] = bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Request',
+                        'Response', handle, None, Gio.DBusSignalFlags.NONE, response)
             except GLib.Error as exc:
-                self.screenshot_pending = False
-                bus.signal_unsubscribe(subscription)
-                self.present_launcher()
-                self.notice(exc.message)
+                finish(restore=True, message=exc.message)
 
-        subscription = bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Request',
+        sub_id[0] = bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Request',
             'Response', path, None, Gio.DBusSignalFlags.NONE, response)
+        owner_id[0] = bus.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus',
+            'NameOwnerChanged', '/org/freedesktop/DBus', PORTAL,
+            Gio.DBusSignalFlags.NONE, portal_changed)
+        timeout_id[0] = GLib.timeout_add_seconds(
+            120, lambda: finish(restore=True, message='Screenshot timed out.'))
         self.window.hide()
         options = {'interactive': GLib.Variant('b', True), 'handle_token': GLib.Variant('s', token)}
         bus.call(PORTAL, '/org/freedesktop/portal/desktop', 'org.freedesktop.portal.Screenshot',
                  'Screenshot', GLib.Variant('(sa{sv})', ('', options)), None,
                  Gio.DBusCallFlags.NONE, 30000, None, started)
 
-    def voice_start(self):
+    def voice_start(self, hold=False):
         if self.recording or self.capture:
             return
         tmp = tempfile.TemporaryDirectory()
@@ -678,8 +723,10 @@ class Desktop:
             return
         self.capture = (proc, tmp, wav, self.generation)
         self.recording = True
+        self.voice_hold = hold
         self.update_pip()
-        self.notice('Recording… Release Ctrl+Space or press Escape to discard.')
+        self.notice('Recording… Release Ctrl+Space or press Escape to discard.' if hold
+                    else 'Listening… Click the microphone again to finish, or press Esc to discard.')
         self.mic.set_value(0)
         self.mic.show()
         self.mic_timer = GLib.timeout_add(100, self.voice_level)
@@ -704,7 +751,21 @@ class Desktop:
         return True
 
     def voice_end(self, discard=False, sync=False):
+        self.voice_hold = False
         if not self.recording:
+            if sync and self.capture:
+                proc, tmp, _, _ = self.capture
+                self.capture = None
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                except OSError:
+                    pass
+                try:
+                    tmp.cleanup()
+                except OSError:
+                    pass
             return
         self.recording = False
         self.update_pip()
@@ -730,7 +791,10 @@ class Desktop:
                     proc.wait()
                 return '' if discard else transcribe(wav, voice)
             finally:
-                tmp.cleanup()
+                try:
+                    tmp.cleanup()
+                except OSError:
+                    pass
 
         if sync:
             self.capture = None
@@ -745,14 +809,32 @@ class Desktop:
                     self.buffer.insert_at_cursor(text)
         background(work, finish, lambda reason: finish(reason, True))
 
-    def bridge(self, method, params, callback):
+    def bridge(self, method, params, callback, *, quiet=False):
+        bus = self.get_dbus_connection()
+        if bus is None:
+            if not quiet and method != 'Pin':
+                self.notice('Enable the Gnopilot GNOME extension for window context.')
+            return
+
+        def should_fallback(err):
+            remote = Gio.DBusError.get_remote_error(err) if Gio.DBusError.is_remote_error(err) else ''
+            return remote in (
+                'org.freedesktop.DBus.Error.UnknownMethod',
+                'org.freedesktop.DBus.Error.UnknownObject',
+                'org.freedesktop.DBus.Error.UnknownInterface',
+                'org.freedesktop.DBus.Error.ServiceUnknown',
+                'org.freedesktop.DBus.Error.NameHasNoOwner',
+            )
+
         def call_endpoint(obj, iface, fallback):
-            def reply(bus, result):
+            def reply(conn, result):
                 try:
-                    data = bus.call_finish(result).unpack()
-                except GLib.Error:
-                    if fallback:
+                    data = conn.call_finish(result).unpack()
+                except GLib.Error as err:
+                    if fallback and should_fallback(err):
                         call_endpoint(LEGACY_OBJECT, LEGACY_BRIDGE, False)
+                        return
+                    if quiet:
                         return
                     if method == 'Pin':
                         self.notice('Pinned against focus loss' if self.pinned else 'Unpinned')
@@ -762,11 +844,13 @@ class Desktop:
                         self.notice('Enable the Gnopilot GNOME extension for window context.')
                     return
                 callback(*data)
-            self.get_dbus_connection().call('org.gnome.Shell', obj, iface, method, params,
-                                           None, Gio.DBusCallFlags.NONE, 4000, None, reply)
+            bus.call('org.gnome.Shell', obj, iface, method, params,
+                     None, Gio.DBusCallFlags.NO_AUTO_START, 4000, None, reply)
         call_endpoint(OBJECT, BRIDGE, True)
 
     def pin(self):
+        if getattr(self, 'app_mode', False):
+            return
         self.pin_icon.set_active(not self.pinned)
 
     def set_pinned(self, active):
@@ -798,12 +882,15 @@ class Desktop:
                             tooltip_text='Review and paste into the previous window')
         self.latest_paste = button
         button.connect('clicked', lambda _: self.replace(text))
+        bus = self.get_dbus_connection()
+        if bus is None:
+            return button
 
         # Context issues a short-lived paste grant, so only request it on click.
         def check(obj, iface, fallback):
-            def available(bus, result):
+            def available(conn, result):
                 try:
-                    xml, = bus.call_finish(result).unpack()
+                    xml, = conn.call_finish(result).unpack()
                 except GLib.Error:
                     if fallback:
                         check(LEGACY_OBJECT, LEGACY_BRIDGE, False)
@@ -812,7 +899,7 @@ class Desktop:
                     button.show()
                 elif fallback:
                     check(LEGACY_OBJECT, LEGACY_BRIDGE, False)
-            self.get_dbus_connection().call('org.gnome.Shell', obj, 'org.freedesktop.DBus.Introspectable',
+            bus.call('org.gnome.Shell', obj, 'org.freedesktop.DBus.Introspectable',
                 'Introspect', None, GLib.VariantType.new('(s)'), Gio.DBusCallFlags.NO_AUTO_START,
                 2000, None, available)
         check(OBJECT, BRIDGE, True)
@@ -831,7 +918,7 @@ class Desktop:
             if not target:
                 self.notice('Switch to the destination, select text and reopen Hermes.')
                 return
-            if target == 'blocked' or (' — ' in title and self.protected(title.partition(' — ')[0])):
+            if target == 'blocked' or self.protected(title):
                 def copy():
                     self.window.get_clipboard().set(text)
                     self.notice('Copied answer')

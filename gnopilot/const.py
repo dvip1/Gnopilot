@@ -9,6 +9,8 @@ SETTINGS_FILE = "settings.ini"
 # The expanded window
 WINDOW_SIZE = (1220, 810)
 WINDOW_MIN_SIZE = (640, 480)
+# The compact launcher fits its composer; libadwaita would otherwise impose a 200px minimum.
+COMPACT_MIN_HEIGHT = 64
 READING_WIDTH = 780
 READING_WIDTH_RANGE = (560, 1200)
 TIGHTEN_BELOW = 560
@@ -68,7 +70,7 @@ SECRET_SCHEMA = APP_ID + ".Credential"
 PROTECTED_APPS = (
     "terminal", "ptyxis", "console", "kgx", "konsole", "kitty", "alacritty", "wezterm",
     "ghostty", "xterm", "tilix", "terminator", "urxvt", "foot", "warp", "tabby",
-    "password", "keepass", "bitwarden", "vaultwarden", "enpass", "authy", "world.secrets",
+    "1password", "password", "keepass", "bitwarden", "vaultwarden", "enpass", "authy", "world.secrets",
 )
 
 # App themes: (window, sidebar, card, accent) for the light and dark versions.

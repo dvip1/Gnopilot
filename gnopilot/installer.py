@@ -60,7 +60,16 @@ def encoded(data, mode=0o644):
 
 def replace(path, value):
     """Replace a single leaf without following a destination symlink."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(value, dict) and value.get('mode') == 0o600:
+        created = not path.parent.exists()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if created:
+            try:
+                os.chmod(path.parent, 0o700)
+            except OSError:
+                pass
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     if value is None:
         path.unlink(missing_ok=True)
     else:
@@ -111,13 +120,31 @@ def verify_release(root, target):
             raise ValueError("Installed release differs from its manifest")
 
 
+def _remove_entry(path):
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def cleanup_temp(root):
-    """Remove abandoned staging/temp directories left by interrupted installs."""
-    for base, prefixes in ((root, ('.setup-',)), (root / 'releases', ('.stage-', '.damaged-'))):
+    """Remove abandoned staging/temp entries left by interrupted installs."""
+    dir_bases = [(root, ('.setup-',))]
+    for sub in ('gnopilot', 'icons'):
+        sub_dir = root / sub
+        if sub_dir.is_dir() and not sub_dir.is_symlink():
+            dir_bases.append((sub_dir, ('.setup-',)))
+    for base, prefixes in dir_bases:
         if base.is_dir() and not base.is_symlink():
             for child in base.iterdir():
-                if any(child.name.startswith(p) for p in prefixes) and not child.is_symlink():
+                if (any(child.name.startswith(p) for p in prefixes)
+                        and child.is_dir() and not child.is_symlink()):
                     shutil.rmtree(child, ignore_errors=True)
+    releases = root / 'releases'
+    if releases.is_dir() and not releases.is_symlink():
+        for child in releases.iterdir():
+            if any(child.name.startswith(p) for p in ('.stage-', '.damaged-')) and not child.is_symlink():
+                _remove_entry(child)
 
 
 def prune_releases(root, keep):
@@ -141,7 +168,7 @@ def stage(root, assets, version):
         raise ValueError('Refusing to stage through a symlink')
     releases.mkdir(exist_ok=True)
     release = releases / f'{version}-{fingerprint}'
-    if release.exists():
+    if release.exists() or release.is_symlink():
         try:
             verify_release(root, release.relative_to(root))
             return release.relative_to(root)
@@ -152,7 +179,7 @@ def stage(root, assets, version):
                 damaged = releases / f'.damaged-{release.name}-{os.getpid()}'
                 release.rename(damaged)
                 sync_dir(releases)
-                shutil.rmtree(damaged, ignore_errors=True)
+                _remove_entry(damaged)
     with tempfile.TemporaryDirectory(dir=releases, prefix='.stage-') as tmp:
         build = Path(tmp) / 'build'
         for name, data in assets.items():
@@ -179,6 +206,8 @@ class Transaction:
     def read(self, kind, target):
         if kind == 'file':
             return snapshot(Path(target))
+        if self.settings is None:
+            return [] if kind == 'paths' else ''
         if kind == 'paths':
             return list(self.settings.get_strv(self.key))
         return self.shortcut(target).get_string(kind)
@@ -192,6 +221,8 @@ class Transaction:
         if kind == 'file':
             replace(Path(target), value)
             return
+        if self.settings is None:
+            raise OSError(f"Cannot update shortcut {kind}: GNOME shortcut schema unavailable")
         if kind == 'paths':
             ok = self.settings.set_strv(self.key, value)
         else:

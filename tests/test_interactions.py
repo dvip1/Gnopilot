@@ -127,7 +127,7 @@ def gui():
             # 1.3 Empty state: one calm composer card. Real shortcuts live in tooltips.
             for _ in range(3):
                 yield
-            assert 110 <= app.window.get_height() <= 160, app.window.get_height()
+            assert 80 <= app.window.get_height() <= 120, app.window.get_height()
             tips = {name: button.get_tooltip_text() for name, button in app.tool_buttons.items()}
             assert "Ctrl+O" in tips["attach"] and "Alt+V" in tips["clipboard"], tips
             assert "Alt+S" in tips["clipboard"] and "Alt+A" in tips["screen"] and "Ctrl+H" in tips["history"], tips
@@ -363,14 +363,24 @@ def gui():
             app.sessions = [{"instance": "hermes", "sessionId": "s0", "title": "Alpha",
                              "updatedAt": "2026-12-19T10:00:00Z"}]
             app.draw_chats()
-            app.app_layout.set_show_sidebar(True)
-            app.chat_search.grab_focus()
-            app.chat_search.set_text("zz")
             assert app.chats_status.get_parent() is app.chat_list
-            assert app.chats_status.get_label() == "No matching chats.", app.chats_status.get_label()
-            press(Gdk.KEY_Escape)
-            assert app.chat_search.get_text() == "" and app.app_layout.get_show_sidebar()
-            press(Gdk.KEY_Escape)
+            # Search opens in a dialog; Escape clears the field, then closes it and folds the sidebar.
+            app.focus_chats()
+            for _ in range(3):
+                yield
+            assert app.window.get_visible_dialog() is app.search_dialog
+            assert app.search_stack.get_visible_child_name() == "results", "recent chats while empty"
+            app.chat_search.set_text("zz")
+            app.draw_search()
+            assert app.search_status.get_title() == "No Results Found", app.search_status.get_title()
+            app.chat_search.emit("stop-search")
+            assert app.chat_search.get_text() == "" and app.window.get_visible_dialog() is app.search_dialog
+            app.chat_search.emit("stop-search")
+            for _ in range(6):  # The dialog animates out.
+                yield
+            assert app.window.get_visible_dialog() is None
+            for _ in range(3):
+                yield
             assert not app.app_layout.get_show_sidebar(), "narrow sidebar stays open"
             for _ in range(4):  # Focus lands in the editor once the sidebar has folded.
                 yield
@@ -379,19 +389,60 @@ def gui():
             assert app.window.get_visible() and app.app_mode
             app.app_layout.set_collapsed(False)
             app.inner.set_collapsed(False)
-            # 2.4 Stable sidebar rows across draw_chats and truncation caption over 80 chats.
+            # 2.4 Stable sidebar rows across draw_chats; a topic shows five chats, search caps at 80.
+            from gnopilot.sidebar import MoreRow
             app.sessions = [{"instance": "hermes", "sessionId": f"s{i}", "title": f"Chat {i}",
                              "updatedAt": f"2026-12-19T10:{i % 60:02d}:00Z"} for i in range(85)]
             app.draw_chats()
+            more = app.chat_list.get_row_at_index(5)
+            assert isinstance(more, MoreRow) and more.hidden == 80, more
+            assert app.chat_list.get_row_at_index(6) is None
+            # "Show more" opens the search dialog for that topic alone.
+            app.open_chat(app.chat_list, more)
+            for _ in range(3):
+                yield
+            assert app.window.get_visible_dialog() is app.search_dialog
+            assert app.search_list.get_row_at_index(79) and app.search_list.get_row_at_index(80) is None
+            assert "80 of 85" in app.chat_count.get_label() and "General" in app.chat_search.get_placeholder_text()
+            app.search_dialog.close()
+            for _ in range(6):
+                yield
+            assert app.window.get_visible_dialog() is None and app._search_topic is None
+            app.draw_search()
             assert app.chat_count.get_visible() and "80 of 85" in app.chat_count.get_label()
             first_row = app.chat_list.get_row_at_index(0)
             app.draw_chats()
             assert app.chat_list.get_row_at_index(0) is first_row, "sidebar rows rebuilt needlessly"
-            # New Chat from the sidebar button offers Undo; Ctrl+Z in chat_search must not steal it.
+            # Older topics start folded; the filter appears once a second agent has chats.
+            app.sessions = [{"instance": "agy", "sessionId": "t1", "title": "Recent", "space": "beta",
+                             "updatedAt": "2026-12-19T12:00:00Z"}] + app.sessions
+            app.draw_chats()
+            assert app.chat_list.get_row_at_index(0).group_key == "beta"
+            assert app.chat_list.get_row_at_index(1).group_collapsed, "older topics start folded"
+            assert app.filter_button.get_visible()
+            # Activate before the delayed search-changed signal. The match is outside
+            # both the initial 80 results and the folded topic's five recent chats.
+            app.focus_chats()
+            for _ in range(3):
+                yield
+            with patch.object(app, "restore") as restore, patch.object(app, "saved_draft"):
+                app.chat_search.set_text("Chat 84")
+                app.chat_search.emit("activate")
+                restore.assert_called_once_with(app.sessions[-1])
+            for _ in range(6):
+                yield
+            with patch.object(app, "_active", return_value=("hermes", "s84")):
+                app.draw_chats()
+                assert app.chat_list.get_selected_row().session == app.sessions[-1]
+            app._agent_filter = "agy"
+            app.draw_chats()
+            assert app.chat_list.get_row_at_index(1) is None and app.chats_title.get_subtitle()
+            app._agent_filter = None
+            # New Chat from the sidebar button offers Undo; Ctrl+Z outside the draft must not steal it.
             app.fill("Sidebar draft")
             app.new_button.emit("clicked")
             assert app.input() == "" and app.undo is not None
-            app.chat_search.grab_focus()
+            app.new_button.grab_focus()
             press(Gdk.KEY_z, ctrl)
             assert app.input() == "" and app.undo is not None
             app.editor.grab_focus()

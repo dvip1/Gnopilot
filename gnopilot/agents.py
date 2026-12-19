@@ -17,6 +17,7 @@ class Driver:
     install: tuple[str, ...] = ()
     install_hint: str = ""
     timeout: int = AGENT_TIMEOUT
+    icon: str = "gnopilot-agent-generic"
 
     def resolve(self):
         if not self.command:
@@ -27,15 +28,17 @@ class Driver:
 
 
 DRIVERS = {
-    "hermes": Driver("hermes", "Hermes", ("hermes", "acp"), ("--setup",),
+    "hermes": Driver("hermes", "Hermes", ("hermes", "acp"), ("--setup",), icon="gnopilot-agent-hermes",
                      install_hint="Install the Hermes CLI using its official instructions, then verify `hermes acp --check`."),
-    "agy": Driver("agy", "Antigravity", ("agy", "acp"), ("--login",),
+    "agy": Driver("agy", "Antigravity", ("agy", "acp"), ("--login",), icon="gnopilot-agent-antigravity",
                   install_hint="Install the Antigravity CLI using its official instructions, then retry."),
     "fake": Driver("fake", "Test agent", (), timeout=5),  # explicit test command required
 }
 
 
 PROVIDER_PREFIX = "api:"
+# API providers are told apart by the protocol they speak, not by brand.
+PROVIDER_ICONS = {"anthropic": "gnopilot-agent-messages-api", "openai": "gnopilot-agent-chat-api"}
 
 
 def register_providers(providers):
@@ -45,12 +48,19 @@ def register_providers(providers):
         del DRIVERS[ident]
     for ident, provider in providers.items():
         DRIVERS[PROVIDER_PREFIX + ident] = Driver(PROVIDER_PREFIX + ident, provider.name,
-                                                  api_agent.command(ident))
+                                                  api_agent.command(ident),
+                                                  icon=PROVIDER_ICONS.get(provider.kind, Driver.icon))
 
 
 def driver_name(instance_id):
     driver = DRIVERS.get(instance_id)
     return driver.name if driver else str(instance_id)
+
+
+def driver_icon(instance_id):
+    """A small colour icon for the agent, shown beside its chats and in the composer."""
+    driver = DRIVERS.get(instance_id)
+    return driver.icon if driver else Driver.icon
 
 
 def environment():
@@ -180,6 +190,7 @@ class Status:
         if "configOptions" in data:
             # Replace select config options from the authoritative snapshot.
             fresh = {}
+            found_model = False
             for opt in records(data.get("configOptions")):
                 opt_id = opt.get("id")
                 if not isinstance(opt_id, str) or not opt_id:
@@ -194,8 +205,13 @@ class Status:
                     "category": category, "current": current, "options": opts,
                 }
                 if category == "model":
+                    found_model = True
                     self.model_config = opt_id
                     self.model = current
                     self.models = opts
             if fresh:
+                if "mode" not in fresh and "mode" in self.config_options:
+                    fresh["mode"] = self.config_options["mode"]
+                if not found_model:
+                    self.model_config = ""
                 self.config_options = fresh

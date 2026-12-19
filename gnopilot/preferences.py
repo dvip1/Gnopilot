@@ -103,7 +103,10 @@ class Preferences(Adw.Dialog):
         self.add_breakpoint(narrow)
         self.set_child(split)
 
+        self._closed = False
+
         def closed(_):
+            self._closed = True
             self.manager.disconnect(dark_handler)
             self.manager.disconnect(accent_handler)
             for preview in self.previews:
@@ -117,7 +120,8 @@ class Preferences(Adw.Dialog):
         self.connect("closed", closed)
 
     def toast(self, title):
-        self.toasts.add_toast(Adw.Toast(title=title))
+        if not getattr(self, "_closed", False):
+            self.toasts.add_toast(Adw.Toast(title=title, use_markup=False))
 
     def close_then(self, action):
         self.after_close = action
@@ -204,12 +208,16 @@ class Preferences(Adw.Dialog):
                                      sensitive=credentials.available())
 
         def show(saved):
+            if self._closed:
+                return
             status.set_subtitle("Saved in GNOME Keyring" if saved else
                                 "No key saved" if credentials.available() else
                                 "Install libsecret and GNOME Keyring to save keys")
             remove.set_visible(saved)
 
         def stored(error):
+            if self._closed:
+                return
             if error:
                 self.toast(error)
             else:
@@ -222,6 +230,8 @@ class Preferences(Adw.Dialog):
             credentials.store(ident, label, secret, stored)
 
         def removed(error):
+            if self._closed:
+                return
             self.toast(error or "Key removed")
             show(bool(error))
 
@@ -323,16 +333,6 @@ class Preferences(Adw.Dialog):
         sides = Adw.PreferencesGroup(title="Side panels")
         page.add(sides)
 
-        def regroup():
-            self.app._chat_row_ids = ()
-            if hasattr(self.app, "topics_toggle") and hasattr(self.app, "recent_toggle"):
-                target = self.app.topics_toggle if self.settings.layout.sidebar_topics else self.app.recent_toggle
-                if target.get_active():
-                    self.app.draw_chats()
-                else:
-                    target.set_active(True)
-        self.switch(sides, "layout", "sidebar_topics", "Group chats by topic",
-                    "Otherwise list them by day", regroup)
         self.combo(sides, "layout", "context_panel", "“In this chat” panel",
                    {None: "Show when the chat has attachments", True: "Always show", False: "Hide"},
                    then=lambda: hasattr(self.app, "apply_context_panel") and self.app.apply_context_panel())
@@ -401,7 +401,12 @@ class Preferences(Adw.Dialog):
         register_providers(self.settings.provider)
         agent_id = PROVIDER_PREFIX + ident
         if hasattr(self.app, "catalogs"):
-            self.app.catalogs.pop(agent_id, None)
+            if self.app.catalogs.pop(agent_id, None) is not None:
+                from .onboarding import catalog_path, save_catalogs
+                try:
+                    save_catalogs(catalog_path(), self.app.catalogs)
+                except OSError:
+                    pass
         backend = getattr(self.app, "backend", None)
         if not removed and backend and backend.instance_id == agent_id:
             from .agents import DRIVERS
@@ -462,6 +467,8 @@ class Preferences(Adw.Dialog):
             group.add(row)
 
         def add(*_):
+            if not button.get_sensitive():
+                return
             ident = self.provider_ident(name.get_text())
             try:
                 provider = Provider(name=name.get_text().strip(), kind=kinds[kind.get_selected()],
@@ -476,7 +483,11 @@ class Preferences(Adw.Dialog):
             if not self.app.save_settings(failure=None):
                 self.toast(SAVE_FAILED)
             if key:
+                button.set_sensitive(False)
+
                 def done(error):
+                    if self._closed:
+                        return
                     self.toast(error or f"{provider.name} added. Key saved.")
                     self.fill_providers()
                 credentials.store(credentials.provider_id(ident), provider.name, key, done)
@@ -505,7 +516,7 @@ class Preferences(Adw.Dialog):
         if not self.app.save_settings(failure=None):
             self.toast(SAVE_FAILED)
         credentials.clear(credentials.provider_id(ident),
-                          lambda error: self.toast(error or f"{provider.name} and its key removed"))
+                          lambda error: (not self._closed) and self.toast(error or f"{provider.name} and its key removed"))
         self.fill_providers()
 
     def replies(self, page):
@@ -674,8 +685,9 @@ class Preferences(Adw.Dialog):
         self.link(about, "Keyboard shortcuts", "Ctrl+?", lambda: self.close_then(self.app.show_shortcuts))
 
         def keyboard():
+            from .onboarding import spawn_reaped
             try:
-                subprocess.Popen(["gnome-control-center", "keyboard"])
+                spawn_reaped(["gnome-control-center", "keyboard"])
             except OSError:
                 self.toast("Could not open GNOME Keyboard settings.")
         self.link(about, "Global shortcuts", "GNOME Settings → Keyboard → Custom Shortcuts", keyboard)

@@ -56,6 +56,17 @@ export default class GnopilotBridge extends Extension {
         });
         this._focus = global.display.connect('notify::focus-window', () => this._track());
         this._track();
+        // Re-attach to an already-open Gnopilot window (e.g., after screen lock/unlock).
+        for (const actor of global.get_window_actors()) {
+            const win = actor.meta_window;
+            if (win?.get_gtk_application_id() === APP && !win.get_transient_for()) {
+                this._window = win;
+                this._resize = win.connect('size-changed', () => this._center(win));
+                this._closed = win.connect('unmanaged', () => this._untrack());
+                this._appCentered = win.allows_resize();
+                break;
+            }
+        }
         this._addIndicator();
     }
 
@@ -103,6 +114,7 @@ export default class GnopilotBridge extends Extension {
         this._button.add_style_pseudo_class('active');
         this._hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
             this._hoverTimer = 0;
+            this._button?.remove_style_pseudo_class('active');
             this._revealed = true;
             this._show();
             return GLib.SOURCE_REMOVE;
@@ -110,11 +122,11 @@ export default class GnopilotBridge extends Extension {
     }
 
     _cancelHover() {
+        this._button?.remove_style_pseudo_class('active');
         if (!this._hoverTimer)
             return;
         GLib.Source.remove(this._hoverTimer);
         this._hoverTimer = 0;
-        this._button.remove_style_pseudo_class('active');
     }
 
     _show() {
@@ -206,14 +218,14 @@ export default class GnopilotBridge extends Extension {
             return;
         if (!app && this._appCentered)
             this._bottom = null;
+        const frame = win.get_frame_rect();
+        if (frame.width <= 0 || frame.height <= 0)
+            return;
         const saved = app ? this._appFrame : null;
         this._appCentered = app;
         this._appFrame = null;
         const monitor = app ? win.get_monitor() : this._targetMonitor(win, initial);
         const area = Main.layoutManager.getWorkAreaForMonitor(monitor) ?? win.get_work_area_for_monitor(monitor);
-        const frame = win.get_frame_rect();
-        if (frame.width <= 0 || frame.height <= 0)
-            return;
         if (saved && saved.width === frame.width) {
             const x = Math.min(Math.max(area.x, saved.x), Math.max(area.x, area.x + area.width - frame.width));
             const y = Math.min(Math.max(area.y, saved.y), Math.max(area.y, area.y + area.height - frame.height));
@@ -244,10 +256,51 @@ export default class GnopilotBridge extends Extension {
         }
     }
 
+    _verifyCallerProcess(sender, win) {
+        const winPid = win.get_pid();
+        if (!winPid || winPid <= 0)
+            return false;
+        let dbusPid = 0;
+        try {
+            const res = Gio.DBus.session.call_sync(
+                'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                'GetConnectionUnixProcessID', new GLib.Variant('(s)', [sender]),
+                new GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 200, null);
+            [dbusPid] = res.deepUnpack();
+        } catch (_error) {
+            return false;
+        }
+        if (dbusPid !== winPid)
+            return false;
+        // Reject Flatpak/Snap sandboxed processes and verify the process is running Gnopilot.
+        if (GLib.file_test(`/proc/${winPid}/root/.flatpak-info`, GLib.FileTest.EXISTS))
+            return false;
+        try {
+            const [ok, bytes] = GLib.file_get_contents(`/proc/${winPid}/cmdline`);
+            if (!ok)
+                return false;
+            const argv = new TextDecoder().decode(bytes).split('\0').filter(Boolean);
+            const installed = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnopilot', 'launcher.py']);
+            for (const arg of argv.slice(1)) {
+                if (arg === installed || arg === 'gnopilot')
+                    return true;
+                if (arg.endsWith('/launcher.py') &&
+                    GLib.file_test(GLib.build_filenamev([GLib.path_get_dirname(arg), 'gnopilot', 'launcher.py']),
+                        GLib.FileTest.IS_REGULAR))
+                    return true;
+            }
+        } catch (_error) {
+            return false;
+        }
+        return false;
+    }
+
     _launcher(invocation) {
         const win = global.display.get_focus_window();
+        const sender = invocation.get_sender();
         if (!Main.sessionMode.isLocked && win?.get_gtk_application_id() === APP &&
-            this._owner === invocation.get_sender() && win.get_gtk_unique_bus_name() === invocation.get_sender())
+            this._owner === sender && win.get_gtk_unique_bus_name() === sender &&
+            this._verifyCallerProcess(sender, win))
             return win;
         invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied',
             'The launcher must be focused');
@@ -298,9 +351,18 @@ export default class GnopilotBridge extends Extension {
             return;
         const grant = this._grant;
         this._grant = null;
-        const done = ok => invocation.return_value(new GLib.Variant('(b)', [ok]));
+        let settled = false;
+        const done = ok => {
+            if (settled)
+                return;
+            settled = true;
+            if (this._pasteDone === done)
+                this._pasteDone = null;
+            this._pasteActive = false;
+            invocation.return_value(new GLib.Variant('(b)', [ok]));
+        };
         if (grant?.token !== token || !this._valid(grant.win) ||
-            grant.expiry < GLib.get_monotonic_time() || this._pasteTimer) {
+            grant.expiry < GLib.get_monotonic_time() || this._pasteTimer || this._pasteActive) {
             done(false);
             return;
         }
@@ -312,13 +374,13 @@ export default class GnopilotBridge extends Extension {
         }
         target.activate(global.get_current_time());
         const deadline = GLib.get_monotonic_time() + 1500000;
+        this._pasteActive = true;
         this._pasteDone = done;
         this._pasteTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 45, () => {
             const focused = global.display.get_focus_window();
             if (focused === launcher && GLib.get_monotonic_time() < deadline)
                 return GLib.SOURCE_CONTINUE;
             this._pasteTimer = 0;
-            this._pasteDone = null;
             if (focused !== target || Main.sessionMode.isLocked) {
                 done(false);
                 return GLib.SOURCE_REMOVE;
@@ -336,11 +398,21 @@ export default class GnopilotBridge extends Extension {
                 }
                 this._keyboard ??= global.stage.context.get_backend().get_default_seat()
                     .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-                const key = (sym, state) => this._keyboard.notify_keyval(GLib.get_monotonic_time(), sym, state);
-                key(Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
-                key(Clutter.KEY_v, Clutter.KeyState.PRESSED);
-                key(Clutter.KEY_v, Clutter.KeyState.RELEASED);
-                key(Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
+                const now = GLib.get_monotonic_time();
+                // Use keysym 'v' when mapped in the active layout group (preserves Dvorak/Colemak),
+                // falling back to physical evdev KEY_V (47) on non-Latin layouts where 'v' is unmapped.
+                const keymap = global.stage?.context?.get_backend?.()?.get_keymap?.();
+                const hasLatinV = !keymap || !keymap.get_entries_for_keyval ||
+                    keymap.get_entries_for_keyval(Clutter.KEY_v)?.[0];
+                this._keyboard.notify_keyval(now, Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
+                if (hasLatinV) {
+                    this._keyboard.notify_keyval(now, Clutter.KEY_v, Clutter.KeyState.PRESSED);
+                    this._keyboard.notify_keyval(now, Clutter.KEY_v, Clutter.KeyState.RELEASED);
+                } else {
+                    this._keyboard.notify_key(now, 47, Clutter.KeyState.PRESSED);
+                    this._keyboard.notify_key(now, 47, Clutter.KeyState.RELEASED);
+                }
+                this._keyboard.notify_keyval(now, Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
                 done(true);
             });
             return GLib.SOURCE_REMOVE;
@@ -367,10 +439,13 @@ export default class GnopilotBridge extends Extension {
             this._pasteDone(false);
             this._pasteDone = null;
         }
+        this._pasteActive = false;
         if (this._valid(this._pinned))
             this._pinned.unmake_above();
         this._keyboard?.run_dispose();
         this._service.unexport();
         this._service = this._keyboard = this._previous = this._pinned = this._grant = null;
+        this._owner = this._appFrame = this._bottom = null;
+        this._appCentered = false;
     }
 }

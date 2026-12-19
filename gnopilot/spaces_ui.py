@@ -13,6 +13,7 @@ from .spaces import (
     infer_space_from_cwd,
     list_spaces,
     normalize_space,
+    read_readme,
     shorten_home,
     slugify,
     split_space,
@@ -43,7 +44,6 @@ class SpacesUI:
         self._space_snapshot = None
         self._space_context_sent = False
         self._space_popover = None
-        self._collapsed_topics = set()
 
     def scratch_dir(self):
         return Path(self.backend._scratch)
@@ -62,7 +62,7 @@ class SpacesUI:
 
     def space_icon_name(self, info):
         if info is None:
-            return "mail-inbox-symbolic"
+            return "user-home-symbolic"
         if info.is_project:
             return "folder-saved-search-symbolic"
         return "folder-symbolic"
@@ -97,7 +97,7 @@ class SpacesUI:
                 icon = "emblem-symbolic-link-symbolic" if info.is_project else "folder-symbolic"
             elif in_session:
                 text = "General"
-                icon = "mail-inbox-symbolic"
+                icon = "user-home-symbolic"
             else:
                 text = "Auto (Scratch)"
                 icon = "folder-symbolic"
@@ -153,7 +153,7 @@ class SpacesUI:
                     extra = f" · {len(layers)} context layer{'s' if len(layers) != 1 else ''} next turn"
                 else:
                     extra = ""
-                icon = "mail-inbox-symbolic" if not info else (
+                icon = "user-home-symbolic" if not info else (
                     "emblem-symbolic-link-symbolic" if info.is_project else "folder-symbolic"
                 )
                 undo_cb = (lambda prev=previous: self.apply_space(prev, announce=False)) if allow_undo else None
@@ -192,6 +192,8 @@ class SpacesUI:
             self.notice(exc.message)
 
     def focus_space_panel(self):
+        if not getattr(self, "app_mode", False):
+            self.set_app_mode(True)
         if getattr(self, "app_mode", False):
             self.inner.set_show_sidebar(True)
             self.draw_context()
@@ -317,8 +319,8 @@ class SpacesUI:
                     add_pick_row("folder-symbolic", sub_name, None, f"{info.key}/{sub_name}",
                                  subtopic=True, branch=branch)
 
-            if not q or q in "general one-off uncategorized":
-                add_pick_row("mail-inbox-symbolic", "General", "One-offs, no topic folder", None)
+            if in_session and (not q or q in "general one-off uncategorized"):
+                add_pick_row("user-home-symbolic", "General", "One-offs, no topic folder", None)
 
         populate_pick()
         search.connect("search-changed", lambda e: populate_pick(e.get_text()))
@@ -440,8 +442,13 @@ class SpacesUI:
             derived = slugify(lk_name.get_text().strip() or (p.name if p else ""))
             lk_create.set_sensitive(bool(p and p.is_absolute() and derived))
 
+        picking = [False]
+
         def pick_local_folder(*_):
             dialog = Gtk.FileDialog(title="Choose project folder")
+            picking[0] = True
+            pop.set_autohide(False)
+            self.open_modal(dialog)
 
             def picked(dlg, result):
                 try:
@@ -454,6 +461,13 @@ class SpacesUI:
                         sync_lk()
                 except GLib.Error:
                     pass
+                finally:
+                    picking[0] = False
+                    self.dialog_closed(dialog)
+                    if self._space_popover is pop and pop.get_parent() is not None:
+                        pop.set_autohide(True)
+                        if not pop.get_visible():
+                            pop.popup()
 
             dialog.select_folder(self.window, None, picked)
 
@@ -484,6 +498,8 @@ class SpacesUI:
         link_btn.connect("clicked", lambda *_: (stack.set_visible_child_name("link_folder"), lk_path.grab_focus()))
 
         def closed(*_):
+            if picking[0]:
+                return
             if self._space_popover is pop:
                 self._space_popover = None
             pop.unparent()
@@ -535,7 +551,7 @@ class SpacesUI:
                 title_lines=1,
                 subtitle_lines=2,
             )
-            row.add_prefix(Gtk.Image(icon_name="mail-inbox-symbolic"))
+            row.add_prefix(Gtk.Image(icon_name="user-home-symbolic"))
             card.append(row)
         box.append(card)
 
@@ -620,6 +636,8 @@ class SpacesUI:
             body.append(foot)
 
             def start_edit(_, view=tv, eb=edit_btn, cb=cancel_btn, sb=save_btn, path=readme_path):
+                full_text = read_readme(path, root=scratch)
+                view.get_buffer().set_text(full_text)
                 view.set_editable(True)
                 view.set_cursor_visible(True)
                 view.add_css_class("editing")

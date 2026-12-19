@@ -93,13 +93,26 @@ def local_only_enabled():
     base = Path(os.getenv('XDG_CONFIG_HOME') or Path.home() / '.config')
     for slug in ('gnopilot', 'hermes-launcher'):
         config = base / slug / 'settings.ini'
+        if not config.exists():
+            continue
+        section = ''
         try:
-            for line in config.read_text(encoding='utf-8').splitlines():
+            for raw in config.read_text(encoding='utf-8').splitlines():
+                line = raw.strip()
+                if not line or line.startswith(('#', ';')):
+                    continue
+                if line.startswith('[') and line.endswith(']'):
+                    section = line[1:-1].strip()
+                    continue
+                if section not in ('general', 'settings'):
+                    continue
                 key, sep, value = line.partition('=')
                 if sep and key.strip() == 'local-only':
                     return value.strip().lower() == 'true'
-        except OSError:
-            continue
+        except (OSError, UnicodeDecodeError):
+            return False
+        # Stop after the first existing settings.ini, matching Settings.load().
+        return False
     return False
 
 

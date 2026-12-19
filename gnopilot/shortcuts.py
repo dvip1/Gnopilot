@@ -82,7 +82,8 @@ def binding_label(binding):
 def global_bindings():
     """The global shortcuts GNOME actually has, as {name: (binding, modifier)}. Empty without the schema."""
     source = Gio.SettingsSchemaSource.get_default()
-    if source is None or source.lookup(SCHEMA, True) is None:
+    if (source is None or source.lookup(SCHEMA, True) is None
+            or source.lookup(SCHEMA + ".custom-keybinding", True) is None):
         return {}
     try:
         paths = Gio.Settings.new(SCHEMA).get_strv(KEY)

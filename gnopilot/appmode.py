@@ -12,15 +12,12 @@ import socket
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
 from . import companion
-from .agents import driver_name
 from .answers import AnswerView, export_file
-from .const import (CHATS_LISTED, CHATS_SHOWN, CHATS_SIDEBAR_WIDTH, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW,
-                    WINDOW_MIN_SIZE, WINDOW_SIZE)
+from .const import (CHATS_SIDEBAR_WIDTH, COMPACT_MIN_HEIGHT, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW, WINDOW_MIN_SIZE,
+                    WINDOW_SIZE)
 from .desktop import chip_icon, keycap
-from .palette import clear, ranked
-from .history import identity, local_time
+from .palette import clear
 from .shortcuts import LOCAL
-from .spaces import humanize, list_spaces, split_space
 
 VERTICAL = Gtk.Orientation.VERTICAL
 
@@ -45,61 +42,6 @@ def summary(block):
     return " ".join(text.split())[:120]
 
 
-def day(stamp, today=None):
-    local = local_time(stamp)
-    if not local:
-        return "Earlier"
-    date = local.date()
-    today = today or datetime.date.today()
-    delta = (today - date).days
-    if delta <= 0:
-        return "Today"
-    if delta == 1:
-        return "Yesterday"
-    if delta < 7:
-        return date.strftime("%A")
-    return date.strftime("%-d %B %Y" if date.year != today.year else "%-d %B")
-
-
-def chat_time(session, today, headed):
-    """The time of day, or the day itself when no day heading above the row says it."""
-    stamp = local_time(session.get("updatedAt"))
-    if not stamp:
-        return ""
-    days = (today - stamp.date()).days
-    if headed or days <= 0:
-        return stamp.strftime("%H:%M")
-    if days == 1:
-        return "Yesterday"
-    return stamp.strftime("%a" if days < 7 else "%-d %b")
-
-
-class ChatRow(Gtk.ListBoxRow):
-    """A chat in the sidebar: its title and time, then the agent and where it is filed."""
-
-    def __init__(self, indent=False):
-        super().__init__()
-        grid = Gtk.Grid(column_spacing=12, row_spacing=2, css_classes=["chat-row"])
-        if indent:
-            grid.add_css_class("topic-chat-row")
-        self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
-        self.time = Gtk.Label(xalign=1, css_classes=["caption", "dim-label", "numeric"])
-        self.detail = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["caption", "dim-label"])
-        grid.attach(self.title, 0, 0, 1, 1)
-        grid.attach(self.time, 1, 0, 1, 1)
-        grid.attach(self.detail, 0, 1, 2, 1)
-        self.set_child(grid)
-
-    def show_chat(self, session, place, time):
-        self.session = session
-        title = session.get("title") or "Untitled chat"
-        self.set_tooltip_text(title)
-        self.title.set_label(title)
-        self.time.set_label(time)
-        self.time.set_visible(bool(time))
-        self.detail.set_label(" · ".join(filter(None, (driver_name(session["instance"]), place))))
-
-
 class _AppTitle(Gtk.Box):
     """Header title widget holding the conversation title above the Space breadcrumb split button."""
 
@@ -119,12 +61,6 @@ class _AppTitle(Gtk.Box):
 
 def header(title):
     return Gtk.Label(label=title, xalign=0, css_classes=["heading", "dim-label", "side-heading"])
-
-
-def clear_rows(listbox):
-    """Remove only rows from a Gtk.ListBox; remove_all() also unparents the placeholder."""
-    while row := listbox.get_row_at_index(0):
-        listbox.remove(row)
 
 
 def _niri_ipc(sock_path, payload):
@@ -173,66 +109,7 @@ class AppMode:
         self._chat_row_ids = ()
         self._size_reset = False
 
-        # Recent chats
-        self.chat_list = Gtk.ListBox(css_classes=["navigation-sidebar", "chats"])
-        self.chat_list.set_header_func(self.chat_header)
-        self.chat_list.connect("row-activated", self.open_chat)
-        self.chats_status = Gtk.Label(label="Loading conversations…", wrap=True, margin_top=24,
-                                      margin_start=18, margin_end=18, css_classes=["dim-label"])
-        self.chat_list.set_placeholder(self.chats_status)
-        self.chat_search = Gtk.SearchEntry(placeholder_text="Search chats", margin_start=6, margin_end=6,
-                                           margin_top=2, margin_bottom=6)
-        self.chat_search.connect("search-changed", lambda *_: self.draw_chats())
-        self.chat_search.connect("stop-search", lambda *_: self.focus_editor())
-
-        # Topics | Recent segmented view toggle
-        view_box = Gtk.Box(homogeneous=True, margin_start=6, margin_end=6, margin_bottom=6,
-                           css_classes=["linked", "sidebar-switch"])
-        topics_content = Gtk.Box(spacing=5, halign=Gtk.Align.CENTER)
-        topics_content.append(Gtk.Image(icon_name="folder-symbolic", pixel_size=13))
-        topics_content.append(Gtk.Label(label="Topics"))
-        self.topics_toggle = Gtk.ToggleButton(child=topics_content,
-                                              active=self.settings.layout.sidebar_topics)
-        recent_content = Gtk.Box(spacing=5, halign=Gtk.Align.CENTER)
-        recent_content.append(Gtk.Image(icon_name="document-open-recent-symbolic", pixel_size=13))
-        recent_content.append(Gtk.Label(label="Recent"))
-        self.recent_toggle = Gtk.ToggleButton(child=recent_content, group=self.topics_toggle,
-                                              active=not self.topics_toggle.get_active())
-
-        def on_sidebar_mode(btn):
-            if not btn.get_active():
-                return
-            self.settings.layout.sidebar_topics = self.topics_toggle.get_active()
-            self.save_settings(failure=None)
-            self._chat_row_ids = ()
-            self.draw_chats()
-
-        self.topics_toggle.connect("toggled", on_sidebar_mode)
-        self.recent_toggle.connect("toggled", on_sidebar_mode)
-        view_box.append(self.topics_toggle)
-        view_box.append(self.recent_toggle)
-
-        new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New chat (Ctrl+N)")
-        new.update_property([Gtk.AccessibleProperty.LABEL], ["New chat"])
-        new.connect("clicked", lambda *_: self.new_chat())
-        self.new_button = new
-        bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Chats"))
-        bar.pack_end(self.main_menu())
-        bar.pack_end(new)
-        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh from the selected agent")
-        refresh.connect("clicked", lambda *_: self.load_sessions(force=True))
-        bar.pack_start(refresh)
-        chats = Gtk.Box(orientation=VERTICAL)
-        chats.append(self.chat_search)
-        chats.append(view_box)
-        self.chat_scroll = Gtk.ScrolledWindow(child=self.chat_list, vexpand=True,
-                                              hscrollbar_policy=Gtk.PolicyType.NEVER)
-        chats.append(self.chat_scroll)
-        self.chat_count = Gtk.Label(visible=False, wrap=True, xalign=0,
-                                    css_classes=["caption", "dim-label", "chat-count"])
-        chats.append(self.chat_count)
-        sidebar = Adw.ToolbarView(content=chats)
-        sidebar.add_top_bar(bar)
+        sidebar = self.build_sidebar()
 
         # Conversation
         self.app_title = _AppTitle("New chat")
@@ -289,7 +166,7 @@ class AppMode:
                                                min_sidebar_width=CHATS_SIDEBAR_WIDTH[0],
                                                max_sidebar_width=CHATS_SIDEBAR_WIDTH[1])
         chats_button = Gtk.ToggleButton(icon_name="sidebar-show-symbolic",
-                                         tooltip_text="Recent chats (Ctrl+H)")
+                                         tooltip_text="Toggle chats sidebar")
         self.center_bar.pack_start(chats_button)
         self.app_layout.bind_property("collapsed", chats_button, "visible", GObject.BindingFlags.SYNC_CREATE)
         self.app_layout.bind_property("show-sidebar", chats_button, "active",
@@ -316,6 +193,15 @@ class AppMode:
     def main_menu(self):
         """The primary menu: Preferences, Keyboard Shortcuts and About, as in other GNOME apps."""
         menu = Gio.Menu()
+        chats = Gio.Menu()
+        if not self.lookup_action("refresh-chats"):
+            action = Gio.SimpleAction.new("refresh-chats", None)
+            action.connect("activate", lambda *_: self.load_sessions(force=True))
+            self.add_action(action)
+        chats.append("_Refresh Chats", "app.refresh-chats")
+        menu.append_section(None, chats)
+        app = Gio.Menu()
+        menu.append_section(None, app)
         for label, name, accel, callback in (
                 ("_Preferences", "preferences", LOCAL["preferences"][1], self.preferences),
                 ("_Keyboard Shortcuts", "shortcuts", LOCAL["shortcuts"][1], self.show_shortcuts),
@@ -328,7 +214,7 @@ class AppMode:
             if accel:
                 # Shown in the menu only; the window's key handler already runs these.
                 item.set_attribute_value("accel", GLib.Variant.new_string(accel))
-            menu.append_item(item)
+            app.append_item(item)
         return Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True,
                               tooltip_text="Main Menu")
 
@@ -424,10 +310,6 @@ class AppMode:
         self.fullscreen_button.set_icon_name("view-restore-symbolic" if active else "view-fullscreen-symbolic")
         self.fullscreen_button.set_tooltip_text("Leave fullscreen (F11)" if active else "Fullscreen (F11)")
 
-    def focus_chats(self):
-        self.app_layout.set_show_sidebar(True)
-        self.chat_search.grab_focus()
-
     def focus_editor(self):
         folded = False
         for split in (self.app_layout, self.inner):
@@ -471,12 +353,19 @@ class AppMode:
         if on and self.pinned:
             # Unpin while the launcher still has focus, so the extension accepts the request.
             self.pin_icon.set_active(False)
+        if hasattr(self, "close_space_popover"):
+            self.close_space_popover()
+        if not on:
+            if getattr(self, "filter_popover", None) is not None:
+                self.filter_popover.popdown()
+            if getattr(self, "_search_open", False) and getattr(self, "search_dialog", None) is not None:
+                self.search_dialog.force_close()
         was_visible = self.window.get_visible()
         self.app_mode = on
         if self.resize_animation:
             self.resize_animation.skip()
         self.window.set_content(None)
-        target_w, target_h = self.launcher_width, 120
+        target_w, target_h = self.launcher_width, 0
         if on:
             self.root.set_size_request(-1, -1)
             self.clamp.set_child(self.root)
@@ -500,7 +389,7 @@ class AppMode:
             self.root.remove_css_class("app")
             self.root.set_size_request(self.launcher_width, -1)
             self.window.set_content(self.root)
-            self.window.set_size_request(self.launcher_width, 120)
+            self.window.set_size_request(self.launcher_width, COMPACT_MIN_HEIGHT)
             self.window.set_default_size(self.launcher_width, 0)
             self.window.set_resizable(False)
         self.history.get_parent().set_vexpand(on)
@@ -512,6 +401,7 @@ class AppMode:
         self.update_divider()
         self.resize_thread()
         self.update_space_ui()
+        self.update_agent_button()
         self.draw_chats()
         self.draw_context()
         if was_visible and not closing and not on and not os.environ.get("NIRI_SOCKET"):
@@ -522,13 +412,18 @@ class AppMode:
             self.window.hide()
             self.raising = False
             self.window.present()
+            # Remapping can restore the old state before Wayland acknowledges the exit.
+            if self.window.is_fullscreen():
+                self.window.unfullscreen()
+            if self.window.is_maximized():
+                self.window.unmaximize()
         if was_visible and not closing and not self.window.is_fullscreen() and not self.window.is_maximized():
             def center():
                 if self.window and self.window.get_visible() and self.app_mode == on:
                     if not on and self.window.get_height() > self.compact_room:
                         return False
                     w = target_w if on else self.launcher_width
-                    h = target_h if on else max(120, self.window.get_height())
+                    h = target_h if on else max(COMPACT_MIN_HEIGHT, self.window.get_height())
                     recenter_niri(w, h)
                 return False
             if on:
@@ -578,224 +473,12 @@ class AppMode:
                 layout.height = max(self.window.get_height(), WINDOW_MIN_SIZE[1])
             layout.maximized = maximized
         self._size_reset = False
-        if layout.context_panel is not None:
+        if layout.context_panel is not None and not self.inner.get_collapsed():
             layout.context_panel = self.inner.get_show_sidebar()
         self.save_settings(failure=None)
 
     def set_reading_width(self, width):
         self.clamp.set_maximum_size(width)
-
-    # Recent chats
-
-    def draw_chats(self):
-        if not self.app_mode:
-            return
-        if self.sessions is None:
-            clear_rows(self.chat_list)
-            self._chat_row_ids = ()
-            self.chats_status.set_label("Loading conversations…")
-            return
-        query = self.chat_search.get_text().strip().casefold()
-        topics_mode = getattr(self, "topics_toggle", None) and self.topics_toggle.get_active()
-        space_catalog = {info.key: info for info in list_spaces(self.scratch_dir())}
-
-        def search_fields(s):
-            sk = self.chat_space(s) or ""
-            top, sub = split_space(sk)
-            title_space = space_catalog[top].title if top in space_catalog else ""
-            return (
-                s.get("title") or s["sessionId"],
-                driver_name(s["instance"]),
-                s["instance"],
-                sk,
-                title_space,
-                sub or "",
-                Path(s.get("cwd") or "").name,
-            )
-
-        sessions = ranked(self.sessions, query, search_fields)
-        truncated = len(sessions) > CHATS_SHOWN or getattr(self.backend, "list_truncated", False)
-        self.chat_count.set_visible(truncated)
-        if len(sessions) > CHATS_SHOWN:
-            self.chat_count.set_label(f"Showing {CHATS_SHOWN} of {len(sessions)} chats · Search to filter")
-        elif getattr(self.backend, "list_truncated", False):
-            self.chat_count.set_label(f"Showing the latest {CHATS_LISTED} chats from this agent")
-        self.chats_status.set_label("No matching chats." if self.sessions else "No conversations yet.")
-        today = datetime.date.today()
-        visible = sessions[:CHATS_SHOWN]
-        active = (self.backend.instance_id, self.backend.session)
-
-        def place(session):
-            top, _ = split_space(self.chat_space(session) or "")
-            if not top:
-                return "General"
-            return space_catalog[top].title if top in space_catalog else humanize(top)
-
-        if topics_mode:
-            # Group chats by top-level directory (topic), ordered by most-recent activity, General last.
-            grouped = {}
-            for s in visible:
-                sk = self.chat_space(s)
-                top, sub = split_space(sk)
-                gkey = top or "general"
-                grouped.setdefault(gkey, []).append((s, sub))
-
-            # Keep non-general groups ordered by most recently active chat descending, General last.
-            non_general = sorted(
-                [(k, v) for k, v in grouped.items() if k != "general"],
-                key=lambda item: max((e[0].get("updatedAt") or "" for e in item[1]), default=""),
-                reverse=True,
-            )
-            ordered_groups = non_general + ([("general", grouped["general"])] if "general" in grouped else [])
-
-            display_rows = []
-            for gkey, entries in ordered_groups:
-                collapsed = (not query) and (gkey in self._collapsed_topics)
-                info = space_catalog.get(gkey)
-                gtitle = "General" if gkey == "general" else (info.title if info else humanize(gkey))
-                is_proj = bool(info and info.is_project)
-                if collapsed:
-                    # Keep the first row to anchor the collapsible header; hide its inner chat content.
-                    s, sub = entries[0]
-                    display_rows.append((s, sub, gkey, gtitle, len(entries), is_proj, True))
-                else:
-                    for s, sub in entries:
-                        display_rows.append((s, sub, gkey, gtitle, len(entries), is_proj, False))
-
-            target_ids = ("topics", tuple((identity(r[0]), r[2], r[4], r[6]) for r in display_rows))
-            if target_ids == getattr(self, "_chat_row_ids", ()):
-                for idx, (session, sub, gkey, gtitle, count, is_proj, collapsed) in enumerate(display_rows):
-                    row = self.chat_list.get_row_at_index(idx)
-                    if row is None:
-                        break
-                    row.session = session
-                    if not collapsed:
-                        row.show_chat(session, sub, chat_time(session, today, False))
-                        if identity(session) == active:
-                            self.chat_list.select_row(row)
-                return
-
-            vadj = self.chat_scroll.get_vadjustment() if hasattr(self, "chat_scroll") else None
-            saved_scroll = vadj.get_value() if vadj else 0
-            clear_rows(self.chat_list)
-            self._chat_row_ids = target_ids
-            for session, sub, gkey, gtitle, count, is_proj, collapsed in display_rows:
-                row = ChatRow(indent=True)
-                row.show_chat(session, sub, chat_time(session, today, False))
-                row.set_activatable(not collapsed)
-                row.set_selectable(not collapsed)
-                row.group_mode = "topics"
-                row.group_key = gkey
-                row.group_title = gtitle
-                row.group_count = count
-                row.group_is_project = is_proj
-                row.group_collapsed = collapsed
-                row.day_label = None
-                if collapsed:
-                    row.get_child().set_visible(False)
-                    row.set_tooltip_text(None)
-                    row.add_css_class("collapsed-anchor")
-                self.chat_list.append(row)
-                if not collapsed and identity(session) == active:
-                    self.chat_list.select_row(row)
-            if vadj and saved_scroll > 0:
-                vadj.set_value(min(saved_scroll, max(0, vadj.get_upper() - vadj.get_page_size())))
-            return
-
-        # Recent (chronological) view
-        target_ids = ("recent", tuple(identity(s) for s in visible))
-        if target_ids == getattr(self, "_chat_row_ids", ()):
-            for idx, session in enumerate(visible):
-                row = self.chat_list.get_row_at_index(idx)
-                if row is None:
-                    break
-                new_day = day(session.get("updatedAt"), today)
-                if row.day_label != new_day:
-                    row.day_label = new_day
-                    self.chat_list.invalidate_headers()
-                row.show_chat(session, place(session), chat_time(session, today, True))
-                if identity(session) == active:
-                    self.chat_list.select_row(row)
-            return
-        vadj = self.chat_scroll.get_vadjustment() if hasattr(self, "chat_scroll") else None
-        saved_scroll = vadj.get_value() if vadj else 0
-        clear_rows(self.chat_list)
-        self._chat_row_ids = target_ids
-        for session in visible:
-            row = ChatRow()
-            row.show_chat(session, place(session), chat_time(session, today, True))
-            row.group_mode = "recent"
-            row.day_label = day(session.get("updatedAt"), today)
-            self.chat_list.append(row)
-            if identity(session) == active:
-                self.chat_list.select_row(row)
-        if vadj and saved_scroll > 0:
-            vadj.set_value(min(saved_scroll, max(0, vadj.get_upper() - vadj.get_page_size())))
-
-    def _toggle_topic_group(self, gkey):
-        if gkey in self._collapsed_topics:
-            self._collapsed_topics.remove(gkey)
-        else:
-            self._collapsed_topics.add(gkey)
-        self._chat_row_ids = ()
-        self.draw_chats()
-
-    def chat_header(self, row, before):
-        if getattr(row, "group_mode", "recent") == "topics":
-            gkey = row.group_key
-            if before is not None and getattr(before, "group_key", None) == gkey:
-                row.set_header(None)
-                return
-            head = Gtk.Box(spacing=4, css_classes=["topic-header"])
-            toggle = Gtk.Button(css_classes=["flat", "topic-header-btn"], hexpand=True, focus_on_click=False)
-            tb = Gtk.Box(spacing=6)
-            chev = Gtk.Image(
-                icon_name="pan-end-symbolic" if row.group_collapsed else "pan-down-symbolic",
-                pixel_size=13,
-                css_classes=["dim-label"],
-            )
-            tb.append(chev)
-            tb.append(Gtk.Label(label=row.group_title, xalign=0, ellipsize=Pango.EllipsizeMode.END,
-                                css_classes=["topic-name", "heading"]))
-            if row.group_is_project:
-                tb.append(Gtk.Image(icon_name="emblem-symbolic-link-symbolic", pixel_size=12,
-                                    css_classes=["dim-label"], tooltip_text="Linked local repository"))
-            tb.append(Gtk.Label(label=str(row.group_count), css_classes=["caption", "dim-label"]))
-            toggle.set_child(tb)
-            toggle.connect("clicked", lambda *_, k=gkey: self._toggle_topic_group(k))
-            head.append(toggle)
-
-            add = Gtk.Button(icon_name="list-add-symbolic", css_classes=["flat", "topic-add"],
-                             focus_on_click=False,
-                             tooltip_text=f"New chat in {row.group_title}")
-            add.connect("clicked", lambda *_, k=(None if gkey == "general" else gkey): self.new_chat_in_space(k))
-            head.append(add)
-            row.set_header(head)
-            return
-
-        label = row.day_label
-        if before is not None and before.day_label == label:
-            row.set_header(None)
-        elif not isinstance(row.get_header(), Gtk.Label) or row.get_header().get_label() != label:
-            row.set_header(Gtk.Label(label=label, xalign=0, css_classes=["caption-heading", "dim-label", "chat-day"]))
-
-    def open_chat(self, _, row):
-        if getattr(row, "group_collapsed", False):
-            self._toggle_topic_group(row.group_key)
-            return
-        session = row.session
-        if identity(session) == (self.backend.instance_id, self.backend.session):
-            self.focus_editor()
-            return
-        if self.navigation_blocked("switching chats"):
-            self.draw_chats()
-            return
-        if self.saved_draft is None:
-            # Keep the draft; restoring a chat starts from a reset.
-            bound = self.buffer.get_iter_at_mark(self.buffer.get_selection_bound()).get_offset()
-            self.saved_draft = (self.input(), self.buffer.props.cursor_position, bound)
-        self.restore(session)
-        self.focus_editor()
 
     def new_chat(self):
         """New Chat from the sidebar, the palette or Ctrl+N, in either layout."""
@@ -807,10 +490,12 @@ class AppMode:
 
     def touch_session(self):
         if self.backend.session:
+            # Reopening a chat replays it and ends with "done" too. Only a turn sent here makes
+            # the chat newer, so opening an old chat never moves it to the top of the sidebar.
+            stamp = datetime.datetime.now(datetime.timezone.utc).isoformat() if self.sent else ""
             self.update_index(self.backend.instance_id, [{
                 "sessionId": self.backend.session, "title": getattr(self.backend, "title", None),
-                "cwd": self.backend.cwd, "space": self.active_space,
-                "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()
+                "cwd": self.backend.cwd, "space": self.active_space, "updatedAt": stamp
             }])
         self.refresh_chats()
 
@@ -823,6 +508,8 @@ class AppMode:
     def draw_context(self):
         if not getattr(self, "app_mode", False):
             return
+        if hasattr(self, "close_space_popover"):
+            self.close_space_popover()
         clear(self.context_box)
         self.draw_space_context(self.context_box)
         files = {}

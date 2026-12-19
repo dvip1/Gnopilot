@@ -1,9 +1,12 @@
 #!/usr/bin/python3
 """Install into the current user's desktop. Never replace another shortcut."""
 import argparse
+from contextlib import closing
 from hashlib import sha256
+import sqlite3
 import subprocess
 import shutil
+import tempfile
 from pathlib import Path
 import sys
 import os
@@ -42,25 +45,65 @@ desktop = dest.parent / "applications/io.github.Gnopilot.desktop"
 legacy_desktop = dest.parent / "applications/io.github.HermesLauncher.desktop"
 startup = config_dir / "autostart/io.github.Gnopilot.desktop"
 legacy_startup = config_dir / "autostart/io.github.HermesLauncher.desktop"
-command = '/usr/bin/python3 "' + str(dest / "launcher.py") + '"'
-legacy_command = '/usr/bin/python3 "' + str(legacy_dest / "launcher.py") + '"'
-settings = Gio.Settings.new(schema)
-paths = list(settings.get_strv(key))
+def shell_quote_arg(value):
+    text = str(value)
+    if any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise ValueError(f"Unsupported control character in path: {text!r}")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    return '"' + escaped + '"'
+
+
+def desktop_exec_escape(cmd):
+    return cmd.replace("%", "%%")
+
+
+def read_sqlite_safe(path):
+    """Snapshot a SQLite database safely via backup(); fall back to raw bytes if not SQLite."""
+    raw = path.read_bytes()
+    if not raw.startswith(b"SQLite format 3\x00"):
+        return raw
+    with tempfile.NamedTemporaryFile(prefix=".history-migrate-", suffix=".sqlite3", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)) as src, \
+                closing(sqlite3.connect(tmp_path)) as dst:
+            src.backup(dst)
+        return tmp_path.read_bytes()
+    except sqlite3.Error:
+        return raw
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+try:
+    command = "/usr/bin/python3 " + shell_quote_arg(dest / "launcher.py")
+    legacy_command = "/usr/bin/python3 " + shell_quote_arg(legacy_dest / "launcher.py")
+except ValueError as exc:
+    parser.error(str(exc))
+
+schema_source = Gio.SettingsSchemaSource.get_default()
+has_shortcuts_schema = bool(
+    schema_source is not None
+    and schema_source.lookup(schema, True) is not None
+    and schema_source.lookup(schema + ".custom-keybinding", True) is not None
+)
+settings = Gio.Settings.new(schema) if has_shortcuts_schema else None
+paths = list(settings.get_strv(key)) if settings is not None else []
 
 
 def shortcut(location):
     return Gio.Settings.new_with_path(schema + ".custom-keybinding", location)
 
 
-entry = shortcut(path)
-legacy_entry = shortcut(LEGACY_TOGGLE)
+entry = shortcut(path) if settings is not None else None
+legacy_entry = shortcut(LEGACY_TOGGLE) if settings is not None else None
 files = modules(source)
 app_icon = Path("icons/hicolor/scalable/apps/io.github.Gnopilot.svg")
 legacy_app_icon = Path("icons/hicolor/scalable/apps/io.github.HermesLauncher.svg")
 uuid = "gnopilot@local"
 extension = dest.parent / "gnome-shell/extensions" / uuid
 extension_files = ["extension.js", "metadata.json", "pip-symbolic.svg"]
-transaction = Transaction(dest, settings, shortcut, key, Gio.Settings.sync)
+transaction = Transaction(dest, settings, shortcut if settings is not None else None, key, Gio.Settings.sync)
 try:
     if args.recover or args.rollback or (dest / '.setup-pending').exists():
         with locked(dest):
@@ -71,24 +114,32 @@ try:
         if args.recover or args.rollback:
             print("Recovery complete. Running processes are unchanged.")
             raise SystemExit
-        paths = list(settings.get_strv(key))
+        paths = list(settings.get_strv(key)) if settings is not None else []
 
     if args.uninstall:
         with locked(dest):
             cleanup_temp(dest)
             transaction.recover()
-            paths = list(settings.get_strv(key))
-            locations = [path] + [capture_path(name) for name, _, _ in CAPTURES]
-            owned = [p for p in locations if shortcut(p).get_string("command") in
-                     {command, *(command + " --" + name for name, _, _ in CAPTURES)}]
-            settings.set_strv(key, [p for p in paths if p not in owned])
-            for location in owned:
-                item = shortcut(location)
-                for field in ("name", "command", "binding"):
-                    item.reset(field)
-            Gio.Settings.sync()
+            if settings is not None:
+                paths = list(settings.get_strv(key))
+                locations = [path] + [capture_path(name) for name, _, _ in CAPTURES]
+                owned = [p for p in locations if shortcut(p).get_string("command") in
+                         {command, *(command + " --" + name for name, _, _ in CAPTURES)}]
+                settings.set_strv(key, [p for p in paths if p not in owned])
+                for location in owned:
+                    item = shortcut(location)
+                    for field in ("name", "command", "binding"):
+                        item.reset(field)
+                Gio.Settings.sync()
             for file in [desktop, startup, dest.parent / app_icon, *(dest / f for f in files)]:
                 file.unlink(missing_ok=True)
+            legacy_launcher = legacy_dest / "launcher.py"
+            if legacy_launcher.is_symlink():
+                try:
+                    if legacy_launcher.resolve() == (dest / "launcher.py").resolve():
+                        legacy_launcher.unlink(missing_ok=True)
+                except OSError:
+                    legacy_launcher.unlink(missing_ok=True)
             for f in ('current', '.setup-rollback', '.setup-pending'):
                 (dest / f).unlink(missing_ok=True)
             releases = dest / 'releases'
@@ -104,15 +155,25 @@ try:
                 target_dir = dest / folder
                 if target_dir.is_dir() and not target_dir.is_symlink():
                     shutil.rmtree(target_dir, ignore_errors=True)
-            if extension.is_dir():
+            if extension.is_dir() and not extension.is_symlink():
                 if shutil.which("gnome-extensions"):
-                    subprocess.run(["gnome-extensions", "disable", uuid], check=False)
+                    try:
+                        subprocess.run(["gnome-extensions", "disable", uuid], check=False, timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                 for name in extension_files:
                     (extension / name).unlink(missing_ok=True)
+                try:
+                    extension.rmdir()
+                except OSError:
+                    pass
             print("Gnopilot removed. Agent settings and history are unchanged.")
             raise SystemExit
 except (OSError, ValueError, RuntimeError) as exc:
     parser.error(str(exc))
+
+if not args.no_key and settings is None:
+    parser.error("GNOME custom shortcuts schema is unavailable on this desktop. Re-run with --no-key.")
 
 original_paths = paths.copy()
 if args.voice and not shutil.which("uv"):
@@ -123,6 +184,8 @@ if args.interactive:
     gi.require_version("Adw", "1")
     from gnopilot.interactive import skill_file
     target = skill_file()
+    if target.parent.is_symlink():
+        parser.error(f"Cannot update symlink directory {target.parent}")
     # Upgrade only known, unmodified launcher files. Check every file before writing.
     directory = source / "skills/generative-ui"
     marker = target.parent / ".launcher-checksums"
@@ -147,7 +210,7 @@ if args.interactive:
 
 legacy_shortcut_paths = [
     p for p in (LEGACY_TOGGLE, *(capture_path(name, LEGACY_BASE) for name, _, _ in CAPTURES))
-    if p in paths and shortcut(p).get_string("command") in
+    if settings is not None and p in paths and shortcut(p).get_string("command") in
     {legacy_command, *(legacy_command + " --" + name for name, _, _ in CAPTURES)}
 ]
 if not args.no_key:
@@ -173,6 +236,8 @@ if not args.no_key:
 assets = {name: (source / name).read_bytes() for name in files}
 external[dest.parent / app_icon] = (source / app_icon).read_bytes()
 if args.extension:
+    if extension.is_symlink():
+        parser.error(f"Refusing to install extension through symlink {extension}")
     for name in extension_files:
         external[extension / name] = (source / "extension" / name).read_bytes()
 
@@ -183,7 +248,7 @@ Comment=Fast desktop launcher for AI agents
 Icon=io.github.Gnopilot
 Terminal=false
 Categories=Utility;
-Exec={command}
+Exec={desktop_exec_escape(command)}
 """
 external[desktop] = (content.rstrip() + " %U\n").encode()
 if args.autostart or legacy_startup.is_file():
@@ -239,20 +304,21 @@ if (legacy_dest / "voice").is_dir() and not (dest / "voice").exists():
 if (state_dir / "hermes-launcher/completed-cards").is_dir() and not (state_dir / "gnopilot/completed-cards").exists():
     migration_links.append((state_dir / "gnopilot/completed-cards",
                             os.path.relpath(state_dir / "hermes-launcher/completed-cards", state_dir / "gnopilot")))
-for old_file, new_file, mode in (
-    (config_dir / "hermes-launcher/settings.ini", config_dir / "gnopilot/settings.ini", 0o600),
-    (state_dir / "hermes-launcher/history-v1.sqlite3", state_dir / "gnopilot/history-v1.sqlite3", 0o600),
-    (state_dir / "hermes-launcher/agent-catalog.json", state_dir / "gnopilot/agent-catalog.json", 0o600),
+for old_file, new_file, mode, is_db in (
+    (config_dir / "hermes-launcher/settings.ini", config_dir / "gnopilot/settings.ini", 0o600, False),
+    (state_dir / "hermes-launcher/history-v1.sqlite3", state_dir / "gnopilot/history-v1.sqlite3", 0o600, True),
+    (state_dir / "hermes-launcher/agent-catalog.json", state_dir / "gnopilot/agent-catalog.json", 0o600, False),
 ):
     if old_file.is_file() and not old_file.is_symlink() and not new_file.exists():
-        external[new_file] = (old_file.read_bytes(), mode)
+        data = read_sqlite_safe(old_file) if is_db else old_file.read_bytes()
+        external[new_file] = (data, mode)
 for stale in (legacy_desktop, legacy_startup, dest.parent / legacy_app_icon):
     if stale.exists() or stale.is_symlink():
         migration_removals.append(stale)
 
 # Put the complete release in place before publishing shortcuts and desktop entries.
 for output, payload in external.items():
-    if output.is_symlink():
+    if output.is_symlink() or output.parent.is_symlink():
         parser.error(f"Refusing to overwrite symlink {output}")
     data, mode = payload if isinstance(payload, tuple) else (payload, 0o644)
     transaction.add('file', output, encoded(data, mode))
@@ -276,7 +342,7 @@ try:
         cleanup_temp(dest)
         if transaction.pending.exists():
             parser.error('Interrupted update. Run ./setup --recover.')
-        if list(settings.get_strv(key)) != original_paths:
+        if settings is not None and list(settings.get_strv(key)) != original_paths:
             parser.error('Shortcut list changed during setup. Retry.')
         if not args.no_key:
             for location in original_paths:
@@ -285,12 +351,22 @@ try:
         release = stage(dest, assets, VERSION)
         # Python resolves the script symlink before adding its directory to sys.path.
         # Old processes keep their original release directory through the next upgrade.
-        activation = Transaction(dest, settings, shortcut, key, Gio.Settings.sync)
+        activation = Transaction(dest, settings, shortcut if settings is not None else None, key, Gio.Settings.sync)
         activation.add('file', dest / 'current', {'link': str(release)})
         switching_release = bool(activation.changes)
+        file_set = set(files)
         for name in ['launcher.py', *(f for f in files if f != 'launcher.py')]:
             link = dest / name
             activation.add('file', link, {'link': os.path.relpath(dest / 'current' / name, link.parent)})
+        # Prune stale module symlinks from earlier releases that pointed into current/.
+        for sub in ('gnopilot', 'icons'):
+            sub_dir = dest / sub
+            if sub_dir.is_dir() and not sub_dir.is_symlink():
+                for existing in sub_dir.rglob('*'):
+                    if existing.is_symlink():
+                        rel = str(existing.relative_to(dest))
+                        if rel not in file_set and 'current/' in os.readlink(existing):
+                            activation.add('file', existing, None)
         activation.changes.extend(transaction.changes)
         activation.commit(save_backup=switching_release or not activation.backup.exists())
         prune_releases(dest, [release, *activation.backup_targets()])

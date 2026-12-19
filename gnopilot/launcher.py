@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import os
+import sqlite3
 import sys
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--doctor"]:
@@ -17,6 +18,7 @@ from .answers import Visual, VISUAL_HINT, Answers, tool_text
 from .backend import Hermes
 from .interactive import CARD_HINT, LEGACY_HINT, CardHost
 from . import companion
+from .const import COMPACT_MIN_HEIGHT
 from .agents import PROVIDER_PREFIX
 from .appmode import AppMode, recenter_niri
 from .shortcuts import CAPTURES, action_tip, configured
@@ -31,6 +33,7 @@ from .spaces import (
     strip_space_hint,
     write_readme,
 )
+from .sidebar import Sidebar
 from .spaces_ui import SpacesUI
 
 CSS = """
@@ -54,6 +57,7 @@ CSS = """
 .composer scrollbar.vertical slider { min-height: 12px; }
 .agent-pill > button, .space-pill { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; }
 .agent-pill image { opacity: .55; }
+.agent-pill image.agent-icon, .agent-icon { opacity: 1; }
 .space-pill { box-shadow: inset 0 0 0 1px var(--border-color); margin-right: 2px; }
 .space-pill.set { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color); }
 .agent-popover > contents { padding: 6px 6px 4px 6px; }
@@ -178,9 +182,21 @@ CSS = """
 .app .permission { margin: 0 16px 12px 16px; }
 .side-heading { margin: 14px 6px 4px 6px; }
 /* Sidebar: libadwaita's 6px gutter (header buttons, row inset) with 12px headings */
-.chat-day { margin: 18px 12px 6px 12px; }
-.chats { padding-bottom: 18px; }
-.chat-row { padding-top: 8px; padding-bottom: 8px; }
+.filtering { color: var(--accent-color); }
+.chat-popover > contents { padding: 6px; }
+.chat-popover .chat-results { background: none; }
+/* Search dialog, after Builder's: a large frameless field over the results */
+.search-dialog-top { padding: 8px 12px 8px 16px; }
+.search-dialog-entry, .search-dialog-entry:focus-within { background: none; box-shadow: none; outline: none;
+                                                          min-height: 44px; font-size: 1.35em; }
+.search-dialog-entry > image:first-child { -gtk-icon-size: 22px; margin-right: 8px; }
+.search-dialog .chat-results { background: none; padding: 6px; }
+.chat-popover .check { color: var(--accent-color); }
+.popover-heading { margin: 6px 8px 4px 8px; }
+.more-row { min-height: 0; padding-top: 4px; padding-bottom: 4px; }
+.chat-day { margin: 12px 12px 4px 12px; }
+.chats { padding-bottom: 12px; }
+.chat-row { padding-top: 6px; padding-bottom: 6px; }
 .chat-count { padding: 8px 12px 12px 12px; }
 .context { padding: 4px 14px 18px 14px; }
 .context row { min-height: 48px; }
@@ -208,11 +224,15 @@ CSS = """
 }
 
 /* Spaces: Topics sidebar, breadcrumb, filing badge, and README layers */
-.topic-header { margin: 12px 6px 2px 6px; }
-.topic-header-btn { padding: 2px 6px; min-height: 28px; border-radius: 8px; }
-.topic-add { min-width: 26px; min-height: 26px; padding: 0; border-radius: 7px; opacity: 0.55; }
-.topic-add:hover, .topic-add:focus-visible { opacity: 1; }
-.topic-chat-row { padding-left: 16px; }
+.topic-section { margin: 14px 12px 2px 12px; }
+.topic-header { margin: 6px 6px 0 6px; }
+.topic-header-btn { padding: 0 6px; min-height: 32px; border-radius: 6px; font-weight: normal; }
+.topic-header .topic-name { font-weight: 600; }
+/* The + appears with the pointer or keyboard on its topic, so the list itself stays text. */
+.topic-add { min-width: 28px; min-height: 28px; padding: 0; border-radius: 6px; opacity: 0; }
+.topic-header:hover .topic-add, .topic-add:focus-visible { opacity: 0.7; }
+.topic-add:hover { opacity: 1; }
+.topic-chat-row { padding-left: 6px; }
 row.collapsed-anchor { min-height: 0; padding: 0; margin: 0; }
 .space-crumb button { min-height: 20px; min-width: 20px; padding: 0 6px; border-radius: 99px; }
 .space-crumb .crumb-main { border-radius: 99px 0 0 99px; padding-right: 4px; }
@@ -308,7 +328,7 @@ def strip_instructions(text):
     return head if found else text
 
 
-class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, SpacesUI):
+class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onboarding, SpacesUI):
     def __init__(self):
         super().__init__(application_id="io.github.Gnopilot", flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.initial_request = None
@@ -493,7 +513,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         if not getattr(self, "app_mode", False) and os.environ.get("NIRI_SOCKET"):
             def center():
                 if self.window and self.window.get_visible() and not getattr(self, "app_mode", False):
-                    recenter_niri(self.launcher_width, max(120, self.window.get_height()))
+                    recenter_niri(self.launcher_width, max(COMPACT_MIN_HEIGHT, self.window.get_height()))
                 return False
             GLib.idle_add(center)
             GLib.timeout_add(40, center)
@@ -549,8 +569,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         self.limit = min(480, int(screen_height * .5), max(160, self.compact_room - 180))
         self.resize_animation = None
         self.window = companion.LauncherWindow(application=self, title="Gnopilot",
-            default_width=width, resizable=False, hide_on_close=True,
-            width_request=width, height_request=120)
+            default_width=width, default_height=0, resizable=False, hide_on_close=True,
+            width_request=width, height_request=COMPACT_MIN_HEIGHT)
         self.window.connect("notify::is-active", self.focus_changed)
         self.window.connect("hide", self.hidden)
         self.was_active = False
@@ -789,12 +809,17 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         self.pending_selection = False
         self.voice_end(True)
         self.was_active = False
+        self._reapply_pin = bool(self.pinned and not getattr(self, "app_mode", False))
         if not self.busy and self.backend.is_unused_warm() and self._idle_warm_timer is None:
             self._idle_warm_timer = GLib.timeout_add_seconds(300, self._release_idle_warm)
 
     def focus_changed(self, window, *_):
         if window.is_active():
             self.was_active = True
+            if getattr(self, "_reapply_pin", False):
+                self._reapply_pin = False
+                if self.pinned and not getattr(self, "app_mode", False):
+                    self.bridge("Pin", GLib.Variant("(b)", (True,)), lambda *_: None, quiet=True)
             self.consume_selection()
         elif (self.was_active and not getattr(self, "raising", False) and not self.modal
               and not window.get_visible_dialog()
@@ -1091,6 +1116,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                 self.backend.warm()
             return
         self.expire_undo()
+        self.saved_draft = None
         self.generation += 1
         self.show_rows([])
         self.notice("")
@@ -1421,6 +1447,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
             self.announce_approval(call)
             self.inform("Agent needs your approval", self.window.pip_state)
         elif kind in ("done", "error"):
+            was_busy = self.busy
             if kind == "error" or value == "Stopped.":
                 self.failed = self.failed or not self.backend.unavailable
             self.answer_ready = kind == "done" and not self.failed and not self.window.get_visible()
@@ -1443,7 +1470,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                         self.add(Visual(display, rows))
                 else:
                     self.visual_bridge.cancel()
-            self.thread.remove(self.progress)
+            if getattr(self, "progress", None) is not None and self.progress.get_parent() is self.thread:
+                self.thread.remove(self.progress)
             if value:
                 self.thread.append(label(value, "failure" if kind == "error" else "dim-label", "arrive"))
             if kind == "error":
@@ -1454,7 +1482,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                                           "API Providers", lambda: self.preferences("providers"))
                     else:
                         self.offer_action(value or "Sign in to continue.", "Sign in", self.show_setup)
-            self.answer_actions()
+            if was_busy:
+                self.answer_actions()
             snap, self._space_snapshot = self._space_snapshot, None
             if kind == "done" and not value and snap is not None:
                 change = detect_space_change(self.scratch_dir(), snap, self.active_space)
@@ -1464,6 +1493,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                     info = get_space(self.scratch_dir(), change.space)
                     crumb = info.breadcrumb if info else change.space
                     if change.space != prev_space:
+                        if self.backend.session:
+                            try:
+                                self.index.set_space(self.backend.instance_id, self.backend.session, change.space)
+                            except (OSError, sqlite3.Error):
+                                pass
                         self.append_filed_pill(
                             f"Filed in <b>{GLib.markup_escape_text(crumb)}</b> · README.md updated",
                             icon_name="folder-symbolic",
@@ -1476,6 +1510,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                                 write_readme(self.scratch_dir(), ch.space, ch.previous_text)
                             elif ch.readme_path.exists():
                                 ch.readme_path.unlink(missing_ok=True)
+                            self.update_space_ui()
+                            if hasattr(self, "draw_chats"):
+                                self.draw_chats()
                             self.draw_context()
 
                         self.append_filed_pill(
@@ -1485,7 +1522,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                             on_undo=revert_readme,
                         )
             self.update_space_ui()
-            if kind == "error" and self.sent and not self.backend.outcome_unknown and not self.buffer.get_char_count() and not self.items:
+            if was_busy and kind == "error" and self.sent and not self.backend.outcome_unknown and not self.buffer.get_char_count() and not self.items:
                 self.reuse_prompt(False)
             self.changed()
             self.draw_context()
@@ -1501,12 +1538,16 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
             self.resize_thread()
             return
         ident, call = next(iter(self.approvals.items()))
+        always_only = self.backend.permission_scope(ident) == "always"
         head = Gtk.Box(spacing=10)
         # Pip already shows the attention mood in the composer, so the card uses the plain warning icon.
         head.append(Gtk.Image(icon_name="dialog-warning-symbolic", pixel_size=20, valign=CENTER,
                               css_classes=["warning-icon"]))
         titles = Gtk.Box(orientation=VERTICAL, valign=CENTER)
-        titles.append(Gtk.Label(label="Allow this action?", xalign=0, css_classes=["heading"]))
+        titles.append(Gtk.Label(
+            label="Allow this action permanently?" if always_only else "Allow this action?",
+            xalign=0, css_classes=["heading"],
+        ))
         name = call.get("title")
         if name:
             titles.append(Gtk.Label(label=name, xalign=0, ellipsize=Pango.EllipsizeMode.END,
@@ -1523,8 +1564,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                                               css_classes=["code", "flat"]))
         buttons = Gtk.Box(halign=END, spacing=8)
         # Never focus or default Allow: a user still typing must not approve with Space or Enter.
+        allow_text = "A_llow always" if always_only else "A_llow once"
+        allow_style = ["destructive-action"] if always_only else ["suggested-action"]
+        allow_tip = "Allow always (Alt+L)" if always_only else "Allow once (Alt+L)"
         for allow, text, style, tip in [(False, "_Deny", [], "Deny (Alt+D)"),
-                                        (True, "A_llow once", ["suggested-action"], "Allow once (Alt+L)")]:
+                                        (True, allow_text, allow_style, allow_tip)]:
             btn = Gtk.Button(label=text, use_underline=True, css_classes=style, tooltip_text=tip,
                              focus_on_click=False)
             btn.connect("clicked", self.decide, ident, allow)
@@ -1565,10 +1609,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
     def escape(self, focus):
         """Escape backs out one step at a time and never closes the app window."""
         if self.app_mode:
-            search = focus.get_ancestor(Gtk.SearchEntry) if focus else None
-            if search is self.chat_search and self.chat_search.get_text():
-                self.chat_search.set_text("")
-                return
             self.focus_editor()
             return
         if self.approvals and self.escape_timer is None:
