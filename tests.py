@@ -15,8 +15,10 @@ def fake():
     def emit(**message):
         print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
 
+    session = "test"
+
     def update(kind, **data):
-        emit(method="session/update", params=dict(sessionId="test",
+        emit(method="session/update", params=dict(sessionId=session,
              update=dict(sessionUpdate=kind, **data)))
 
     def chunk(text):
@@ -28,10 +30,12 @@ def fake():
         if method == "initialize":
             emit(id=ident, result=dict(protocolVersion=1))
         elif method == "session/new":
-            emit(id=ident, result=dict(sessionId="test", models=dict(currentModelId=sys.argv[2])))
+            session = "test"
+            emit(id=ident, result=dict(sessionId=session, models=dict(currentModelId=sys.argv[2])))
         elif method == "session/list":
-            emit(id=ident, result={"sessions": [{"sessionId": "test", "title": "Old chat"}]})
+            emit(id=ident, result={"sessions": [{"sessionId": "old", "title": "Old chat"}]})
         elif method == "session/load":
+            session = msg["params"]["sessionId"]
             update("user_message_chunk", content=dict(type="text", text="Question"))
             chunk("Old reply")
             emit(id=ident, result={})
@@ -56,7 +60,7 @@ def fake():
                 return
             update("tool_call", title="Check", toolCallId="1")
             emit(id="ask", method="session/request_permission", params=dict(
-                sessionId="test", toolCall=dict(title="Example"),
+                sessionId=session, toolCall=dict(title="Example"),
                 options=[dict(kind="allow_once", optionId="yes"), dict(kind="reject_once", optionId="no")]))
         elif method == "session/cancel":
             emit(id=prompt_id, result=dict(stopReason="cancelled"))
@@ -810,12 +814,16 @@ def gui():
             while app.window.is_maximized():
                 yield
             # Copilot on a minimized app window must remap it (Wayland ignores present() there).
+            # Mutter without a keyboard seat never activates any toplevel.
+            check_activation = "--seatless" not in sys.argv or app.window.is_active()
+            if not check_activation:
+                print("Seatless display: verify remap here and activation on real GNOME.")
             app.window.minimize()
             while app.window.is_active():
                 yield
             app.present_launcher()
             assert app.window.get_visible() and app.app_mode and app.window.get_content() is app.app_layout
-            while not app.window.is_active():
+            while not app.window.get_mapped() or (check_activation and not app.window.is_active()):
                 yield
             app.window.close()
             assert not app.app_mode and not app.window.get_visible()
