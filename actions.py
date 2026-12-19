@@ -46,27 +46,47 @@ def files(query, root=None):
     if not terms:
         return []
     results = []
+    skip = {'node_modules', '__pycache__', 'venv', 'target', 'build', 'dist'}
     start = time.monotonic()
     for folder, dirs, names in os.walk(root or Path.home()):
         if time.monotonic() - start > 2:
             break
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in
-                         ('node_modules', '__pycache__', 'venv', 'target', 'build'))
-        for name in dirs + names:
-            if name.startswith('.'):
-                continue
-            path = Path(folder) / name
-            if any(t in name.casefold() for t in terms) and all(
-                    t in str(path).casefold() for t in terms):
-                results.append(path)
-                if len(results) >= 30:
-                    return results
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in skip)
+        folder_cf = folder.casefold()
+        missing = [t for t in terms if t not in folder_cf]
+        for group in (dirs, names):
+            for name in group:
+                if name.startswith('.'):
+                    continue
+                name_cf = name.casefold()
+                if (all(t in name_cf for t in missing) if missing else any(t in name_cf for t in terms)):
+                    results.append(Path(folder) / name)
+                    if len(results) >= 30:
+                        return results
     return results
 
 
+def hermes_home():
+    if env := os.environ.get("HERMES_HOME"):
+        return Path(env).expanduser()
+    root = Path.home() / ".hermes"
+    active = root / "active_profile"
+    if active.is_file():
+        try:
+            profile = active.read_text().strip()
+        except OSError:
+            profile = ""
+        if profile and profile != "default" and re.fullmatch(r"[\w-]+", profile):
+            return root / "profiles" / profile
+    return root
+
+
 def skills():
-    home = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes"))
-    return sorted({p.parent.name for p in (home / "skills").rglob("SKILL.md")
+    home = hermes_home()
+    root = home / "skills"
+    if not root.is_dir():
+        return []
+    return sorted({p.parent.name for p in root.rglob("SKILL.md")
                    if not any(part.startswith('.') for part in p.relative_to(home).parts)})
 
 
@@ -89,8 +109,8 @@ def attachment(path):
 
 
 def transcribe(wav):
-    python = os.getenv("HERMES_WHISPER_PYTHON", str(
-        Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share")) / "hermes-launcher/voice/bin/python"))
+    data_home = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
+    python = os.getenv("HERMES_WHISPER_PYTHON") or str(data_home / "hermes-launcher/voice/bin/python")
     if Path(python).is_file():
         script = """from faster_whisper import WhisperModel
 import sys, wave

@@ -9,13 +9,19 @@ from itertools import groupby
 
 from gi.repository import Adw, Gtk, GLib, Pango, Gio
 
+from interactive import Card
+
 VERTICAL = Gtk.Orientation.VERTICAL
 CODE = '<span font_family="monospace" background="#808080" bgalpha="16%">'
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 INLINE = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+)\*\*")
+BULLET = re.compile(r"(?m)^([ \t]*)[-*+][ \t]+(?=\S)")
+NUMBERED = re.compile(r"(?m)^([ \t]*\d+[.)])[ \t]+")
+HEADING = re.compile(r"(?m)^(#{1,6})[ \t]+(.+)$")
 
 
 PENDING = object()
+CARD = object()
 
 
 def blocks(text, streaming=False):
@@ -34,14 +40,17 @@ def blocks(text, streaming=False):
             fence, info = match.groups()
             language = info.strip().split(maxsplit=1)[0] if info.strip() else ""
         elif match[1].startswith(fence) and not match[2].strip():
-            yield language, "\n".join(lines)
+            yield PENDING if streaming and language == "hermes-ui" else language, "\n".join(lines)
             lines = []
             fence = None
         else:
             lines.append(line)
     tail = "\n".join(lines)
     if fence:
-        yield PENDING if streaming and language == "hermes-html" else language, tail
+        if streaming and language in ("hermes-ui", "hermes-html"):
+            yield PENDING, tail
+        else:
+            yield "html" if language == "hermes-ui" else language, tail
     elif tail.strip("\n"):
         yield None, tail.strip("\n")
 
@@ -58,10 +67,10 @@ def prose_markup(text):
         return f'<span size="{size}" weight="bold">{match[2]}</span>'
 
     text = GLib.markup_escape_text(text)
-    text = re.sub(r"(?m)^([ \t]*)[-*+][ \t]+(?=\S)", r"\1•  ", text)
-    text = re.sub(r"(?m)^([ \t]*\d+[.)])[ \t]+", r"<b>\1</b>  ", text)
+    text = BULLET.sub(r"\1•  ", text)
+    text = NUMBERED.sub(r"<b>\1</b>  ", text)
     text = INLINE.sub(inline, text)
-    return re.sub(r"(?m)^(#{1,6})[ \t]+(.+)$", heading, text)
+    return HEADING.sub(heading, text)
 
 
 def markup(text):
@@ -229,27 +238,40 @@ def reply_files(parts):
 
 
 class AnswerView(Gtk.Box):
-    def __init__(self, text, notice):
+    def __init__(self, text, notice, host=None, replay=False):
+        self.host = host
         super().__init__(orientation=VERTICAL, spacing=9, css_classes=["arrive"] if not text else [])
         self.notice = notice
         self.files = {}
         self.parts = []
-        self.render(text)
+        self.render(text, replay=replay)
 
-    def render(self, text, streaming=False):
+    def render(self, text, streaming=False, completed=False, replay=False):
         # Replies grow by appending tokens. Preserve selections and copy feedback in earlier blocks.
         parts = list(blocks(text, streaming=streaming))
+        if self.host and (completed or replay) and not streaming:
+            candidates = [i for i, (lang, _) in enumerate(parts) if lang == "hermes-ui"]
+            if len(candidates) == 1:
+                index = candidates[0]
+                body = parts[index][1]
+                if self.host.eligible(body, replay):
+                    parts[index] = CARD, body
         for i, (lang, body) in enumerate(parts):
             if i < len(self.parts):
                 widget, old = self.parts[i]
                 if old == (lang, body):
                     continue
-                if lang == "hermes-html" or lang != old[0]:
+                if lang in ("hermes-html", CARD) or lang != old[0]:
                     while len(self.parts) > i:
                         self.remove(self.parts.pop()[0])
             if i == len(self.parts):
                 data = visual_data(body) if lang == "hermes-html" else None
-                if data:
+                if lang is CARD:
+                    source = CodeBlock()
+                    source.language.set_text("HTML")
+                    source.body.set_text(body)
+                    widget = Card(self.host, body, source)
+                elif data:
                     widget = Visual(*data)
                 elif lang in (None, PENDING):
                     widget = selectable("answer")
@@ -386,8 +408,8 @@ class ToolRun(Gtk.Box):
 
 
 class Answers:
-    def answer_view(self, text=""):
-        return AnswerView(text, self.notice)
+    def answer_view(self, text="", replay=False):
+        return AnswerView(text, self.notice, self.card_host, replay)
 
     def update_tool(self, call):
         ident = call["toolCallId"]

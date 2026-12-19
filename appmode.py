@@ -8,7 +8,7 @@ from pathlib import Path
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
-from answers import AnswerView
+from answers import AnswerView, export_file
 from desktop import chip_icon
 from palette import clear, ranked
 
@@ -37,19 +37,20 @@ def summary(block):
     return " ".join(text.split())[:120]
 
 
-def day(stamp):
+def day(stamp, today=None):
     try:
         date = datetime.date.fromisoformat(str(stamp)[:10])
     except ValueError:
         return "Earlier"
-    delta = (datetime.date.today() - date).days
+    today = today or datetime.date.today()
+    delta = (today - date).days
     if delta <= 0:
         return "Today"
     if delta == 1:
         return "Yesterday"
     if delta < 7:
         return date.strftime("%A")
-    return date.strftime("%-d %B %Y" if date.year != datetime.date.today().year else "%-d %B")
+    return date.strftime("%-d %B %Y" if date.year != today.year else "%-d %B")
 
 
 def header(title):
@@ -71,7 +72,7 @@ class AppMode:
         self.chat_search = Gtk.SearchEntry(placeholder_text="Search chats", margin_start=12, margin_end=12,
                                            margin_bottom=6)
         self.chat_search.connect("search-changed", lambda *_: self.draw_chats())
-        self.chat_search.connect("stop-search", lambda *_: self.editor.grab_focus())
+        self.chat_search.connect("stop-search", lambda *_: self.focus_editor())
         new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New chat (Ctrl+N)")
         new.connect("clicked", lambda *_: self.new_chat())
         bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Hermes"))
@@ -88,10 +89,15 @@ class AppMode:
         self.center_bar = Adw.HeaderBar(show_start_title_buttons=False, title_widget=self.app_title)
         self.panel_toggle = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic",
                                              tooltip_text="What’s in this chat")
-        collapse = Gtk.Button(icon_name="view-restore-symbolic", tooltip_text="Collapse to launcher (Ctrl+E)")
+        collapse = Gtk.Button(icon_name="focus-windows-symbolic", tooltip_text="Collapse to launcher (Ctrl+E)")
         collapse.connect("clicked", lambda *_: self.set_app_mode(False))
         self.center_bar.pack_end(self.panel_toggle)
         self.center_bar.pack_end(collapse)
+        self.fullscreen_button = Gtk.Button()
+        self.fullscreen_button.connect("clicked", self.toggle_fullscreen)
+        self.center_bar.pack_start(self.fullscreen_button)
+        self.window.connect("notify::fullscreened", self.sync_fullscreen)
+        self.sync_fullscreen()
         self.clamp = Adw.Clamp(maximum_size=COLUMN, tightening_threshold=560)
         center = Adw.ToolbarView(content=self.clamp)
         center.add_top_bar(self.center_bar)
@@ -114,6 +120,12 @@ class AppMode:
             not split.get_show_sidebar()))
         self.app_layout = Adw.OverlaySplitView(sidebar=sidebar, content=self.inner, collapsed=False,
                                                min_sidebar_width=240, max_sidebar_width=300)
+        chats_button = Gtk.ToggleButton(icon_name="sidebar-show-symbolic",
+                                         tooltip_text="Recent chats (Ctrl+H)")
+        self.center_bar.pack_start(chats_button)
+        self.app_layout.bind_property("collapsed", chats_button, "visible", GObject.BindingFlags.SYNC_CREATE)
+        self.app_layout.bind_property("show-sidebar", chats_button, "active",
+                                      GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
         # The panel keeps the user's choice when the window narrows; the chat list folds away.
         self.inner.set_pin_sidebar(True)
         # Narrow or tiled windows fold the side panes over the conversation instead of squeezing it.
@@ -127,14 +139,34 @@ class AppMode:
 
     # Switching
 
+    def toggle_fullscreen(self, *_):
+        if self.window.is_fullscreen():
+            self.window.unfullscreen()
+        else:
+            self.set_app_mode(True)
+            self.window.fullscreen()
+
+    def sync_fullscreen(self, *_):
+        active = self.window.is_fullscreen()
+        self.fullscreen_button.set_icon_name("view-restore-symbolic" if active else "view-fullscreen-symbolic")
+        self.fullscreen_button.set_tooltip_text("Leave fullscreen (F11)" if active else "Fullscreen (F11)")
+
+    def focus_chats(self):
+        self.app_layout.set_show_sidebar(True)
+        self.chat_search.grab_focus()
+
+    def focus_editor(self):
+        if self.app_layout.get_collapsed():
+            self.app_layout.set_show_sidebar(False)
+        self.editor.grab_focus()
+
     def set_app_mode(self, on):
         if on == self.app_mode or self.window is None:
             return
         if on and self.pinned:
             # Unpin while the launcher still has focus, so the extension accepts the request.
             self.pin_icon.set_active(False)
-        self.app_mode = self.expanded = on
-        self.expand.set_active(on)
+        self.app_mode = on
         if self.resize_animation:
             self.resize_animation.skip()
         self.window.set_content(None)
@@ -151,10 +183,11 @@ class AppMode:
             if self.get_window_setting("maximized", False):
                 self.window.maximize()
             self.history.set_max_content_height(self.room)
-            if self.sessions is None and not self.index.pending:
-                self.index.browse()
+            if self.sessions is None:
+                self.load_sessions()
         else:
             self.save_app_size()
+            self.window.unfullscreen()
             self.window.unmaximize()
             self.clamp.set_child(None)
             self.root.remove_css_class("app")
@@ -197,7 +230,7 @@ class AppMode:
 
     def save_app_size(self):
         maximized = self.window.is_maximized()
-        if not maximized and self.window.get_width() > self.launcher_width:
+        if not maximized and not self.window.is_fullscreen() and self.window.get_width() > self.launcher_width:
             self.config.set_integer("window", "width", self.window.get_width())
             self.config.set_integer("window", "height", self.window.get_height())
         self.config.set_boolean("window", "maximized", maximized)
@@ -220,9 +253,11 @@ class AppMode:
         query = self.chat_search.get_text().strip().casefold()
         sessions = ranked(self.sessions, query, lambda s: (s.get("title") or s["sessionId"],))
         self.chats_status.set_label("No matching chats." if self.sessions else "No conversations yet.")
+        today = datetime.date.today()
         for session in sessions[:80]:
             row = Gtk.ListBoxRow(tooltip_text=session.get("title") or "Untitled chat")
             row.session = session
+            row.day_label = day(session.get("updatedAt"), today)
             box = Gtk.Box(orientation=VERTICAL, spacing=2, margin_top=3, margin_bottom=3)
             box.append(Gtk.Label(label=session.get("title") or "Untitled chat", xalign=0,
                                  ellipsize=Pango.EllipsizeMode.END))
@@ -235,8 +270,8 @@ class AppMode:
                 self.chat_list.select_row(row)
 
     def chat_header(self, row, before):
-        label = day(row.session.get("updatedAt"))
-        if before is not None and day(before.session.get("updatedAt")) == label:
+        label = row.day_label
+        if before is not None and before.day_label == label:
             row.set_header(None)
         elif not isinstance(row.get_header(), Gtk.Label) or row.get_header().get_label() != label:
             row.set_header(header(label))
@@ -244,7 +279,7 @@ class AppMode:
     def open_chat(self, _, row):
         session = row.session
         if session["sessionId"] == self.backend.session:
-            self.editor.grab_focus()
+            self.focus_editor()
             return
         if self.busy or self.recording:
             self.notice("Finish the current request before switching chats.")
@@ -255,6 +290,7 @@ class AppMode:
             bound = self.buffer.get_iter_at_mark(self.buffer.get_selection_bound()).get_offset()
             self.saved_draft = (self.input(), self.buffer.props.cursor_position, bound)
         self.restore(session)
+        self.focus_editor()
 
     def new_chat(self):
         if self.busy:
@@ -262,10 +298,23 @@ class AppMode:
             return
         self.reset()
         self.chat_list.unselect_all()
+        self.focus_editor()
+
+    def touch_session(self):
+        session_id = self.backend.session
+        if self.sessions is not None and session_id:
+            for item in self.sessions:
+                if item.get("sessionId") == session_id:
+                    item["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    self.sessions.sort(key=lambda s: s.get("updatedAt") or "", reverse=True)
+                    self.draw_chats()
+                    return
+        self.sessions = None
+        self.refresh_chats()
 
     def refresh_chats(self):
-        if self.app_mode and not self.index.pending:
-            self.index.browse()
+        if self.app_mode and self.sessions is None:
+            self.load_sessions()
 
     # In this chat
 
@@ -312,6 +361,9 @@ class AppMode:
             self.context_box.append(rows)
 
     def open_mentioned(self, button, path):
+        if export_file(str(path)) != path:
+            self.notice(f"File moved or unavailable: {path.name}")
+            return
         try:
             Gio.AppInfo.launch_default_for_uri(path.as_uri(), button.get_display().get_app_launch_context())
         except GLib.Error as exc:

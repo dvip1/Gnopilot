@@ -1,0 +1,6 @@
+name: web-chain
+version: 1.0.0
+description: Tavily Basic search with Exa Lite fallback and monthly request limits.
+kind: backend
+provides_web_providers:
+  - web-chain

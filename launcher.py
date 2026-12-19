@@ -9,6 +9,7 @@ from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 
 from answers import VISUAL_HINT, Answers, markup, tool_text
 from backend import Hermes
+from interactive import CARD_HINT, LEGACY_HINT, CardHost
 import companion
 from appmode import AppMode
 from shortcuts import CAPTURES
@@ -204,10 +205,16 @@ def keycap(text):
 
 class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
     def __init__(self):
-        super().__init__(application_id="io.github.HermesLauncher")
+        super().__init__(application_id="io.github.HermesLauncher", flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.initial_request = None
         self.install_launch_options()
         self.frame = None
+        self._idle_warm_timer = None
+        self._answer_chunks = []
+        self._turn_chunks = []
+        self._replay_role = None
+        self._replay_chunks = []
+        self._button_state = None
         self.pending_selection = False
         self.screenshot_pending = False
         self.window = None
@@ -276,6 +283,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         if self.pending_selection:
             self.pending_selection = False
             self.selection()
+
+    def do_open(self, files, count, hint):
+        self.launch_request("show")
+        self.attach_files(files)
 
     def do_activate(self):
         if self.initial_request:
@@ -354,6 +365,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         if not self.window.get_visible():
             # GTK remembers a minimize across unmapping; clear it so the window maps normally.
             self.window.unminimize()
+        if self._idle_warm_timer is not None:
+            GLib.source_remove(self._idle_warm_timer)
+            self._idle_warm_timer = None
+        if not self.busy:
+            self.backend.warm()
         self.answer_ready = False
         if self.slumped and not self.oops_timer:
             self.slump(True)
@@ -361,6 +377,12 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.withdraw_notification('hermes-turn')
         self.window.present()
         self.editor.grab_focus()
+
+    def _release_idle_warm(self):
+        self._idle_warm_timer = None
+        if self.window and not self.window.get_visible() and self.backend.is_unused_warm():
+            self.backend.close()
+        return False
 
     def update_motion(self, *_):
         enabled = (self.get_setting("animate") and
@@ -402,7 +424,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.screen_width = min([m.width for m in sizes] or [width + 48])
         self.limit = min([480] + [int(m.height * .5) for m in sizes])
         self.room = min([1080] + [m.height for m in sizes]) - 96
-        self.expanded = False
         self.resize_animation = None
         self.window = companion.LauncherWindow(application=self, title="Hermes Launcher",
             default_width=width, resizable=False, hide_on_close=True,
@@ -451,6 +472,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.line = Gtk.Separator(css_classes=["divider"])
         root.append(self.line)
         self.init_palette(root)
+        self.card_host = CardHost(self)
         self.reveal.connect("notify::reveal-child", self.search_title)
         self.reveal.connect("notify::child-revealed", self.search_title)
         self.update_motion()
@@ -489,9 +511,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
                                          tooltip_text="Pin window (Ctrl+P)")
         self.pin_icon.connect("toggled", lambda button: self.set_pinned(button.get_active()))
         # Always beside the pin, in the start view and during a chat, so it is easy to find.
-        self.expand = Gtk.ToggleButton(icon_name="view-fullscreen-symbolic", valign=CENTER,
+        self.expand = Gtk.Button(icon_name="focus-windows-symbolic", valign=CENTER,
                                        tooltip_text="Open in a window (Ctrl+E)", css_classes=["flat", "circular"])
-        self.expand.connect("toggled", self.toggle_size)
+        self.expand.connect("clicked", lambda *_: self.set_app_mode(True))
         bar.append(self.expand)
         bar.append(self.pin_icon)
         bar.append(self.button)
@@ -565,30 +587,38 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.shortcuts.append(self.recent)
 
     def update_welcome(self, *_):
+        empty = not self.buffer.get_char_count()
         start = not (self.history.get_visible() or self.reveal.get_reveal_child()
                      or self.busy or self.recording or self.items)
-        self.shortcuts.get_parent().set_reveal_child(start)
-        self.starters.get_parent().set_reveal_child(start and not self.buffer.get_char_count())
-        self.slash.set_visible(not start and not self.buffer.get_char_count()
-                               and not self.busy and not self.history.get_visible())
-        if start:
-            self.root.add_css_class("starting")
-        else:
-            self.root.remove_css_class("starting")
+        shortcuts_rev = self.shortcuts.get_parent()
+        if shortcuts_rev.get_reveal_child() != start:
+            shortcuts_rev.set_reveal_child(start)
+        starters_rev = self.starters.get_parent()
+        show_starters = start and empty
+        if starters_rev.get_reveal_child() != show_starters:
+            starters_rev.set_reveal_child(show_starters)
+        show_slash = not start and empty and not self.busy and not self.history.get_visible()
+        if self.slash.get_visible() != show_slash:
+            self.slash.set_visible(show_slash)
+        if start != self.root.has_css_class("starting"):
+            (self.root.add_css_class if start else self.root.remove_css_class)("starting")
 
     def hidden(self, *_):
         if getattr(self, "raising", False):
             return
+        self.card_host.stop()
         self.root.remove_css_class("opening")
         self.pending_selection = False
         self.voice_end(True)
         self.was_active = False
+        if not self.busy and self.backend.is_unused_warm() and self._idle_warm_timer is None:
+            self._idle_warm_timer = GLib.timeout_add_seconds(300, self._release_idle_warm)
 
     def focus_changed(self, window, *_):
         if window.is_active():
             self.was_active = True
             self.consume_selection()
-        elif self.was_active and not self.modal:
+        elif self.was_active and not self.modal and not (self.card_host.active and self.card_host.active.dialog):
             self.voice_end(True)
             if not self.pinned and not self.app_mode and self.get_setting("dismiss"):
                 window.hide()
@@ -628,9 +658,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.follow = True
         self.resize_thread()
 
-    def toggle_size(self, button):
-        self.set_app_mode(button.get_active())
-
     def resize_thread(self):
         if getattr(self, "app_mode", False):
             # The app window's thread simply fills the space above the composer.
@@ -641,7 +668,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         extras = sum(widget.measure(VERTICAL, width).natural for widget in
                      (self.chips, self.note, self.suggestions) if widget.get_visible())
         available = self.room - extras
-        target = available - 170 if self.expanded else min(self.limit, available - 170)
+        target = min(self.limit, available - 170)
         if self.approvals or self.reveal.get_reveal_child():
             self.panel.set_max_content_height(max(80, min(270, available - 290)))
             target = min(self.limit // 2, available - 480)
@@ -664,6 +691,16 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.resize_animation.play()
 
     def reset(self):
+        self.card_host.stop()
+        if self.frame is not None:
+            GLib.source_remove(self.frame)
+            self.frame = None
+        self._answer_chunks.clear()
+        self._turn_chunks.clear()
+        self._replay_role = None
+        self._replay_chunks.clear()
+        self._button_state = None
+        # Reset only conversation state. The window owns its mode across session loads.
         self.saved_draft = None
         self.sent = ""
         self.sent_items = []
@@ -675,12 +712,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.chat_items = []
         self.jump.hide()
         self.history.hide()
-        self.expand.set_active(False)
         self.generation += 1
         self.busy = False
         self.voice_end(True)
         self.show_rows([])
-        self.backend.close()
+        self.backend.new_session()
         self.items.clear()
         self.draw_chips()
         self.last_answer = ""
@@ -705,19 +741,23 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.refresh()
         self.update_welcome()
         empty = self.buffer.get_char_count() == 0
-        self.hint.set_visible(empty)
-        self.button.set_sensitive(self.busy or not empty)
-        self.button.set_icon_name("media-playback-stop-symbolic" if self.busy else "go-up-symbolic")
-        self.button.set_tooltip_text("Stop (Ctrl+.)" if self.busy else "Send (Enter)")
-        if self.busy:
-            self.button.remove_css_class("suggested-action")
-            self.button.add_css_class("busy")
-        elif empty:
-            self.button.remove_css_class("suggested-action")
-            self.button.remove_css_class("busy")
-        else:
-            self.button.remove_css_class("busy")
-            self.button.add_css_class("suggested-action")
+        if self.hint.get_visible() != empty:
+            self.hint.set_visible(empty)
+        state = (self.busy, empty, self.reveal.get_reveal_child())
+        if state != self._button_state:
+            self._button_state = state
+            self.button.set_sensitive(self.busy or not empty)
+            self.button.set_icon_name("media-playback-stop-symbolic" if self.busy else "go-up-symbolic")
+            self.button.set_tooltip_text("Stop (Ctrl+.)" if self.busy else "Send (Enter)")
+            if self.busy:
+                self.button.remove_css_class("suggested-action")
+                self.button.add_css_class("busy")
+            elif empty:
+                self.button.remove_css_class("suggested-action")
+                self.button.remove_css_class("busy")
+            else:
+                self.button.remove_css_class("busy")
+                self.button.add_css_class("suggested-action")
 
         self.palette_button()
         self.update_suggestions()
@@ -777,16 +817,19 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         if not text:
             return
         self.generation += 1
-        self.sessions = None
-        self.index.close()
+        if not self.backend.used:
+            self.sessions = None
+            self.index.close()
         self.show_rows([])
         self.notice("")
         self.last_answer = ""
+        self._answer_chunks.clear()
+        self._turn_chunks.clear()
         self.follow = True
         self.busy = True
         if self.latest_actions:
             self.latest_actions.hide()
-        if not self.backend.session:
+        if not self.backend.used:
             self.set_title(text)
         self.sent = text
         self.response = None
@@ -805,6 +848,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         prompt = text
         if not text.startswith("/") and self.get_setting("visuals"):
             prompt += VISUAL_HINT
+            if self.card_host.advertised():
+                prompt += CARD_HINT
         self.backend.submit(prompt, [item for _, item in self.sent_items])
 
     def bubble(self, text, names=()):
@@ -845,8 +890,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             confirm.set_close_response("cancel")
             confirm.connect("response", lambda _, response: self.reuse_prompt(True, True)
                             if response == "retry" else None)
-            self.modal = True
-            confirm.connect("closed", self.dialog_closed)
+            self.open_modal(confirm)
+            confirm.connect("closed", lambda *_: self.dialog_closed(confirm))
             confirm.present(self.window)
             return
         self.items = self.sent_items[:]
@@ -882,7 +927,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         content.append(caption)
         copy.set_child(content)
 
+        timer = [None]
+
         def restore():
+            timer[0] = None
             icon.set_from_icon_name("edit-copy-symbolic")
             caption.set_label("Copy")
             copy.remove_css_class("done")
@@ -893,7 +941,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             icon.set_from_icon_name("object-select-symbolic")
             caption.set_label("Copied")
             copy.add_css_class("done")
-            GLib.timeout_add(1400, restore)
+            if timer[0] is not None:
+                GLib.source_remove(timer[0])
+            timer[0] = GLib.timeout_add(1400, restore)
             self.editor.grab_focus()
         copy.connect("clicked", copied)
         return copy
@@ -901,43 +951,77 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
     def add(self, child):
         self.thread.insert_child_after(child, self.progress.get_prev_sibling())
 
+    def _flush_answer(self):
+        if self._answer_chunks:
+            self.answer += "".join(self._answer_chunks)
+            self._answer_chunks.clear()
+        if self._turn_chunks:
+            self.last_answer += "".join(self._turn_chunks)
+            self._turn_chunks.clear()
+
+    def _flush_replay(self):
+        if self._replay_role is None:
+            return
+        role, text = self._replay_role, "".join(self._replay_chunks)
+        self._replay_role = None
+        self._replay_chunks.clear()
+        if not text:
+            return
+        if role == "user_message_chunk":
+            message = self.bubble(text.removesuffix(CARD_HINT).removesuffix(LEGACY_HINT).removesuffix(VISUAL_HINT))
+        else:
+            message = self.answer_view(text, replay=True)
+            self.last_answer = text
+        self.add(message)
+
     def render_answer(self):
         self.frame = None
+        self._flush_answer()
         if self.response is not None:
             self.response.render(self.answer, streaming=True)
         return False
 
     def event(self, kind, value):
-        if kind != "text" and self.frame is not None:
-            GLib.source_remove(self.frame)
-            self.render_answer()
+        if kind != "replay" and self._replay_role is not None:
+            self._flush_replay()
+        if kind != "text":
+            if self.frame is not None:
+                GLib.source_remove(self.frame)
+                self.render_answer()
+            else:
+                self._flush_answer()
         if kind in ("tool", "done", "error") and self.response is not None:
-            self.response.render(self.answer)
+            self.response.render(self.answer, completed=(kind == "done" and not value
+                and self.backend.turn_complete and self.card_host.advertised()))
         if kind == "replay":
             role, text = value
-            if role == "user_message_chunk":
-                message = self.bubble(text.removesuffix(VISUAL_HINT))
-            else:
-                message = self.answer_view(text)
-                self.last_answer = text
-            self.add(message)
+            if role != self._replay_role:
+                self._flush_replay()
+                self._replay_role = role
+            if text:
+                self._replay_chunks.append(text)
         elif kind == "offline":
             self.update_pip()
             self.thread.append(label(value, "dim-label", "arrive"))
             self.hint.set_label("Start a new conversation…")
         elif kind == "ready":
-            self.status.set_label(random.choice(WORKING))
+            if self.busy:
+                self.status.set_label(random.choice(WORKING))
             self.hint.set_tooltip_text(value)
         elif kind == "text" and value:
             if self.response is None:
                 self.response = self.answer_view()
                 self.answer = ""
+                self._answer_chunks.clear()
                 self.add(self.response)
-            self.answer += value
-            self.last_answer += value
+            self._answer_chunks.append(value)
+            self._turn_chunks.append(value)
             if self.frame is None:
-                self.frame = GLib.timeout_add(40, self.render_answer)
-            self.status.set_label("Writing…")
+                size = len(self.answer)
+                delay = 40 if size < 3000 else (80 if size < 12000 else 120)
+                self.frame = GLib.timeout_add(delay, self.render_answer)
+            if self.status.get_label() != "Writing…":
+                self.status.set_label("Writing…")
         elif kind == "tool":
             if value.get("status") == "failed":
                 self.failed = True
@@ -962,7 +1046,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
                 title = "Hermes stopped" if value == "Stopped." else "A Hermes tool failed"
             self.inform(title, "oops" if self.failed else "asleep" if kind == "error" else "done")
             self.thread.remove(self.progress)
-            self.sessions = None
             if value:
                 self.thread.append(label(value, "failure" if kind == "error" else "dim-label", "arrive"))
             if kind == "error":
@@ -972,7 +1055,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
                 self.reuse_prompt(False)
             self.changed()
             self.draw_context()
-            self.refresh_chats()
+            self.touch_session()
 
     def show_permission(self):
         self.update_pip()
@@ -1016,8 +1099,14 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.editor.grab_focus()
 
     def do_shutdown(self):
+        if self._idle_warm_timer is not None:
+            GLib.source_remove(self._idle_warm_timer)
+            self._idle_warm_timer = None
         if self.window:
-            self.voice_end(True)
+            self.card_host.stop()
+            self.voice_end(True, sync=True)
+            if self.app_mode:
+                self.save_app_size()
             self.index.close()
         self.backend.close()
         Adw.Application.do_shutdown(self)

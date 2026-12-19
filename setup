@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Install into the current user's desktop. Never replace another shortcut."""
 import argparse
+from hashlib import sha256
 import subprocess
 import shutil
 from pathlib import Path
@@ -17,6 +18,7 @@ parser.add_argument("--autostart", action="store_true")
 parser.add_argument("--key", help="GTK accelerator, e.g. '<Super>space'")
 parser.add_argument("--no-key", action="store_true")
 parser.add_argument("--extension", action="store_true", help="Install the optional GNOME 51 integration")
+parser.add_argument("--interactive", action="store_true", help="Install the optional generative-ui skill")
 parser.add_argument("--voice", action="store_true", help="Install faster-whisper and cache the English base model")
 args = parser.parse_args()
 source = Path(__file__).resolve().parent
@@ -33,12 +35,12 @@ def shortcut(location):
 
 
 entry = shortcut(path)
-files = ["companion.py", "launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py", "answers.py", "appmode.py"]
+files = ["companion.py", "launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py", "answers.py", "appmode.py", "interactive.py", "card_web.py", "studio.css", "studio.js"]
 files.extend(icon.relative_to(source) for icon in (source / "icons").rglob("*.svg"))
 app_icon = Path("icons/hicolor/scalable/apps/io.github.HermesLauncher.svg")
 uuid = "hermes-launcher@local"
 extension = dest.parent / "gnome-shell/extensions" / uuid
-extension_files = ["extension.js", "metadata.json"]
+extension_files = ["extension.js", "metadata.json", "pip-symbolic.svg"]
 if args.uninstall:
     owned = [path] + [capture_path(name) for name, _, _ in CAPTURES]
     settings.set_strv(key, [p for p in paths if p not in owned])
@@ -56,6 +58,33 @@ if args.uninstall:
             (extension / name).unlink(missing_ok=True)
     print("Launcher removed. Hermes settings and history are unchanged.")
     raise SystemExit
+
+if args.interactive:
+    gi.require_version("Adw", "1")
+    from interactive import skill_file
+    target = skill_file()
+    # Upgrade only known, unmodified launcher files. Check every file before writing.
+    directory = source / "skills/generative-ui"
+    marker = target.parent / ".launcher-checksums"
+    previous = {"SKILL.md": "6dba89cea763fd1f46712aec0b3bde8d1d9848f7f8a71a0e9ab1fce0730550a2"}
+    if marker.is_file():
+        for line in marker.read_text().splitlines():
+            digest, _, name = line.partition(" ")
+            previous[name] = digest
+    assets = {str(f.relative_to(directory)): f.read_bytes() for f in directory.rglob("*.md")}
+    for name, data in assets.items():
+        asset_path = target.parent / name
+        if asset_path.is_symlink() or (asset_path.exists() and asset_path.read_bytes() != data and
+                                       sha256(asset_path.read_bytes()).hexdigest() != previous.get(name)):
+            parser.error(f"Existing skill differs. Preserving {asset_path}")
+    if marker.is_symlink():
+        parser.error(f"Cannot update symlink {marker}")
+    for name, data in assets.items():
+        asset_path = target.parent / name
+        asset_path.parent.mkdir(parents=True, exist_ok=True)
+        asset_path.write_bytes(data)
+    marker.write_text("".join(f"{sha256(data).hexdigest()} {name}\n" for name, data in assets.items()))
+    print("Interactive skill:", target)
 
 if not args.no_key:
     binding = args.key or entry.get_string("binding")
@@ -90,7 +119,7 @@ Terminal=false
 Categories=Utility;
 Exec={command}
 """
-desktop.write_text(content)
+desktop.write_text(content.rstrip() + " %U\n")
 if args.autostart:
     startup.parent.mkdir(parents=True, exist_ok=True)
     startup.write_text(content.rstrip() + " --background\n")

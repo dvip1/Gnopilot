@@ -4,7 +4,7 @@ A compact GTK4 and Libadwaita prompt for GNOME 51. It runs `hermes acp` in your 
 
 ## Upgrade
 
-Open the old launcher and press **Ctrl+Q** to exit it. Pressing Escape only hides it. For an existing installation, run `./setup` in this directory and press Copilot. This updates the app and its keyboard shortcuts. It preserves autostart, the Shell extension, and the voice environment. To update the optional extension for steadier window positioning during search, use `./setup --extension` and sign out and back in.
+Open the old launcher and press **Ctrl+Q** to exit it. Pressing Escape only hides it. For an existing installation, run `./setup` in this directory and press Copilot. This updates the app and its keyboard shortcuts. It preserves autostart, the Shell extension, and the voice environment. To update the optional extension for the top-bar icon and window positioning, use `./setup --extension` and sign out and back in.
 
 If the shortcut stopped responding after an upgrade, run `./setup && ./launcher.py --show` here. This shows the running window without toggling it off. Save any draft and let active tasks finish. Press **Ctrl+Q** in the launcher and then tap **Copilot** to start the updated version. Reinstalling files alone leaves the old process in memory.
 
@@ -37,6 +37,10 @@ The installer adds the two capture shortcuts when the toggle uses the Shift+Supe
 
 ## Everyday use
 
+**Fullscreen** works from either the launcher or the app window. Press **F11** to enter fullscreen. Switch chats with **Ctrl+H** or start a new one with **Ctrl+N** without changing the window mode. Press **F11** again to return to the window, or **Ctrl+E** to collapse to the launcher.
+
+**Top bar** shows Pip when the GNOME extension is enabled. Click Pip to bring Hermes forward. To attach files, hold them over Pip briefly, then move into the Hermes window and release. Keep holding until you reach the window. Releasing on the top bar cancels the drag. You can also open files with `./launcher.py "/path/to/file"`. Files join your draft and wait for you to press Enter.
+
 When a reply mentions an existing local document or media file, click **Open** below the reply to use its default desktop app. The folder icon opens its containing directory. Paths with spaces work inside backticks or Markdown links. Files open only when clicked.
 
 Choose a starter to fill the editor, edit the draft and press Enter. Click the pin beside Send or press Ctrl+P to keep Hermes open while you work elsewhere. Drag the small handle at the top to move the window. The optional Shell extension keeps pinned windows above other apps and skips recentering them.
@@ -44,6 +48,14 @@ Choose a starter to fill the editor, edit the draft and press Enter. Click the p
 **Visual replies** are enabled by default. Try “Compare 3, 6 and 9 hours in a bar chart.” The launcher appends formatting guidance to ordinary prompts. Hermes may store that guidance in session history and other clients may show it. Turn off **Request visual replies** in Preferences to stop adding it. Slash commands pass through unchanged.
 
 The launcher renders fenced `hermes-html` blocks as native GTK tables, bar charts or numbered steps. It accepts a single plain table with a header row, a two-column table with `data-view="bars"` and nonnegative values, or an ordered list. Use plain text in cells and items. The renderer allows up to 20 rows and 6 columns. It never runs JavaScript or fetches resources. Unsupported blocks appear as source code. Use the copy button on a visual for plain text.
+
+**Interactive illustrations** are optional. Install with `./setup --interactive`, then quit the running launcher with Ctrl+Q and reopen it. The installer adds [generative-ui](skills/generative-ui/SKILL.md) to the current Hermes profile and updates previously installed launcher files only if their contents are unchanged. Local skill edits are preserved. This requires Linux, WebKitGTK 6.0 with PyGObject bindings, bubblewrap and a working WebKit process sandbox. The launcher checks support in a temporary process when starting up. To keep native visual replies alone, turn off **Allow interactive illustrations** in Preferences.
+
+Ask “Explain bubble sort with an interactive illustration and editable numbers” or “Show how frequency changes a sine wave with a slider.” Click **Run** to start the generated HTML and JavaScript locally. Use **Expand** for a larger view, **Restart** to reset or **View source** to inspect and copy the document. Running another illustration, hiding the launcher or switching chats discards the current interactive state. Avoid entering private information into model-generated forms.
+
+For [merge sort](docs/merge-sort.png), follow the colored branches down to individual values, then watch the [two sorted lists merge](docs/merge-step.png) into a separate output row. Merge and bubble sort use built-in players. Edit the input, scrub to a step or change playback speed. Other illustrations such as the [sine wave](docs/sine-wave.png) can use custom SVG, Canvas and HTML. The shared styles and player are supplied by the launcher, so copied source that refers to them needs [studio.js](studio.js) and [studio.css](studio.css) to work elsewhere. Old saved replies retain their original layout. Ask again for a fresh illustration.
+
+The launcher accepts one closed `hermes-ui` document up to 128 KiB after a successful reply. It uses an ephemeral WebKit session, a sandboxed frame, restrictive content policy and no Hermes tool bridge. It keeps a completion marker keyed by the session and document digest under `$XDG_STATE_HOME/hermes-launcher/completed-cards` (normally `~/.local/state/hermes-launcher/completed-cards`). Reopened cards require that marker and another click. Source stays in Hermes history. Incomplete, unsupported or unverified replies remain readable as code. Uninstalling the launcher leaves the skill, markers and Hermes history in place.
 
 Pip is the small winged character beside the prompt. Pip stays still while you draft, reacts to microphone volume during dictation, and briefly holds a card when you attach a selection, clipboard text or screenshot. A fluttering wing means Hermes is working. An exclamation mark means a permission request is waiting. A lowered wing with a cross indicates a failed tool, failed turn or stopped request. A sleeping Pip means Hermes is unavailable. When a reply finishes in the background, the notification uses a check mark and reopening the launcher clears it.
 
@@ -71,6 +83,7 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 | Alt+V, `/clipboard` | Attach copied text |
 | Alt+W, `/window` | Attach the previous app and window title with the extension |
 | Hold Ctrl+Space | Dictate into the draft. Watch the microphone level as you speak. Release to transcribe or press Escape to discard. Review before sending. |
+| F11 | Enter or leave fullscreen |
 | Ctrl+E | Open the app window, or collapse it back to the launcher |
 | Ctrl+P | Keep the launcher visible on focus loss. The extension also keeps it above other windows. |
 | Ctrl+, | Preferences for appearance, motion, dismissal, notifications and shortcut settings |

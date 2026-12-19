@@ -1,7 +1,7 @@
 {
   "uuid": "hermes-launcher@local",
   "name": "Hermes Launcher",
-  "description": "Pin Hermes, share the previous app title and paste a confirmed answer into the previous window.",
+  "description": "Open Hermes from the top bar, hover while dragging files to reveal the client, pin Hermes, share the previous app title and paste a confirmed answer into the previous window.",
   "shell-version": ["51"],
-  "version": 1
+  "version": 2
 }

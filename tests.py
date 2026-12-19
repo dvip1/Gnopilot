@@ -2,7 +2,7 @@
 """Run headless checks, or pass --gui for a real GTK smoke test."""
 import json
 import tempfile
-from actions import calculate, files, attachment
+from actions import calculate, files, attachment, skills, hermes_home
 import sys
 import unittest
 from unittest.mock import Mock
@@ -70,7 +70,8 @@ if __name__ == "__main__" and sys.argv[1:2] == ["fake"]:
     sys.exit()
 
 from launcher import companion, Launcher, Hermes, GLib, Gtk, CSS, markup, tool_text, Pango, Gdk, Gio
-from answers import reply_files, blocks, visual_data, Visual, CodeBlock
+from answers import reply_files, blocks, visual_data, Visual, CodeBlock, PENDING
+from interactive import document_title, CardHost
 from desktop import recording_level
 from palette import ranked
 from shortcuts import LOCAL, KEYS, local_action, capture_label
@@ -199,7 +200,8 @@ class Shortcuts(unittest.TestCase):
         # A fresh process keeps all GNOME settings and install files isolated.
         with tempfile.TemporaryDirectory() as home:
             env = dict(os.environ, HOME=home, XDG_DATA_HOME=home + "/share",
-                       XDG_CONFIG_HOME=home + "/config", GSETTINGS_BACKEND="memory")
+                       XDG_CONFIG_HOME=home + "/config", GSETTINGS_BACKEND="memory",
+                       DBUS_SESSION_BUS_ADDRESS="unix:path=" + home + "/no-session")
             result = subprocess.run([sys.executable, "-c", INSTALL_CHECK],
                                     cwd=Path(__file__).parent, env=env,
                                     text=True, capture_output=True)
@@ -217,10 +219,14 @@ def read(path):
 other = '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/'
 settings.set_strv(KEY,[other])
 read(other).set_string('binding','<Alt>space')
-sys.argv = ['setup', '--key', '<Shift><Super>F23']
+sys.argv = ['setup', '--key', '<Shift><Super>F23', '--extension', '--autostart', '--interactive']
 runpy.run_path('setup')
 installed = runpy.run_path('setup')
 dest = installed['dest']
+assert (dest.parent.parent / '.hermes/skills/generative-ui/SKILL.md').is_file()
+assert installed['desktop'].read_text().endswith(' %U'+chr(10))
+assert '%U' not in installed['startup'].read_text()
+assert (installed['extension'] / 'pip-symbolic.svg').is_file()
 icon = dest.parent / installed['app_icon']
 assert icon.is_file() and (dest / 'companion.py').is_file()
 assert (dest / 'icons/hicolor/scalable/status/hermes-pip-working-symbolic.svg').is_file()
@@ -289,6 +295,7 @@ class Tests(unittest.TestCase):
 
     def test_cancel(self):
         self.assertEqual(self.turn("stop")[-1], ("done", "Stopped."))
+        self.assertFalse(self.client.turn_complete)
 
     def test_hermes_default_model(self):
         events = self.turn("hello")
@@ -382,6 +389,34 @@ class Tests(unittest.TestCase):
         self.assertIsNone(visual_data(table.replace(">2<", ">NaN<")))
         self.assertEqual(visual_data(table.replace(' data-view="bars"', ''))[0], "table")
 
+    def test_card_closure(self):
+        for fence in ("~~~~", "````"):
+            body = "<html>\n```\n~~~\n</html>"
+            partial = fence + "hermes-ui\n" + body + "\n" + fence[:-1]
+            self.assertIs(list(blocks(partial, streaming=True))[0][0], PENDING)
+            self.assertEqual(list(blocks(partial))[0][0], "html")
+            self.assertIs(list(blocks(partial + fence[0], streaming=True))[0][0], PENDING)
+            self.assertEqual(list(blocks(partial + fence[0])), [("hermes-ui", body)])
+        self.assertEqual(document_title("<html><title>A &amp; B</title></html>"), "A & B")
+        for body in ("<html>", "<html>\x00</html>", "<html>" + "a" * 131072 + "</html>"):
+            self.assertIsNone(document_title(body))
+
+    def test_card_replay(self):
+        host = CardHost.__new__(CardHost)
+        host.app = Mock(backend=self.client)
+        self.client.session = self.client.loading = "test"
+        with tempfile.TemporaryDirectory() as folder:
+            host.receipts = Path(folder)
+            body = "<html>Example</html>"
+            self.assertFalse(host.eligible(body, True))
+            self.assertTrue(host.eligible(body, False))
+            self.assertTrue(host.eligible(body, True))
+            self.assertFalse(host.eligible(body.replace("Example", "Other"), True))
+            self.client.loading = "other"
+            self.assertFalse(host.eligible(body, True))
+            host.app.get_setting.return_value = False
+            self.assertFalse(host.eligible(body, False))
+
     def test_streaming_markdown(self):
         text = "# Example\n- One\n```py\na < b\n"
         self.assertEqual(list(blocks(text)), [(None, "# Example\n- One"), ("py", "a < b\n")])
@@ -398,6 +433,149 @@ class Tests(unittest.TestCase):
                 audio.setparams((1, 2, 16000, 0, "NONE", ""))
                 audio.writeframes(b"\x00\x20" * 1600)
             self.assertAlmostEqual(recording_level(path), 0.5)
+            # Odd-length partial write must stay 2-byte aligned instead of byte-swapping samples.
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 2, 16000, 0, "NONE", ""))
+                audio.writeframes(b"\x00\x01" * 2000)
+            with open(path, "ab") as raw:
+                raw.write(b"\x00")
+            self.assertLess(recording_level(path), 0.15)
+
+    def test_skills_profile(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as home:
+            base = Path(home) / ".hermes"
+            (base / "profiles/work/skills/demo").mkdir(parents=True)
+            (base / "profiles/work/skills/demo/SKILL.md").write_text("demo")
+            (base / "active_profile").write_text("work\n")
+            with patch.dict(os.environ, {"HOME": home, "HERMES_HOME": ""}, clear=False):
+                self.assertEqual(hermes_home(), base / "profiles/work")
+                self.assertEqual(skills(), ["demo"])
+
+    def test_modal_refcount(self):
+        from desktop import Desktop
+        class Dummy(Desktop):
+            def __init__(self):
+                self._modals = set()
+                self.editor = Mock()
+        d = Dummy()
+        a, b = object(), object()
+        d.open_modal(a)
+        d.open_modal(b)
+        d.dialog_closed(a)
+        self.assertTrue(d.modal)
+        d.editor.grab_focus.assert_not_called()
+        d.dialog_closed(b)
+        self.assertFalse(d.modal)
+        d.editor.grab_focus.assert_called_once()
+
+    def test_open_mentioned_revalidates(self):
+        from unittest.mock import patch
+        from appmode import AppMode
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp).resolve() / "report.pdf"
+            path.touch()
+            path.chmod(0o755)
+            app = Mock()
+            with patch.object(Gio.AppInfo, "launch_default_for_uri") as launch:
+                AppMode.open_mentioned(app, Mock(), path)
+                launch.assert_not_called()
+                app.notice.assert_called_once()
+
+    def test_backend_malformed_updates(self):
+        events = []
+        client = Hermes(lambda k, v: events.append((k, v)))
+        proc = Mock(pid=-1)
+        client.process = proc
+        client.session = "s1"
+        client.pending = "session/prompt"
+        client.serial = 7
+        client.receive(proc, {"method": "session/update", "params": {
+            "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": None}}})
+        self.assertEqual(events, [("text", "")])
+        client.receive(proc, {"id": 7, "error": {"code": -1}})
+        self.assertEqual(events[-1], ("error", "Hermes error."))
+
+    def test_replay_coalescing(self):
+        app = Mock()
+        app._replay_role = None
+        app._replay_chunks = []
+        app._answer_chunks = []
+        app._turn_chunks = []
+        app.frame = None
+        app.response = None
+        app.bubble.side_effect = lambda text: ("user", text)
+        app.answer_view.side_effect = lambda text, replay=False: ("agent", text, replay)
+        app._flush_answer = lambda: None
+        app._flush_replay = lambda: Launcher._flush_replay(app)
+        Launcher.event(app, "replay", ("user_message_chunk", "Hel"))
+        Launcher.event(app, "replay", ("user_message_chunk", "lo"))
+        Launcher.event(app, "replay", ("user_message_chunk", ""))
+        Launcher.event(app, "replay", ("agent_message_chunk", "Wor"))
+        Launcher.event(app, "replay", ("agent_message_chunk", "ld"))
+        app._flush_replay()
+        self.assertEqual([c.args[0] for c in app.add.call_args_list],
+                         [("user", "Hello"), ("agent", "World", True)])
+        self.assertEqual(app.last_answer, "World")
+
+    def test_warm_and_reuse_process(self):
+        # 1. Pre-warm creates a ready session before any prompt is submitted.
+        self.events.clear()
+        self.client.warm()
+        timer = GLib.timeout_add_seconds(4, self.loop.quit)
+        def stop_on_ready(kind, data):
+            self.events.append((kind, data))
+            if kind == "ready":
+                self.loop.quit()
+        old_event = self.client.event
+        self.client.event = stop_on_ready
+        self.loop.run()
+        GLib.source_remove(timer)
+        self.client.event = old_event
+        self.assertEqual(self.client.session, "test")
+        self.assertTrue(self.client.is_unused_warm())
+        pid = self.client.process.pid
+
+        # 2. list_sessions reuses the warm process without closing it.
+        listed = []
+        def got_list(kind, data):
+            listed.append((kind, data))
+            self.loop.quit()
+        self.assertTrue(self.client.list_sessions(got_list))
+        timer = GLib.timeout_add_seconds(4, self.loop.quit)
+        self.loop.run()
+        GLib.source_remove(timer)
+        self.assertEqual(listed[0][0], "sessions")
+        self.assertEqual(self.client.process.pid, pid)
+
+        # 3. Submitting uses the pre-warmed session directly (same PID, no second ready).
+        events = self.turn("hello", allow=True)
+        self.assertEqual(self.client.process.pid, pid)
+        self.assertNotIn("ready", dict(events))
+        self.assertFalse(self.client.is_unused_warm())
+
+        # 4. new_session reuses the same warm PID instead of respawning.
+        self.client.new_session()
+        self.assertEqual(self.client.process.pid, pid)
+        # 5. Submitting while new_session is warming attaches to the in-flight request.
+        events = self.turn("hello", allow=False)
+        self.assertEqual(self.client.process.pid, pid)
+        self.assertEqual(events[-2:], [("text", "no"), ("done", "")])
+
+        # 6. browse(session) reuses the same warm PID.
+        self.prompt = "history"
+        self.events.clear()
+        self.client.browse("test")
+        self.wait()
+        self.assertEqual(self.client.process.pid, pid)
+        self.assertIn(("replay", ("agent_message_chunk", "Old reply")), self.events)
+
+    def test_warm_failure_is_silent(self):
+        events = []
+        client = Hermes(lambda k, v: events.append((k, v)), ["/nonexistent/hermes"])
+        client.warm()
+        self.assertEqual(events, [])
+        self.assertTrue(client.unavailable)
 
     def test_render(self):
         errors = []
@@ -442,6 +620,16 @@ def gui():
             with tempfile.TemporaryDirectory() as temp:
                 path = Path(temp).resolve() / "Comparison sheet.xlsx"
                 path.touch()
+                file = Gio.File.new_for_path(str(path))
+                app.fill("Review these")
+                app.open([file], "")
+                assert app.input() == "Review these" and not app.busy
+                assert len(app.items) == 1 and app.items[0][0] == path.name
+                assert not app.drop_files(None, Gdk.FileList.new_from_list([file]), 0, 0)
+                assert len(app.items) == 1
+                app.remove_item(None, app.items[0])
+                app.fill("")
+                app.notice("")
                 reply = f"Saved to `{path}`."
                 view = app.answer_view()
                 view.render(reply, streaming=True)
@@ -570,7 +758,7 @@ def gui():
             app.reuse_prompt(True)
             assert not app.busy and app.input() == "Unsent follow-up"
             app.thread.append(app.answer_view("Long reply\n" * 90))
-            app.expand.set_active(True)
+            app.expand.emit("clicked")
             while app.adj.get_upper() <= app.adj.get_page_size() or app.adj.get_value() < 24:
                 yield
             assert app.history.get_max_content_height() >= app.limit
@@ -593,6 +781,34 @@ def gui():
             app.remove_item(None, app.items[0])
             app.key(None, Gdk.KEY_Escape, 0, plain)
             assert app.window.get_visible() and app.app_mode
+            # Starting and restoring chats must leave the expanded window intact.
+            app.window.maximize()
+            while not app.window.is_maximized():
+                yield
+            app.new_chat()
+            yield
+            assert app.app_mode and app.window.is_maximized()
+            assert app.quick_key(Gdk.KEY_F11, plain)
+            while not app.window.is_fullscreen():
+                yield
+            app.fill("Draft for old chat")
+            app.attach("Note", {"type": "text", "text": "Selection: Example"})
+            while app.chat_list.get_row_at_index(0) is None:
+                yield
+            app.chat_list.emit("row-activated", app.chat_list.get_row_at_index(0))
+            while app.busy:
+                yield
+            assert app.last_answer == "Old reply"
+            assert app.app_mode and app.window.get_content() is app.app_layout
+            assert app.input() == "Draft for old chat" and len(app.items) == 1
+            assert app.window.is_fullscreen()
+            app.fullscreen_button.emit("clicked")
+            while app.window.is_fullscreen():
+                yield
+            assert app.window.is_maximized()
+            app.window.unmaximize()
+            while app.window.is_maximized():
+                yield
             # Copilot on a minimized app window must remap it (Wayland ignores present() there).
             app.window.minimize()
             while app.window.is_active():
@@ -607,6 +823,14 @@ def gui():
             assert app.window.get_visible() and not app.app_mode
             while app.window.get_width() > app.launcher_width:
                 yield
+            assert app.quick_key(Gdk.KEY_F11, plain)
+            while not app.window.is_fullscreen():
+                yield
+            assert app.app_mode
+            app.quick_key(Gdk.KEY_e, ctrl)
+            while app.window.is_fullscreen() or app.window.get_width() > app.launcher_width:
+                yield
+            assert not app.app_mode
             app.activate()
             assert not app.window.get_visible()
             app.activate()
@@ -670,7 +894,7 @@ def gui():
     def timed_out():
         failures.append(TimeoutError(f"GUI stalled at line {steps.gi_frame.f_lineno}"))
         app.quit()
-    GLib.timeout_add_seconds(10, timed_out)
+    GLib.timeout_add_seconds(25, timed_out)
     app.run([sys.argv[0]])
     if failures:
         raise failures[0]

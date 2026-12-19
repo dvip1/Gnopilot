@@ -1,6 +1,7 @@
 """Keyboard-first local actions, results and history."""
 from collections import Counter, deque
 from pathlib import Path
+import time
 
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 from actions import calculate, files, skills
@@ -81,9 +82,15 @@ class Palette:
         self.last_answer = ''
         self.index = Hermes(self.index_event)
         self.sessions = None
-        self.skill_names = skills()
+        self.skill_names = None
+        self._skills_at = 0.0
+        self._apps = None
+        self._app_monitor = Gio.AppInfoMonitor.get()
+        self._app_monitor.connect('changed', lambda *_: setattr(self, '_apps', None))
         self.search_id = 0
         self.rows = []
+        self.paths = ()
+        self.notice_timer = None
         self.saved_draft = None
         self.recent_actions = deque(maxlen=40)
         self.note = Gtk.Label(wrap=True, xalign=0, visible=False, margin_start=20,
@@ -124,6 +131,9 @@ class Palette:
         self.window.add_controller(drop)
 
     def notice(self, text):
+        if self.notice_timer:
+            GLib.source_remove(self.notice_timer)
+            self.notice_timer = None
         if text and text != self.note.get_label():
             self.note.remove_css_class('arrive')
             GLib.idle_add(lambda: self.note.add_css_class('arrive') and False)
@@ -131,12 +141,14 @@ class Palette:
         self.note.set_visible(bool(text))
         self.resize_thread()
         if text and self.capture is None:
-            GLib.timeout_add_seconds(6, self.expire, text)
+            self.notice_timer = GLib.timeout_add_seconds(6, self.expire, text)
 
     def expire(self, text):
+        self.notice_timer = None
         if self.note.get_label() == text:
             self.note.hide()
             self.resize_thread()
+        return False
 
     def input(self):
         return self.buffer.get_text(*self.buffer.get_bounds(), True)
@@ -179,7 +191,7 @@ class Palette:
             weights[name] += 1 / i
         names = sorted(ACTIONS, key=lambda n: -weights[n])
         matches = ranked(names, query, lambda n: (n, ACTIONS[n]))
-        if not matches and self.saved_draft is None:
+        if not matches and not (self.saved_draft and self.saved_draft[0]):
             self.show_rows([('Send to Hermes', 'No local match', self.submit_prompt, 'go-up-symbolic')], 'Send')
             return
         self.show_rows([(ACTIONS[name], '/' + name, lambda n=name: self.run_action(n), ICONS[name],
@@ -311,9 +323,10 @@ class Palette:
         elif name not in SEARCH or ' ' not in text:
             self.commands(text[1:].strip().casefold())
         elif name == 'open':
-            apps = sorted((a for a in Gio.AppInfo.get_all() if a.should_show()),
-                          key=lambda a: a.get_display_name().casefold())
-            apps = ranked(apps, query, lambda a: (a.get_display_name(),))[:12]
+            if self._apps is None:
+                self._apps = sorted((a for a in Gio.AppInfo.get_all() if a.should_show()),
+                                    key=lambda a: a.get_display_name().casefold())
+            apps = ranked(self._apps, query, lambda a: (a.get_display_name(),))[:12]
             self.show_rows([(a.get_display_name(), 'Open', lambda app=a: self.launch(app))
                             for a in apps], 'Open', 'No matching apps. Try a shorter name.')
             for i, app in enumerate(apps):
@@ -328,8 +341,7 @@ class Palette:
         elif name == 'history':
             if self.sessions is None:
                 self.show_rows([], empty='Loading conversations…')
-                if not self.index.pending:
-                    self.index.browse()
+                self.load_sessions()
             else:
                 sessions = ranked(self.sessions, query, lambda s: (s.get('title') or s['sessionId'],))
                 rows = [(s.get('title') or s['sessionId'], str(s.get('updatedAt') or '')[:10],
@@ -337,6 +349,10 @@ class Palette:
                 self.show_rows(rows, 'Resume', 'No matching conversations. Try another title.'
                                if self.sessions else 'No conversations yet. Press Esc to start a chat.')
         elif name == 'skill':
+            now = time.monotonic()
+            if self.skill_names is None or now - self._skills_at > 5:
+                self.skill_names = skills()
+                self._skills_at = now
             matches = ranked(self.skill_names, query, lambda skill: (skill,))
             self.show_rows([(skill, 'Use skill', lambda s=skill: self.use_skill(s))
                             for skill in matches[:30]], 'Insert',
@@ -387,6 +403,14 @@ class Palette:
         except GLib.Error as exc:
             self.notice(exc.message)
 
+    def load_sessions(self):
+        if self.index.pending:
+            return
+        if (self.backend.command == self.index.command
+                and self.backend.list_sessions(self.index_event)):
+            return
+        self.index.browse()
+
     def index_event(self, kind, value):
         if kind == 'sessions':
             self.sessions = sorted(value, key=lambda item: item.get('updatedAt') or '', reverse=True)
@@ -436,12 +460,16 @@ class Palette:
             self.navigate(key)
         elif action == 'voice':
             self.voice_start()
+        elif action == 'fullscreen':
+            self.toggle_fullscreen()
         elif action == 'history' and self.app_mode:
-            self.chat_search.grab_focus()
+            self.focus_chats()
         elif action == 'history':
             self.run_action('history')
         elif action == 'new':
-            if not self.busy:
+            if self.app_mode:
+                self.new_chat()
+            elif not self.busy:
                 self.reset()
         elif action:
             callbacks = {'stop': self.stop, 'quit': self.quit, 'preferences': self.preferences,

@@ -12,6 +12,7 @@ import uuid
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from actions import attachment, transcribe
+from interactive import skill_file
 from shortcuts import LOCAL, CAPTURES, SCHEMA, KEY, capture_path, capture_label
 
 BRIDGE = 'io.github.HermesLauncher.Bridge'
@@ -35,7 +36,10 @@ def recording_level(wav):
             if start < 0:
                 return 0
             end = stream.seek(0, 2)
-            stream.seek(max(start + 8, end - 3200))
+            data_start = start + 8
+            offset = max(data_start, end - 3200)
+            offset += (offset - data_start) % 2
+            stream.seek(offset)
             samples = stream.read(3200)
     except OSError:
         return 0
@@ -127,7 +131,8 @@ def chip_icon(name, block):
 class Desktop:
     def setup_desktop(self):
         self.generation = 0
-        self.modal = self.pinned = self.recording = False
+        self._modals = set()
+        self.pinned = self.recording = False
         self.capture = None
         self.preferences_path = Path(GLib.get_user_config_dir()) / 'hermes-launcher/settings.ini'
         self.config = GLib.KeyFile()
@@ -137,6 +142,19 @@ class Desktop:
             except GLib.Error:
                 pass
         self.style()
+
+    @property
+    def modal(self):
+        return bool(self._modals)
+
+    def open_modal(self, token):
+        self._modals.add(token)
+
+    def close_modal(self, token=None):
+        if token is None:
+            self._modals.clear()
+        else:
+            self._modals.discard(token)
 
     def get_setting(self, name, default=True):
         try:
@@ -162,12 +180,18 @@ class Desktop:
             self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
             self.config.save_to_file(str(self.preferences_path))
             self.style()
+            if field in ('visuals', 'interactive'):
+                if not self.card_host.enabled():
+                    self.card_host.stop()
+                elif not self.card_host.ready and skill_file().is_file():
+                    self.card_host.probe()
             self.update_motion()
 
         for field, title, default in [('notify', 'Notify when hidden', True),
                                       ('dismiss', 'Hide on focus loss', True),
                                       ('dark', 'Always use dark appearance', False),
                                       ('visuals', 'Request visual replies', True),
+                                      ('interactive', 'Allow interactive illustrations', True),
                                       ('animate', 'Launcher animations', True)]:
             row = Adw.SwitchRow(title=title, active=self.get_setting(field, default))
             row.connect('notify::active', switch, field)
@@ -196,16 +220,17 @@ class Desktop:
                             ('attach', 'Choose files'), ('voice', 'Dictate while held'),
                             ('history', 'Previous conversations'), ('new', 'New conversation'),
                             ('pin', 'Pin window'), ('expand', 'Open in a window or collapse'),
-                            ('stop', 'Stop response'),
+                            ('fullscreen', 'Toggle fullscreen'), ('stop', 'Stop response'),
                             ('preferences', 'Preferences'), ('quit', 'Quit')]:
             local.add(Adw.ActionRow(title=title, subtitle=LOCAL[name][0]))
-        self.modal = True
-        prefs.connect('close-request', self.dialog_closed)
+        self.open_modal(prefs)
+        prefs.connect('close-request', lambda *_: self.dialog_closed(prefs))
         prefs.present()
 
-    def dialog_closed(self, *_):
-        self.modal = False
-        self.editor.grab_focus()
+    def dialog_closed(self, token=None):
+        self.close_modal(token)
+        if not self.modal:
+            self.editor.grab_focus()
         return False
 
     def inform(self, title, state):
@@ -237,9 +262,11 @@ class Desktop:
         root.append(self.mic)
 
     def update_suggestions(self, *_):
-        self.suggestions.set_visible(bool(self.suggestions.get_first_child()) and
+        visible = (bool(self.suggestions.get_first_child()) and
             not self.busy and not self.buffer.get_char_count() and not self.reveal.get_reveal_child())
-        self.resize_thread()
+        if visible != self.suggestions.get_visible():
+            self.suggestions.set_visible(visible)
+            self.resize_thread()
 
     def draw_suggestions(self):
         while child := self.suggestions.get_first_child():
@@ -282,8 +309,9 @@ class Desktop:
         header.append(dismiss)
         box.append(header)
         # Some compositors briefly deactivate the launcher when mapping a popup.
-        preview.connect('show', lambda *_: setattr(self, 'modal', True))
-        preview.connect('hide', self.dialog_closed)
+        preview.connect('show', lambda *_: self.open_modal(preview))
+        preview.connect('hide', lambda *_: self.dialog_closed(preview))
+        preview.connect('destroy', lambda *_: self.close_modal(preview))
         if block['type'] == 'image':
             image_preview(icon, box, block)
         elif block['type'] == 'resource_link' or block.get('text', '').startswith(
@@ -310,6 +338,10 @@ class Desktop:
             self.chips.append(chip)
         else:
             while child := self.chips.get_first_child():
+                popover = child.get_first_child().get_popover()
+                if popover is not None:
+                    popover.popdown()
+                    self.close_modal(popover)
                 self.chips.remove(child)
             for item in self.items:
                 self.chips.append(self.attachment_chip(*item))
@@ -320,7 +352,12 @@ class Desktop:
     def remove_item(self, _, item):
         index = self.items.index(item)
         self.items.pop(index)
-        self.chips.remove(list(self.chips)[index])
+        chip = list(self.chips)[index]
+        popover = chip.get_first_child().get_popover()
+        if popover is not None:
+            popover.popdown()
+            self.close_modal(popover)
+        self.chips.remove(chip)
         self.chips.set_visible(bool(self.items))
         self.draw_suggestions()
         self.draw_context()
@@ -339,24 +376,31 @@ class Desktop:
             self.notice(str(exc))
 
     def drop_files(self, target, files, x, y):
-        for file in files.get_files():
+        return self.attach_files(files.get_files())
+
+    def attach_files(self, files):
+        before = len(self.items)
+        for file in files:
+            if len(self.items) >= 8:
+                self.notice('Up to eight attachments per prompt')
+                break
             self.add_file(file)
-        return True
+        return len(self.items) > before
 
     def choose_files(self):
-        self.modal = True
+        token = object()
+        self.open_modal(token)
         generation = self.generation
         def chosen(dialog, result):
             try:
                 if self.generation != generation:
                     return
-                for file in dialog.open_multiple_finish(result):
-                    self.add_file(file)
+                self.attach_files(dialog.open_multiple_finish(result))
             except GLib.Error as exc:
                 if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
                     self.notice(exc.message)
             finally:
-                self.dialog_closed()
+                self.dialog_closed(token)
         Gtk.FileDialog(title='Attach files').open_multiple(self.window, None, chosen)
 
     def selection(self, clipboard=False):
@@ -455,7 +499,7 @@ class Desktop:
             self.mark.get_child().level(level)
         return True
 
-    def voice_end(self, discard=False):
+    def voice_end(self, discard=False, sync=False):
         if not self.recording:
             return
         self.recording = False
@@ -477,6 +521,11 @@ class Desktop:
                 return '' if discard else transcribe(wav)
             finally:
                 tmp.cleanup()
+
+        if sync:
+            self.capture = None
+            work()
+            return
 
         def finish(text, error=False):
             self.capture = None
@@ -600,7 +649,7 @@ class Desktop:
                     GLib.timeout_add(40, paste_when_focused, GLib.get_monotonic_time() + 800000)
 
             dialog.connect('response', decided)
-            dialog.connect('unmap', self.dialog_closed)
-            self.modal = True
+            dialog.connect('closed', lambda *_: self.dialog_closed(dialog))
+            self.open_modal(dialog)
             dialog.present(self.window)
         self.bridge('Context', None, confirm)

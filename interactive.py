@@ -1,0 +1,242 @@
+"""Click-to-run illustrations. Ordinary replies never import WebKit."""
+from hashlib import sha256
+import html
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+
+from gi.repository import Adw, Gtk, GLib, Pango
+
+from actions import hermes_home
+
+LEGACY_HINT = """
+
+[Hermes Launcher supports hermes-ui. For explicit interactive or illustrated explanations load generative-ui with skill_view. Keep simple and code-only answers ordinary.]"""
+
+CARD_HINT = """
+
+[Hermes Launcher supports hermes-ui Studio 2. For explicit interactive or illustrated explanations load generative-ui with skill_view. Follow its built-in component recipes. Keep simple and code-only answers ordinary.]"""
+
+VERTICAL = Gtk.Orientation.VERTICAL
+
+
+def skill_file():
+    return hermes_home() / 'skills/generative-ui/SKILL.md'
+
+
+def document_title(body):
+    if len(body.encode()) > 128 * 1024 or '\0' in body:
+        return None
+    if not re.fullmatch(r'\s*(?:<!doctype html>\s*)?<html\b[^>]*>.*</html>\s*', body, re.I | re.S):
+        return None
+    title = re.search(r'<title>([^<>]{1,160})</title>', body, re.I)
+    return ' '.join(html.unescape(title[1]).split()) if title else 'Interactive illustration'
+
+
+class CardHost:
+    def __init__(self, app):
+        self.app = app
+        self.active = None
+        self.ready = False
+        self.checking = False
+        self.receipts = Path(GLib.get_user_state_dir()) / 'hermes-launcher' / 'completed-cards'
+        if skill_file().is_file() and self.enabled():
+            self.probe()
+
+    def enabled(self):
+        return self.app.get_setting('visuals') and self.app.get_setting('interactive')
+
+    def probe(self):
+        if self.checking:
+            return
+        self.checking = True
+
+        def checked(ready):
+            self.checking = False
+            self.ready = ready
+
+        def check():
+            ready = False
+            try:
+                result = subprocess.run([sys.executable, str(Path(__file__).with_name('card_web.py'))],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+                ready = result.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            GLib.idle_add(checked, ready)
+
+        threading.Thread(target=check, daemon=True).start()
+
+    def advertised(self):
+        return self.ready and self.enabled() and skill_file().is_file()
+
+    def eligible(self, body, replay):
+        # ACP replay has no stop reason. Store a digest only after a successful live turn.
+        if not self.enabled() or not document_title(body):
+            return False
+        backend = self.app.backend
+        session = (backend.loading or backend.session) if replay else backend.session
+        if not session:
+            return False
+        receipt = self.receipts / sha256((session + '\0' + body).encode()).hexdigest()
+        if replay:
+            return receipt.is_file()
+        try:
+            self.receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
+            receipt.touch(mode=0o600)
+        except OSError:
+            self.app.notice("This illustration won't be available after reopening.")
+        return True
+
+    def stop(self):
+        if self.active:
+            self.active.stop()
+
+
+class Card(Gtk.Box):
+    def __init__(self, host, body, source):
+        super().__init__(orientation=VERTICAL, spacing=10, css_classes=['visual'])
+        self.host, self.body = host, body
+        self.view = self.dialog = self.watch = self.style_id = None
+        bar = Gtk.Box(spacing=6)
+        self.append(bar)
+        bar.append(Gtk.Image(icon_name='applications-graphics-symbolic'))
+        self.title = document_title(body)
+        bar.append(Gtk.Label(label=self.title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                             css_classes=['heading']))
+        self.run = Gtk.Button(label='Run', css_classes=['suggested-action', 'pill'])
+        self.run.connect('clicked', self.start)
+        bar.append(self.run)
+        self.expand = Gtk.Button(icon_name='view-fullscreen-symbolic', tooltip_text='Expand',
+                                 css_classes=['flat'], sensitive=False)
+        self.expand.connect('clicked', self.enlarge)
+        bar.append(self.expand)
+        self.status = Gtk.Label(label='Runs locally. Starting another illustration resets this one.',
+                                wrap=True, xalign=0, css_classes=['dim-label', 'caption'])
+        self.append(self.status)
+        self.stage = Gtk.Box(orientation=VERTICAL)
+        self.append(self.stage)
+        self.source = Gtk.Expander(label='View source', child=source)
+        self.append(self.source)
+
+    def start(self, *_):
+        if not self.host.advertised():
+            self.stop('Interactive replies are disabled or isolation is unavailable.')
+            return
+        self.host.stop()
+        self.host.active = self
+        try:
+            import card_web
+            view = self.view = card_web.make_view()
+            view.set_size_request(-1, 400)
+            view.set_hexpand(True)
+            self.stage.append(view)
+            self.run.set_icon_name('view-refresh-symbolic')
+            self.run.set_tooltip_text('Restart')
+            self.run.set_css_classes(['flat'])
+            self.expand.set_sensitive(True)
+            self.status.hide()
+            self.source.set_expanded(False)
+            style = Adw.StyleManager.get_default()
+            card_web.theme(view, style.get_dark())
+            self.style_id = style.connect('notify::dark', lambda s, _: card_web.theme(view, s.get_dark()))
+            view.connect('web-process-terminated', self.terminated)
+            scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+            scroll.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            scroll.connect('scroll', self.scroll)
+            view.add_controller(scroll)
+            self.awaiting = False
+            self.watch = GLib.timeout_add_seconds(4, self.heartbeat)
+            def resize(height):
+                if self.view is view and not self.dialog and abs(view.get_size_request()[1] - height) > 1:
+                    view.set_size_request(-1, height)
+            card_web.load(view, self.body, lambda error: self.failed(view, error), resize=resize)
+        except (OSError, ImportError, ValueError, TypeError, GLib.Error, AttributeError, RuntimeError):
+            self.stop('Could not start the isolated renderer.')
+
+    def scroll(self, controller, dx, dy):
+        if self.dialog:
+            return False
+        parent = self.get_ancestor(Gtk.ScrolledWindow)
+        if parent is None:
+            return False
+        adj = parent.get_vadjustment()
+        unit = controller.get_unit()
+        delta = dy if unit.value_nick == 'surface' else dy * max(32, adj.get_step_increment())
+        adj.set_value(adj.get_value() + delta)
+        return True
+
+    def failed(self, view, error):
+        if self.view is view:
+            self.stop(error)
+
+    def terminated(self, view, reason):
+        self.failed(view, 'Illustration stopped. Restart to try again.')
+
+    def heartbeat(self):
+        if not self.view:
+            self.watch = None
+            return False
+        if self.awaiting:
+            self.watch = None
+            self.stop('Illustration stopped responding. Restart to try again.')
+            return False
+        self.awaiting = True
+        self.view.evaluate_javascript('true', -1, None, None, None, self.responded)
+        return True
+
+    def responded(self, view, result):
+        if view is self.view:
+            try:
+                view.evaluate_javascript_finish(result)
+                self.awaiting = False
+            except GLib.Error:
+                self.terminated(view, None)
+
+    def enlarge(self, *_):
+        if self.dialog or self.view is None:
+            return
+        dialog = self.dialog = Adw.Window(title=self.title, transient_for=self.get_root(), modal=True,
+                                         default_width=980, default_height=700)
+        layout = Adw.ToolbarView()
+        layout.add_top_bar(Adw.HeaderBar())
+        dialog.set_content(layout)
+        self.stage.remove(self.view)
+        self.view.set_vexpand(True)
+        layout.set_content(self.view)
+        dialog.connect('close-request', self.collapse)
+        dialog.present()
+
+    def collapse(self, dialog):
+        dialog.get_content().set_content(None)
+        if self.view is not None:
+            self.view.set_vexpand(False)
+            self.stage.append(self.view)
+        self.dialog = None
+        return False
+
+    def stop(self, message=None):
+        view, self.view = self.view, None
+        if self.watch:
+            GLib.source_remove(self.watch)
+            self.watch = None
+        if self.style_id:
+            Adw.StyleManager.get_default().disconnect(self.style_id)
+            self.style_id = None
+        if self.dialog:
+            self.dialog.close()
+        if view is not None:
+            if view.get_parent() is self.stage:
+                self.stage.remove(view)
+            view.terminate_web_process()
+        if self.host.active is self:
+            self.host.active = None
+        self.expand.set_sensitive(False)
+        self.status.set_label(message or 'Run again to start from the beginning.')
+        self.status.show()
+        self.run.set_label('Restart' if message else 'Run')
+        self.run.set_tooltip_text(None)
+        self.run.set_css_classes(['suggested-action', 'pill'])
+        self.source.set_expanded(bool(message))
