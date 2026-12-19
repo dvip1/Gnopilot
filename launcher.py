@@ -59,7 +59,14 @@ CSS = """
 .motion .composer { transition: padding 240ms ease-out; }
 .motion .composer textview, .motion .hint { transition: font-size 240ms ease-out; }
 .composer textview, .hint { font-size: 1.12em; }
-.hint .keycap { font-size: 0.78em; }
+/* A one-line draft must not inherit the scrollbar's minimum height, or the cursor rides above the
+   placeholder. The slider still shows once a long draft scrolls. */
+.composer scrollbar.vertical slider { min-height: 12px; }
+.slash-hint { font-size: 0.9em; }
+.agent-pill { min-height: 32px; padding: 0 8px 0 12px; border-radius: 99px; font-weight: 500;
+              font-size: 0.92em; color: alpha(currentColor, .72); }
+.agent-pill:hover, .agent-pill:focus-visible { color: currentColor; background: var(--raised); }
+.agent-pill image { opacity: .55; }
 .pip-button { min-width: 44px; min-height: 44px; padding: 0; border-radius: 22px; background: var(--raised); }
 .motion .pip-button { transition: background-color 200ms ease-out; }
 .pip-button:hover { background: var(--surface); }
@@ -149,6 +156,10 @@ CSS = """
 .app .permission { margin: 0 16px 12px 16px; }
 .app .palette-footer { background: none; }
 .side-heading { margin: 14px 6px 4px 6px; font-size: .86em; }
+.chat-day { margin: 14px 14px 4px 14px; }
+.chats { padding: 0 0 18px 0; }
+.chat-row { padding-top: 2px; padding-bottom: 2px; }
+.chat-count { padding: 8px 18px 12px 18px; }
 .context { padding: 4px 14px 18px 14px; }
 .context row { min-height: 48px; }
 
@@ -203,6 +214,7 @@ GREETINGS = (
 PHASES = {
     "connecting": ("Connecting to agent…", "network-transmit-receive-symbolic"),
     "waiting": ("Waiting for agent…", "content-loading-symbolic"),
+    "thinking": ("Thinking…", "content-loading-symbolic"),
     "writing": ("Writing…", "document-edit-symbolic"),
     "tool": ("Running {}…", "applications-utilities-symbolic"),
     "approval": ("Waiting for your approval · Alt+D denies, Alt+L allows once", "dialog-warning-symbolic"),
@@ -245,6 +257,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.screenshot_pending = False
         self.window = None
         self.local_only = False
+        self.system_hint = False
         self.backend = Hermes(self.event)
 
     def install_launch_options(self):
@@ -541,13 +554,19 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.entry_scroll = scroll(self.editor, 110)
         self.entry_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         overlay.set_child(self.entry_scroll)
-        self.hint = Gtk.Label(xalign=0, can_target=False, ellipsize=Pango.EllipsizeMode.END, css_classes=["hint", "dim-label"])
-        overlay.add_overlay(self.hint)
-        self.slash = Gtk.Box(spacing=6, halign=END, valign=CENTER, can_target=False,
-                             css_classes=["hint", "dim-label"], margin_end=4)
+        # The placeholder sits on the editor's first line, at the same margin and font, so its
+        # baseline matches the cursor. The "/ actions" hint shares its row, so the two never overlap.
+        placeholder = Gtk.Box(spacing=12, valign=Gtk.Align.START, can_target=False,
+                              margin_top=self.editor.get_top_margin())
+        self.hint = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                              css_classes=["hint", "dim-label"])
+        placeholder.append(self.hint)
+        self.slash = Gtk.Box(spacing=6, valign=CENTER, hexpand=True, halign=END,
+                             css_classes=["slash-hint", "dim-label"], margin_end=4)
         self.slash.append(keycap("/"))
         self.slash.append(Gtk.Label(label="actions", css_classes=["caption"]))
-        overlay.add_overlay(self.slash)
+        placeholder.append(self.slash)
+        overlay.add_overlay(placeholder)
         bar.append(overlay)
         self.button = Gtk.Button(valign=CENTER, css_classes=["circular", "send"], focus_on_click=False)
         self.button.connect("clicked", lambda *_: self.action())
@@ -790,6 +809,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.voice_end(True)
         self.show_rows([])
         self.backend.new_session()
+        self.system_hint = False
+        self.backend.system_prompt_append = ""
         self.update_agent_button()
         self.items.clear()
         self.draw_chips()
@@ -943,11 +964,18 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.buffer.set_text("")
         self.hint.set_label("Ask a follow-up…")
         self.editor.grab_focus()
+        visuals = not text.startswith("/") and self.get_setting("visuals")
         if not self.backend.session:
             self.prepare_bridge()
+            # Agents that accept a system prompt addition carry the visual hint for the whole
+            # session, so it stays out of the visible prompt. Others get it with each message.
+            self.system_hint = bool(visuals and self.backend.initialized
+                                    and self.backend.status.system_prompt_append)
+            self.backend.system_prompt_append = VISUAL_HINT.strip() if self.system_hint else ""
         prompt = text
-        if not text.startswith("/") and self.get_setting("visuals"):
-            prompt += VISUAL_HINT
+        if visuals:
+            if not self.system_hint:
+                prompt += VISUAL_HINT
             if self.card_host.advertised():
                 prompt += CARD_HINT
             if self.visual_bridge and self.backend.mcp_servers:
@@ -1138,9 +1166,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         return False
 
     def event(self, kind, value):
-        if kind != "replay" and self._replay_role is not None:
+        if kind not in ("replay", "thinking") and self._replay_role is not None:
             self._flush_replay()
-        if kind != "text":
+        if kind not in ("text", "thinking"):
             if self.frame is not None:
                 GLib.source_remove(self.frame)
                 self.render_answer()
@@ -1167,6 +1195,13 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
                 self.visual_bridge.bind(self.backend.instance_id, self.backend.session)
             self.update_agent_button()
             self.refresh_attachment_support()
+            self.import_agent_chats()
+        elif kind == "thinking":
+            phase = self.status_phase[0] if self.busy and self.status_phase else None
+            if phase and phase not in ("approval", "stopping", "thinking") and not self.approvals:
+                self.set_status("thinking")
+        elif kind == "auth_url":
+            self.show_auth_link(value)
         elif kind == "resumed":
             self.add(label("Earlier messages are unavailable here. They remain with the agent.", "dim-label"))
         elif kind == "text" and value:

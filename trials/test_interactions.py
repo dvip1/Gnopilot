@@ -60,7 +60,7 @@ class Headless(unittest.TestCase):
         import launcher
         self.assertFalse(hasattr(launcher, "WORKING"))
         self.assertEqual(PHASE_TEXT["Restoring conversation…"], "restoring")
-        for phase in ("connecting", "waiting", "writing", "tool", "approval", "stopping"):
+        for phase in ("connecting", "waiting", "thinking", "writing", "tool", "approval", "stopping"):
             self.assertIn(phase, PHASES)
 
     def test_navigation_guard_reasons(self):

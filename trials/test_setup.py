@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tests
 import doctor
-from launcher import Launcher, GLib, Gdk, Adw
+from launcher import Launcher, GLib, Gdk, Adw, VISUAL_HINT
 from agents import DRIVERS, Driver
 
 
@@ -72,6 +72,10 @@ def run():
         while not app.backend.initialized:
             yield
         assert not app.backend.session and not app.backend.status.image
+        # Warming a newly selected agent imports its chats without waiting for a turn.
+        while "agy" not in app.imported:
+            yield
+        assert any(s["instance"] == "agy" for s in app.sessions), app.sessions
         # 4.1 Before first chat: Agent default, unsupported env_var and terminal rows appear without creating a session.
         app.show_setup()
         titles = [r.get_title() for r in action_rows(app.agent_dialog)]
@@ -91,10 +95,18 @@ def run():
         with patch("launcher.Bridge", side_effect=OSError("no socket")):
             app.prepare_bridge()
             assert not app.backend.mcp_servers
+        phases = []
+        set_status = app.set_status
+        app.set_status = lambda phase, detail=None: (phases.append(phase), set_status(phase, detail))
         app.action()
         while not app.approvals:
             yield
+        app.set_status = set_status
+        assert "thinking" in phases, phases
         assert app.visual_bridge and app.backend.mcp_servers
+        # Antigravity carries the visual hint as a system prompt addition, not in the message.
+        assert app.system_hint and app.backend.system_prompt_append == VISUAL_HINT.strip()
+        assert VISUAL_HINT not in app.backend.text
         app.decide(None, next(iter(app.approvals)), True)
         while app.busy:
             yield
@@ -107,6 +119,13 @@ def run():
         while app.backend.pending:
             yield
         assert "Second" in app.agent_label.get_label()
+        assert "Thinking: High" in app.agent_button.get_tooltip_text()
+        # A sign-in link printed by the agent becomes a one-click offer.
+        app.event("auth_url", "https://example.com/auth")
+        assert app.offer_button.get_visible() and app.offer_button.get_label() == "Open sign-in link"
+        # Saved per-agent choices are applied to the next backend for that agent.
+        app.save_preference("thought_level", "low")
+        assert app.make_backend("agy").preferred_config == {"thought_level": "low"}
         # Signed-out (-32000) surfaces a chat-level Sign in action.
         app.fill("auth")
         app.action()

@@ -55,6 +55,14 @@ def day(stamp, today=None):
     return date.strftime("%-d %B %Y" if date.year != today.year else "%-d %B")
 
 
+def chat_detail(session, mixed):
+    stamp = local_time(session.get("updatedAt"))
+    parts = [driver_name(session["instance"])] if mixed or not stamp else []
+    if stamp:
+        parts.append(stamp.strftime("%H:%M"))
+    return " · ".join(parts)
+
+
 def header(title):
     return Gtk.Label(label=title, xalign=0, css_classes=["heading", "dim-label", "side-heading"])
 
@@ -66,21 +74,21 @@ class AppMode:
         self._chat_row_ids = ()
 
         # Recent chats
-        self.chat_list = Gtk.ListBox(css_classes=["navigation-sidebar"])
+        self.chat_list = Gtk.ListBox(css_classes=["navigation-sidebar", "chats"])
         self.chat_list.set_header_func(self.chat_header)
         self.chat_list.connect("row-activated", self.open_chat)
         self.chats_status = Gtk.Label(label="Loading conversations…", wrap=True, margin_top=24,
                                       margin_start=18, margin_end=18, css_classes=["dim-label"])
         self.chat_list.set_placeholder(self.chats_status)
         self.chat_search = Gtk.SearchEntry(placeholder_text="Search chats", margin_start=12, margin_end=12,
-                                           margin_bottom=6)
+                                           margin_top=2, margin_bottom=4)
         self.chat_search.connect("search-changed", lambda *_: self.draw_chats())
         self.chat_search.connect("stop-search", lambda *_: self.focus_editor())
         new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New chat (Ctrl+N)")
         new.update_property([Gtk.AccessibleProperty.LABEL], ["New chat"])
         new.connect("clicked", lambda *_: self.new_chat())
         self.new_button = new
-        bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Hermes"))
+        bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Chats"))
         bar.pack_end(new)
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh from the selected agent")
         refresh.connect("clicked", lambda *_: self.load_sessions(force=True))
@@ -90,7 +98,8 @@ class AppMode:
         self.chat_scroll = Gtk.ScrolledWindow(child=self.chat_list, vexpand=True,
                                               hscrollbar_policy=Gtk.PolicyType.NEVER)
         chats.append(self.chat_scroll)
-        self.chat_count = Gtk.Label(visible=False, wrap=True, css_classes=["caption", "dim-label"])
+        self.chat_count = Gtk.Label(visible=False, wrap=True, xalign=0,
+                                    css_classes=["caption", "dim-label", "chat-count"])
         chats.append(self.chat_count)
         sidebar = Adw.ToolbarView(content=chats)
         sidebar.add_top_bar(bar)
@@ -287,6 +296,8 @@ class AppMode:
         self.chats_status.set_label("No matching chats." if self.sessions else "No conversations yet.")
         today = datetime.date.today()
         visible = sessions[:80]
+        # Name the agent only when the list mixes agents; otherwise the time is enough.
+        mixed = len({s["instance"] for s in self.sessions}) > 1
         target_ids = tuple(identity(s) for s in visible)
         active = (self.backend.instance_id, self.backend.session)
         if target_ids == getattr(self, "_chat_row_ids", ()):
@@ -302,8 +313,7 @@ class AppMode:
                 if row.day_label != new_day:
                     row.day_label = new_day
                     self.chat_list.invalidate_headers()
-                stamp = local_time(session.get("updatedAt"))
-                detail = driver_name(session["instance"]) + (stamp.strftime(" · %H:%M") if stamp else "")
+                detail = chat_detail(session, mixed)
                 box = row.get_child()
                 box.get_first_child().set_label(title)
                 box.get_last_child().set_label(detail)
@@ -319,11 +329,10 @@ class AppMode:
             row = Gtk.ListBoxRow(tooltip_text=title)
             row.session = session
             row.day_label = day(session.get("updatedAt"), today)
-            box = Gtk.Box(orientation=VERTICAL, spacing=2, margin_top=3, margin_bottom=3)
+            box = Gtk.Box(orientation=VERTICAL, spacing=1, css_classes=["chat-row"])
             box.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
-            stamp = local_time(session.get("updatedAt"))
-            detail = driver_name(session["instance"]) + (stamp.strftime(" · %H:%M") if stamp else "")
-            box.append(Gtk.Label(label=detail, xalign=0, css_classes=["caption", "dim-label"]))
+            box.append(Gtk.Label(label=chat_detail(session, mixed), xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                                 css_classes=["caption", "dim-label"]))
             row.set_child(box)
             self.chat_list.append(row)
             if identity(session) == active:
@@ -336,7 +345,7 @@ class AppMode:
         if before is not None and before.day_label == label:
             row.set_header(None)
         elif not isinstance(row.get_header(), Gtk.Label) or row.get_header().get_label() != label:
-            row.set_header(header(label))
+            row.set_header(Gtk.Label(label=label, xalign=0, css_classes=["caption-heading", "dim-label", "chat-day"]))
 
     def open_chat(self, _, row):
         session = row.session
@@ -389,7 +398,7 @@ class AppMode:
         if not (self.items or self.chat_items or files):
             empty = Adw.StatusPage(icon_name="mail-attachment-symbolic", title="Nothing attached yet",
                                    description="Selections, screenshots and files you share appear here, "
-                                               "with files Hermes mentions.",
+                                               "with files the agent mentions.",
                                    css_classes=["compact"], vexpand=True)
             self.context_box.append(empty)
             return
