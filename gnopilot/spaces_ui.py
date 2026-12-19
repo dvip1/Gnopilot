@@ -105,11 +105,11 @@ class SpacesUI:
             self.space_crumb_label.set_label(text)
             crumb.set_tooltip_text(f"Space: {text} — click to inspect context, arrow to change")
 
-        # Composer Space chip: visible for new chats (before session starts) in app mode,
-        # or in compact mode whenever a non-default space is selected.
+        # The expanded header already provides a space selector. Keep the composer chip
+        # for compact new chats assigned to a topic.
         btn = getattr(self, "space_button", None)
         if btn is not None:
-            show = (not in_session) and (getattr(self, "app_mode", False) or bool(info))
+            show = not in_session and not getattr(self, "app_mode", False) and bool(info)
             btn.set_visible(show)
             if info:
                 self.space_button_icon.set_from_icon_name(

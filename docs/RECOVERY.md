@@ -10,6 +10,8 @@
 | GNOME Shell Extension | `gnopilot@local` v3 | Optional; reload by signing out and back in |
 | Hermes CLI | 1.0.4 (`hermes acp`) | Full chat, tools, permissions, history, optional `generative-ui` |
 | Antigravity CLI | 1.6.1 (`agy acp`) | Full chat, models/thinking/mode, OAuth/terminal sign-in, history |
+| Codex CLI | 0.179.0 (`codex app-server`) | Native conversation, catalog, terminal sign-in, history and approvals |
+| Claude Code CLI | 2.1.353 (stream-JSON) | Native conversation, catalog, terminal sign-in, history and approvals |
 | WebKitGTK (optional) | WebKit 6.0 + `bwrap` | Required only for sandboxed interactive cards |
 | Voice (optional) | `uv` + Python 3.13 + `faster-whisper` 1.2.1 | Local CPU dictation via PipeWire (`pw-record`) |
 

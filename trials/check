@@ -29,7 +29,7 @@ run_fixture() (
     done
 )
 run_fixture tests/test_launcher.py
-run_fixture -m unittest tests.test_backend tests.test_history tests.test_bridge tests.test_installer
+run_fixture -m unittest tests.test_backend tests.test_native_agents tests.test_history tests.test_bridge tests.test_installer
 run_fixture tests/test_interactions.py
 run_fixture gui -m unittest tests.test_answers tests.test_desktop
 run_fixture gui tests/test_launcher.py --gui --seatless

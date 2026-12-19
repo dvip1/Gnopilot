@@ -1,6 +1,6 @@
 # Gnopilot
 
-A compact GTK4 and Libadwaita desktop launcher for AI agents over ACP (Hermes, Antigravity, or local actions without an agent). The Copilot key toggles the window. Hold Ctrl or Alt while pressing it to attach context directly. Credentials stay with each agent’s CLI; agents manage tools, session storage, model capabilities and permissions.
+A compact GTK4 and Libadwaita desktop launcher for AI agents (Hermes, Antigravity, Codex, Claude Code, or local actions without an agent). The Copilot key toggles the window. Hold Ctrl or Alt while pressing it to attach context directly. Credentials stay with each agent’s CLI. Agents manage tools, session storage, model capabilities and permissions.
 
 ## Install & Upgrade
 
@@ -21,7 +21,18 @@ The installer preserves your existing custom shortcut. You can omit any optional
 - **Extension** installs the local GNOME Shell 51 extension. Sign out and back in, then run `gnome-extensions enable gnopilot@local`. This enables recentering as the window grows, always-on-top pinning, previous-window context and confirmed paste. Disable with `gnome-extensions disable gnopilot@local`. A new login also reloads extension upgrades.
 - **Voice** uses uv to install Python 3.13 and faster-whisper in an isolated environment and cache the English base model. Installation may download dependencies and model weights. Dictation runs locally on the CPU using PipeWire and a temporary recording, limited to 60 seconds. You can instead set `HERMES_WHISPER_PYTHON` to a Python executable with faster-whisper and a cached base.en model, or provide whisper-cli on PATH and set `WHISPER_MODEL` to its model file.
 
-The desktop needs system Python with PyGObject, GTK4, Libadwaita, Pydantic 2 (`python3-pydantic`), libsecret (for API keys in GNOME Keyring) and an installed ACP agent (`hermes acp` or `agy acp`), or you can use API providers or local actions only. Developed against Fedora 45, GTK 4.24, Libadwaita 1.10, Hermes 1.0.4 and Antigravity ACP 1.6.1. For a different Copilot key mapping, open **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → Gnopilot** and record your key. The installer also accepts `--key '<Super><Shift>h'` or `--no-key`.
+The desktop needs system Python with PyGObject, GTK4, Libadwaita, Pydantic 2 (`python3-pydantic`), libsecret (for API keys in GNOME Keyring) and an installed agent CLI, or you can use API providers or local actions only. Developed against Fedora 45, GTK 4.24, Libadwaita 1.10, Hermes 1.0.4 and Antigravity ACP 1.6.1. For a different Copilot key mapping, open **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → Gnopilot** and record your key. The installer also accepts `--key '<Super><Shift>h'` or `--no-key`.
+
+### Agent CLIs
+
+| Agent | Local integration | Sign-in |
+| --- | --- | --- |
+| Hermes | `hermes acp` | Hermes setup |
+| Antigravity | `agy acp` | Antigravity setup |
+| Codex | `codex app-server` | `codex login` |
+| Claude Code | `claude` stream-JSON | `claude auth login` |
+
+Codex and Claude Code use their native protocols with the installed CLI (verified with Codex 0.179.0 and Claude Code 2.1.353). Choose them in the agent menu once installed. Existing CLI sign-ins and conversation history are available through each agent. **Load models** reads their catalog without creating a conversation, and **Subscription usage** in Account & setup refreshes limits when reported by Codex, Claude Code or Antigravity. For custom installations set `GNOPILOT_CODEX_PATH` or `GNOPILOT_CLAUDE_PATH` to the executable path before starting the launcher. The native integrations also respect `CODEX_HOME` and `CLAUDE_CONFIG_DIR` respectively.
 
 ## Copilot shortcuts
 
@@ -45,7 +56,7 @@ When a reply mentions an existing local document or media file, click **Open** b
 
 The launcher is one composer card: type on the top line and press Enter. The quiet row underneath attaches files (Ctrl+O), clipboard text (Alt+V) or a screenshot (Alt+A) and opens recent chats (Ctrl+H); hover an icon to see its shortcuts, including global ones. Click the microphone to dictate, or hold Ctrl+Space. Click the pin beside Send or press Ctrl+P to keep Hermes open while you work elsewhere.
 
-**Agent, model and thinking.** The pill beside the microphone shows the current model and thinking level, such as `<model> · High`. Click it to switch agent (Hermes, Antigravity or local actions), model, thinking level and mode without leaving the launcher. A change applies to the open chat at once and is remembered for new chats. The launcher remembers the choices each agent advertised in `$XDG_STATE_HOME/gnopilot/agent-catalog.json` (names only, readable only by you), so they show immediately after a restart. Before an agent's first chat, **Load models** asks it for its list by opening and closing one empty session; opening the launcher never does this. **Account & setup…** at the bottom of the menu handles sign-in, the working folder and dependencies. When an agent prints a sign-in link, choose **Open sign-in link** or **Copy link** to paste it into the browser profile you use for that account. The optional Shell extension keeps the compact launcher centered on the focused monitor and keeps pinned windows above other apps.
+**Agent, model and thinking.** The pill beside the microphone shows the current model and thinking level, such as `<model> · High`. Click it to open a centered agent and model dialog, where you can switch agent (Hermes, Antigravity, Codex, Claude Code or local actions), model, thinking level and mode. A change applies to the open chat at once and is remembered for new chats. The launcher remembers the choices each agent advertised in `$XDG_STATE_HOME/gnopilot/agent-catalog.json` (names only, readable only by you), so they show immediately after a restart. Before an agent's first chat, **Load models** asks the agent for its catalog, using an empty temporary session when required. Opening the launcher never creates a conversation. **Account & setup…** at the bottom of the menu handles sign-in, the working folder and dependencies. When an agent prints a sign-in link, choose **Open sign-in link** or **Copy link** to paste it into the browser profile you use for that account. The optional Shell extension keeps the compact launcher centered on the focused monitor and keeps pinned windows above other apps.
 
 **Visual replies** are enabled by default. Try “Compare 3, 6 and 9 hours in a bar chart.” The launcher appends formatting guidance to ordinary prompts. Hermes may store that guidance in session history and other clients may show it. Turn off **Request visual replies** in Preferences to stop adding it. Slash commands pass through unchanged.
 
@@ -147,6 +158,7 @@ To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferenc
 
 Gnopilot is licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)).
 
-- Gnopilot is an independent, unofficial open-source desktop client speaking the Agent Client Protocol (ACP). It is not affiliated with or endorsed by Nous Research, Google, Anthropic, OpenAI, or the GNOME Project.
-- Users install and authenticate their own official agent CLIs (`hermes`, `agy`) directly under each vendor’s terms. Gnopilot ships no vendor binaries and never collects, stores, or relays credentials or OAuth tokens.
+- Gnopilot is an independent, unofficial open-source desktop client speaking ACP and native provider protocols. It is not affiliated with or endorsed by Nous Research, Google, Anthropic, OpenAI, or the GNOME Project.
+- Users install and authenticate their own official agent CLIs (`hermes`, `agy`, `codex`, `claude`) directly under each vendor’s terms. Gnopilot ships no vendor binaries and never collects, stores, or relays credentials or OAuth tokens.
 - Architecture and ACP driver patterns were informed by [T3 Code](https://github.com/pingdotgg/t3code) (MIT License). All product names and trademarks belong to their respective owners.
+- The Codex and Claude Code provider icons are sourced from [T3 Code's icon definitions](https://github.com/pingdotgg/t3code/blob/main/apps/web/src/components/Icons.tsx), and Antigravity's mark comes from the [Google Antigravity press kit](https://antigravity.google/press/).

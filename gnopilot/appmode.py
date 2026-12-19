@@ -47,9 +47,9 @@ class _AppTitle(Gtk.Box):
 
     def __init__(self, title="New chat"):
         super().__init__(orientation=VERTICAL, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
-                         spacing=1, css_classes=["app-titlebox"])
+                         spacing=5, css_classes=["app-titlebox"])
         self._label = Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END,
-                                max_width_chars=42, css_classes=["title"])
+                                max_width_chars=64, css_classes=["app-conversation-title"])
         self.append(self._label)
 
     def get_title(self):
@@ -57,6 +57,7 @@ class _AppTitle(Gtk.Box):
 
     def set_title(self, title):
         self._label.set_label(title or "New chat")
+        self._label.set_tooltip_text(title or None)
 
 
 def header(title):
@@ -113,13 +114,13 @@ class AppMode:
 
         # Conversation
         self.app_title = _AppTitle("New chat")
-        crumb_box = Gtk.Box(spacing=5)
-        self.space_crumb_icon = Gtk.Image(icon_name="folder-symbolic", pixel_size=12)
+        crumb_box = Gtk.Box(spacing=6)
+        self.space_crumb_icon = Gtk.Image(icon_name="folder-symbolic", pixel_size=14)
         self.space_crumb_label = Gtk.Label(label="Auto (Scratch)", ellipsize=Pango.EllipsizeMode.END,
                                            max_width_chars=34)
         crumb_box.append(self.space_crumb_icon)
         crumb_box.append(self.space_crumb_label)
-        self.space_crumb = Gtk.Box(spacing=0, halign=Gtk.Align.CENTER, css_classes=["space-crumb", "caption"])
+        self.space_crumb = Gtk.Box(spacing=0, halign=Gtk.Align.CENTER, css_classes=["space-crumb"])
         crumb_main = Gtk.Button(child=crumb_box, css_classes=["flat", "crumb-main"], focus_on_click=False)
         crumb_main.connect("clicked", lambda *_: self.focus_space_panel())
         crumb_drop = Gtk.Button(icon_name="pan-down-symbolic", css_classes=["flat", "crumb-drop"],
@@ -130,12 +131,14 @@ class AppMode:
         self.app_title.append(self.space_crumb)
         self.center_bar = Adw.HeaderBar(show_start_title_buttons=False, title_widget=self.app_title)
         self.panel_toggle = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic",
+                                             valign=Gtk.Align.CENTER,
                                              tooltip_text="What’s in this chat")
-        collapse = Gtk.Button(icon_name="focus-windows-symbolic", tooltip_text="Collapse to launcher (Ctrl+E)")
+        collapse = Gtk.Button(icon_name="focus-windows-symbolic", valign=Gtk.Align.CENTER,
+                              tooltip_text="Collapse to launcher (Ctrl+E)")
         collapse.connect("clicked", lambda *_: self.set_app_mode(False))
         self.center_bar.pack_end(self.panel_toggle)
         self.center_bar.pack_end(collapse)
-        self.fullscreen_button = Gtk.Button()
+        self.fullscreen_button = Gtk.Button(valign=Gtk.Align.CENTER)
         self.fullscreen_button.connect("clicked", self.toggle_fullscreen)
         self.center_bar.pack_start(self.fullscreen_button)
         self.window.connect("notify::fullscreened", self.sync_fullscreen)
@@ -337,8 +340,7 @@ class AppMode:
         """Re-assert editor focus after reparenting/layout ticks if GTK handed it to a button."""
         def restore():
             if (self.window and self.window.get_visible() and not self.modal
-                    and not self.window.get_visible_dialog()
-                    and not (self.agent_popover and self.agent_popover.get_visible())):
+                    and not self.window.get_visible_dialog()):
                 focus = self.window.get_focus()
                 if focus is None or not isinstance(focus, (Gtk.TextView, Gtk.Editable)):
                     self.window.set_focus(self.editor)

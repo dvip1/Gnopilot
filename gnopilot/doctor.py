@@ -83,7 +83,7 @@ def report():
                 result['shell_installed'] = 'unknown'
             break
     from .agents import DRIVERS, Status
-    for agent in ('hermes', 'agy'):
+    for agent in ('hermes', 'agy', 'codex', 'claude'):
         status = Status(installed=bool(DRIVERS[agent].resolve()))
         result['agents'][agent] = 'installed' if status.installed else 'missing_cli'
     return result

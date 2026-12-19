@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tests import test_launcher as tests
 from gnopilot import doctor
-from gnopilot.launcher import Launcher, GLib, Gdk, Adw, VISUAL_HINT
+from gnopilot.launcher import Launcher, GLib, Gdk, Gtk, Adw, VISUAL_HINT
 from gnopilot.agents import DRIVERS, Driver
 from gnopilot.onboarding import catalog_path, load_catalogs
 from gnopilot.settings import Settings
@@ -93,6 +93,8 @@ def run():
         assert any(s["instance"] == "agy" for s in app.sessions), app.sessions
         # 4.1 Before first chat: Agent default, unsupported env_var and terminal rows appear without creating a session.
         app.show_setup()
+        assert app.app_mode and app.space_crumb.get_visible() and not app.space_button.get_visible()
+        assert app.panel_toggle.get_valign() == Gtk.Align.CENTER
         titles = [r.get_title() for r in action_rows(app.agent_dialog)]
         assert "Agent default" in titles, titles
         assert "Credential fields unavailable" in titles, titles
@@ -110,22 +112,23 @@ def run():
         app.was_active = True
         app.pinned = False
         assert app.agent_label.get_label() == "Antigravity", app.agent_label.get_label()
-        app.agent_button.popup()
+        app.agent_button.emit("clicked")
         yield
         app.focus_changed(app.window)
         assert app.window.get_visible(), "opening agent picker must not dismiss unpinned compact launcher"
-        assert app.agent_popover.get_visible() and "load" in app.popover_rows and "model" not in app.popover_rows
-        assert app.popover_rows["agent"].current == "agy"
+        assert app.agent_picker.get_visible() and "load" in app.picker_rows and "model" not in app.picker_rows
+        assert app.agent_picker.get_modal() and app.agent_picker.get_transient_for() is app.window
+        assert app.picker_rows["agent"].current == "agy"
         assert not app.backend.session and not app.backend.pending
-        app.popover_rows["load"].grab_focus()
-        app.popover_rows["load"].emit("clicked")
-        while "model" not in app.popover_rows:
+        app.picker_rows["load"].grab_focus()
+        app.picker_rows["load"].emit("clicked")
+        while "model" not in app.picker_rows:
             yield
         yield
-        focus = app.window.get_focus()
-        assert focus and (focus is app.popover_rows["model"] or focus.is_ancestor(app.popover_rows["model"])), focus
-        model_scroll = app.popover_rows["model"].get_ancestor(app.entry_scroll.__class__)
-        assert model_scroll and model_scroll.get_max_content_height() == 170, model_scroll.get_max_content_height()
+        focus = app.agent_picker.get_focus()
+        assert focus and (focus is app.picker_rows["model"] or focus.is_ancestor(app.picker_rows["model"])), focus
+        model_scroll = app.picker_rows["model"].get_ancestor(app.entry_scroll.__class__)
+        assert model_scroll and model_scroll.get_max_content_height() == 260, model_scroll.get_max_content_height()
         assert not app.backend.session and not app.backend.used and not app.backend.status.models
         cache = catalog_path()
         assert cache.stat().st_mode & 0o777 == 0o600, oct(cache.stat().st_mode)
@@ -133,16 +136,16 @@ def run():
         assert pill_text(app) == "First · High", pill_text(app)
         assert app.agent_thinking_label.get_visible() and app.agent_thinking_label.get_label() == "· High"
         # Choosing before a chat saves the choice for new chats and updates the pill at once.
-        rows = list(app.popover_rows["model"])
-        app.popover_rows["model"].emit("row-activated", rows[1])
+        rows = list(app.picker_rows["model"])
+        app.picker_rows["model"].emit("row-activated", rows[1])
         assert app.backend.preferred_config["model"] == "b" and pill_text(app) == "Second · High"
         assert Settings.load(app.preferences_path).agent["agy"].model == "b"
-        app.popover_rows["mode"].buttons["plan"].set_active(True)
+        app.picker_rows["mode"].buttons["plan"].set_active(True)
         assert app.backend.preferred_config["mode"] == "plan" and "Mode: Plan" in app.agent_button.get_tooltip_text()
-        app.popover_rows["mode"].buttons["default"].set_active(True)
-        app.popover_rows["model"].emit("row-activated", rows[0])
+        app.picker_rows["mode"].buttons["default"].set_active(True)
+        app.picker_rows["model"].emit("row-activated", rows[0])
         assert pill_text(app) == "First · High"
-        app.agent_popover.popdown()
+        app.close_agent_picker()
         yield
         focus = app.window.get_focus()
         assert focus is app.editor or (focus and focus.is_ancestor(app.editor)), focus
@@ -173,19 +176,19 @@ def run():
             yield
         assert app.backend.model == "a" and app.backend.status.commands == {"review": "review"}
         # During a chat the same menu changes the live session.
-        app.agent_button.popup()
+        app.agent_button.emit("clicked")
         yield
-        assert app.popover_rows["thought_level"].current == "high"
-        app.popover_rows["thought_level"].buttons["low"].set_active(True)
+        assert app.picker_rows["thought_level"].current == "high"
+        app.picker_rows["thought_level"].buttons["low"].set_active(True)
         while app.backend.pending:
             yield
         assert app.backend.status.thought_level == "low" and pill_text(app) == "First · Low"
         assert Settings.load(app.preferences_path).agent["agy"].thought_level == "low"
-        app.popover_rows["thought_level"].buttons["high"].set_active(True)
+        app.picker_rows["thought_level"].buttons["high"].set_active(True)
         while app.backend.pending:
             yield
         assert app.backend.status.thought_level == "high"
-        app.agent_popover.popdown()
+        app.close_agent_picker()
         # Local actions stay separate from advertised agent commands.
         app.begin_search("/rev")
         assert any(row[0] == "/review" for row in app.rows), app.rows

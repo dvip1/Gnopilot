@@ -55,7 +55,7 @@ CSS = """
 /* A one-line draft must not inherit the scrollbar's minimum height, or the cursor rides above the
    placeholder. The slider still shows once a long draft scrolls. */
 .composer scrollbar.vertical slider { min-height: 12px; }
-.agent-pill > button, .space-pill { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; }
+.agent-pill, .space-pill { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; }
 .agent-pill image { opacity: .55; }
 .agent-pill image.agent-icon, .agent-icon { opacity: 1; }
 .space-pill { box-shadow: inset 0 0 0 1px var(--border-color); margin-right: 2px; }
@@ -67,6 +67,18 @@ CSS = """
 .agent-popover .check { color: var(--accent-color); }
 .agent-popover .empty { margin: 2px 8px 6px 8px; }
 .agent-popover .footer { margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--border-color); }
+.agent-picker { background-color: var(--dialog-bg-color, var(--window-bg-color));
+                 border-radius: 12px; }
+.agent-picker-surface { background-color: var(--dialog-bg-color, var(--window-bg-color));
+                        border-radius: 12px; }
+.agent-picker .boxed-list { background-color: var(--view-bg-color); }
+.agent-picker .section { margin: 6px 0 2px; }
+.agent-picker .choices { margin: 0 0 4px; }
+.agent-picker .choices button { min-height: 32px; }
+.agent-picker row { min-height: 42px; padding: 0 12px; }
+.agent-picker .check { color: var(--accent-color); }
+.agent-picker .empty { margin: 4px 0; }
+.agent-picker .footer { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border-color); }
 .choices { margin: 0 6px 2px 6px; }
 .choices button { min-height: 28px; padding: 0 11px; border-radius: 99px; }
 .choices button:checked { color: var(--accent-color); }
@@ -234,9 +246,16 @@ CSS = """
 .topic-add:hover { opacity: 1; }
 .topic-chat-row { padding-left: 6px; }
 row.collapsed-anchor { min-height: 0; padding: 0; margin: 0; }
-.space-crumb button { min-height: 20px; min-width: 20px; padding: 0 6px; border-radius: 99px; }
-.space-crumb .crumb-main { border-radius: 99px 0 0 99px; padding-right: 4px; }
-.space-crumb .crumb-drop { border-radius: 0 99px 99px 0; padding-left: 3px; padding-right: 6px; }
+.app-titlebox { padding: 8px 0 8px; }
+.app-conversation-title { font-size: 1.1em; font-weight: 600; }
+.space-crumb { background: alpha(currentColor, .055); border-radius: 99px;
+               box-shadow: inset 0 0 0 1px alpha(currentColor, .08); }
+.space-crumb button { min-height: 26px; min-width: 22px; padding: 0 8px;
+                      font-size: .86em; font-weight: 500; }
+.space-crumb .crumb-main { border-radius: 99px 0 0 99px; padding: 0 8px 0 10px; }
+.space-crumb .crumb-drop { border-radius: 0 99px 99px 0; padding: 0 6px;
+                           box-shadow: inset 1px 0 alpha(currentColor, .10); }
+.space-crumb button:not(:hover):not(:focus-visible) { color: var(--dim-fg-color, alpha(currentColor, .75)); }
 .filed { padding: 3px 6px 3px 10px; border-radius: 99px; background: var(--card-bg-color);
          box-shadow: inset 0 0 0 1px var(--border-color); }
 .filed-icon, .space-accent-icon { color: var(--accent-color); }
@@ -823,9 +842,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.consume_selection()
         elif (self.was_active and not getattr(self, "raising", False) and not self.modal
               and not window.get_visible_dialog()
-              and not (getattr(self, "agent_popover", None) and self.agent_popover.get_visible())
               and not (getattr(self, "_space_popover", None) and self._space_popover.get_visible())
-              and not (getattr(self, "agent_button", None) and self.agent_button.get_active())
               and not (self.card_host.active and self.card_host.active.dialog)):
             self.voice_end(True)
             if not self.pinned and not self.app_mode and self.settings.general.dismiss:
@@ -1403,6 +1420,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if self.visual_bridge:
                 self.visual_bridge.bind(self.backend.instance_id, self.backend.session)
             self.update_agent_button()
+            if self.agent_picker is not None:
+                self.fill_agent_picker()
             self.update_space_ui()
             self.refresh_attachment_support()
             self.import_agent_chats()
@@ -1462,6 +1481,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
                 title = "Agent stopped" if value == "Stopped." else "An agent tool failed"
             self.inform(title, "oops" if self.failed else "asleep" if kind == "error" else "done")
             self.update_agent_button()
+            if self.agent_picker is not None:
+                self.fill_agent_picker()
             self.update_space_ui()
             self.refresh_attachment_support()
             if self.visual_bridge:
