@@ -11,35 +11,24 @@ from pydantic import ValidationError
 
 from . import credentials, doctor
 from .agents import PROVIDER_PREFIX, register_providers
-from .const import PROVIDER_KINDS, THEMES, WINDOW_SIZE
+from .const import DEFAULT_THEME, PROVIDER_KINDS, THEMES, WINDOW_SIZE
 from .settings import Provider, SLUG
+from .previews import WindowPreview
 from .theme import palette
 
 SAVE_FAILED = "Could not save preferences. Changes apply this session only."
 CSS = """
-.theme-card { padding: 6px; border-radius: 14px; }
-.theme-card .preview { border-radius: 10px; min-width: 132px; min-height: 80px;
-                       box-shadow: inset 0 0 0 1px var(--border-color); }
-.theme-card:selected { background: none; }
-.theme-card:selected .preview { box-shadow: 0 0 0 3px var(--accent-color); }
-.theme-card .side { min-width: 28px; border-radius: 10px 0 0 10px; }
-.theme-card .window { border-radius: 0 10px 10px 0; padding: 10px; }
-.theme-card .bubble { min-height: 18px; min-width: 64px; border-radius: 6px; }
-.theme-card .link { min-height: 5px; min-width: 40px; border-radius: 3px; }
-.theme-card .code { min-height: 5px; min-width: 76px; border-radius: 3px; background: alpha(currentColor, .15); }
+.choices { padding: 6px; }
+.choices.card { padding: 18px 12px; }
+.choice { padding: 6px; border-radius: 14px; }
+.choice:selected { background: none; }
+.choice .preview { border-radius: 9px; }
+.choice:selected .preview { outline: 3px solid var(--accent-color); outline-offset: 3px; }
+.choice .check { min-width: 20px; min-height: 20px; border-radius: 10px; margin: 6px; opacity: 0;
+                 background: var(--accent-bg-color); color: var(--accent-fg-color); }
+.choice:selected .check { opacity: 1; }
 .instructions { border-radius: 12px; padding: 10px 12px; }
 """
-
-
-def theme_css(dark):
-    rules = []
-    for ident in THEMES:
-        window, side, card, accent = palette(ident, dark)
-        rules.append(f".theme-{ident} .window {{ background: {window}; }}\n"
-                     f".theme-{ident} .side {{ background: {side}; }}\n"
-                     f".theme-{ident} .bubble {{ background: {card}; }}\n"
-                     f".theme-{ident} .link {{ background: {accent}; }}")
-    return CSS + "\n".join(rules)
 
 
 def bounds(model, field):
@@ -66,10 +55,13 @@ class Preferences(Adw.Dialog):
         self.settings = app.settings
         self.manager = Adw.StyleManager.get_default()
         self.css = Gtk.CssProvider()
+        self.css.load_from_string(CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
-        dark_handler = self.manager.connect("notify::dark", lambda *_: self.refresh_css())
-        self.refresh_css()
+        self.previews = []
+        redraw = lambda *_: [preview.queue_draw() for preview in self.previews]
+        dark_handler = self.manager.connect("notify::dark", redraw)
+        accent_handler = self.manager.connect("notify::accent-color-rgba", redraw)
         self.after_close = None
         self.toasts = Adw.ToastOverlay()
 
@@ -113,15 +105,13 @@ class Preferences(Adw.Dialog):
 
         def closed(_):
             self.manager.disconnect(dark_handler)
+            self.manager.disconnect(accent_handler)
             Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(), self.css)
             app.dialog_closed(self)
             if self.after_close:
                 self.after_close()
         app.open_modal(self)
         self.connect("closed", closed)
-
-    def refresh_css(self):
-        self.css.load_from_string(theme_css(self.manager.get_dark()))
 
     def toast(self, title):
         self.toasts.add_toast(Adw.Toast(title=title))
@@ -250,29 +240,29 @@ class Preferences(Adw.Dialog):
                   lambda: self.close_then(self.app.show_setup))
 
     def appearance(self, page):
+        def halves(*modes):
+            return lambda: [(self.colours(self.settings.appearance.theme, dark), dark) for dark in modes]
+
+        def chosen_theme(ident):
+            self.update("appearance", "theme", ident, self.app.style)
+            for preview in self.previews:
+                preview.queue_draw()
+
         style = Adw.PreferencesGroup(title="Style")
         page.add(style)
-        toggles = Adw.ToggleGroup(valign=Gtk.Align.CENTER, homogeneous=True)
-        for name, label in (("system", "Follow system"), ("light", "Light"), ("dark", "Dark")):
-            toggles.add(Adw.Toggle(name=name, label=label))
-        toggles.set_active_name(self.settings.appearance.style)
-        toggles.connect("notify::active-name", lambda group, _: self.update(
-            "appearance", "style", group.get_active_name(), self.app.style))
-        style.add(toggles)
+        styles = self.choices((("system", "Follow system", halves(False, True)),
+                               ("light", "Light", halves(False)),
+                               ("dark", "Dark", halves(True))),
+                              self.settings.appearance.style, (152, 96),
+                              lambda ident: self.update("appearance", "style", ident, self.app.style))
+        styles.add_css_class("card")
+        style.add(styles)
 
         themes = Adw.PreferencesGroup(title="Theme", description="Applies to Gnopilot only")
         page.add(themes)
-        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, homogeneous=True,
-                           max_children_per_line=4, min_children_per_line=2,
-                           column_spacing=8, row_spacing=8)
-        for ident, (name, _, _) in THEMES.items():
-            card = self.theme_card(ident, name)
-            grid.append(card)
-            if ident == self.settings.appearance.theme:
-                grid.select_child(card)
-        grid.connect("child-activated", lambda _, card: self.update(
-            "appearance", "theme", card.theme, self.app.style))
-        themes.add(grid)
+        current = lambda ident: lambda: [(self.colours(ident, self.manager.get_dark()), self.manager.get_dark())]
+        themes.add(self.choices([(ident, name, current(ident)) for ident, (name, _, _) in THEMES.items()],
+                                self.settings.appearance.theme, (132, 84), chosen_theme))
 
         motion = Adw.PreferencesGroup(title="Motion")
         page.add(motion)
@@ -281,21 +271,33 @@ class Preferences(Adw.Dialog):
                     "Opening transitions, message motion and Pip" if system_motion
                     else "Turned off in GNOME Accessibility settings", self.app.update_motion)
 
-    def theme_card(self, ident, name):
-        preview = Gtk.Box(css_classes=["preview"], overflow=Gtk.Overflow.HIDDEN)
-        preview.append(Gtk.Box(css_classes=["side"]))
-        window = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True, css_classes=["window"])
-        window.append(Gtk.Box(css_classes=["bubble"], halign=Gtk.Align.END))
-        window.append(Gtk.Box(css_classes=["link"], halign=Gtk.Align.START))
-        window.append(Gtk.Box(css_classes=["code"], halign=Gtk.Align.START))
-        preview.append(window)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.append(preview)
-        box.append(Gtk.Label(label=name))
-        card = Gtk.FlowBoxChild(child=box, css_classes=["theme-card", f"theme-{ident}"])
-        card.update_property([Gtk.AccessibleProperty.LABEL], [f"{name} theme"])
-        card.theme = ident
-        return card
+    def colours(self, theme, dark):
+        """A theme's window, sidebar, card and accent colours; Adwaita keeps the system accent."""
+        window, sidebar, card, accent = palette(theme, dark)
+        return window, sidebar, card, self.manager.get_accent_color_rgba() if theme == DEFAULT_THEME else accent
+
+    def choices(self, items, selected, size, chosen):
+        """Drawn previews to pick one from, like the style choices in GNOME Settings."""
+        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, homogeneous=True,
+                           min_children_per_line=2, max_children_per_line=min(len(items), 4),
+                           column_spacing=6, row_spacing=6, css_classes=["choices"])
+        for ident, name, halves in items:
+            preview = WindowPreview(halves, *size)
+            self.previews.append(preview)
+            frame = Gtk.Overlay(child=preview, halign=Gtk.Align.CENTER)
+            frame.add_overlay(Gtk.Image(icon_name="object-select-symbolic", css_classes=["check"],
+                                        halign=Gtk.Align.END, valign=Gtk.Align.END))
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.append(frame)
+            box.append(Gtk.Label(label=name))
+            child = Gtk.FlowBoxChild(child=box, css_classes=["choice"])
+            child.update_property([Gtk.AccessibleProperty.LABEL], [name])
+            child.ident = ident
+            grid.append(child)
+            if ident == selected:
+                grid.select_child(child)
+        grid.connect("child-activated", lambda _, child: chosen(child.ident))
+        return grid
 
     def layout(self, page):
         column = Adw.PreferencesGroup(title="Conversation")

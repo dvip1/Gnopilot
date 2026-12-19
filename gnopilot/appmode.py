@@ -16,9 +16,10 @@ from .agents import driver_name
 from .answers import AnswerView, export_file
 from .const import (CHATS_LISTED, CHATS_SHOWN, CHATS_SIDEBAR_WIDTH, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW,
                     WINDOW_MIN_SIZE)
-from .desktop import chip_icon
+from .desktop import chip_icon, keycap
 from .palette import clear, ranked
 from .history import identity, local_time
+from .shortcuts import LOCAL
 from .spaces import humanize, list_spaces, split_space
 
 VERTICAL = Gtk.Orientation.VERTICAL
@@ -60,16 +61,42 @@ def day(stamp, today=None):
     return date.strftime("%-d %B %Y" if date.year != today.year else "%-d %B")
 
 
-def chat_detail(session, mixed, subtopic=None):
+def chat_time(session, today, headed):
+    """The time of day, or the day itself when no day heading above the row says it."""
     stamp = local_time(session.get("updatedAt"))
-    parts = []
-    if subtopic:
-        parts.append(subtopic)
-    if mixed or not stamp:
-        parts.append(driver_name(session["instance"]))
-    if stamp:
-        parts.append(stamp.strftime("%H:%M"))
-    return " · ".join(parts)
+    if not stamp:
+        return ""
+    days = (today - stamp.date()).days
+    if headed or days <= 0:
+        return stamp.strftime("%H:%M")
+    if days == 1:
+        return "Yesterday"
+    return stamp.strftime("%a" if days < 7 else "%-d %b")
+
+
+class ChatRow(Gtk.ListBoxRow):
+    """A chat in the sidebar: its title and time, then the agent and where it is filed."""
+
+    def __init__(self, indent=False):
+        super().__init__()
+        grid = Gtk.Grid(column_spacing=12, row_spacing=2, css_classes=["chat-row"])
+        if indent:
+            grid.add_css_class("topic-chat-row")
+        self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.time = Gtk.Label(xalign=1, css_classes=["caption", "dim-label", "numeric"])
+        self.detail = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["caption", "dim-label"])
+        grid.attach(self.title, 0, 0, 1, 1)
+        grid.attach(self.time, 1, 0, 1, 1)
+        grid.attach(self.detail, 0, 1, 2, 1)
+        self.set_child(grid)
+
+    def show_chat(self, session, place, time):
+        self.session = session
+        title = session.get("title") or "Untitled chat"
+        self.set_tooltip_text(title)
+        self.title.set_label(title)
+        self.time.set_label(time)
+        self.detail.set_label(" · ".join(filter(None, (driver_name(session["instance"]), place))))
 
 
 class _AppTitle(Gtk.Box):
@@ -151,13 +178,13 @@ class AppMode:
         self.chats_status = Gtk.Label(label="Loading conversations…", wrap=True, margin_top=24,
                                       margin_start=18, margin_end=18, css_classes=["dim-label"])
         self.chat_list.set_placeholder(self.chats_status)
-        self.chat_search = Gtk.SearchEntry(placeholder_text="Search chats", margin_start=12, margin_end=12,
-                                           margin_top=2, margin_bottom=4)
+        self.chat_search = Gtk.SearchEntry(placeholder_text="Search chats", margin_start=6, margin_end=6,
+                                           margin_top=2, margin_bottom=6)
         self.chat_search.connect("search-changed", lambda *_: self.draw_chats())
         self.chat_search.connect("stop-search", lambda *_: self.focus_editor())
 
         # Topics | Recent segmented view toggle
-        view_box = Gtk.Box(homogeneous=True, margin_start=12, margin_end=12, margin_bottom=6,
+        view_box = Gtk.Box(homogeneous=True, margin_start=6, margin_end=6, margin_bottom=6,
                            css_classes=["linked", "sidebar-switch"])
         topics_content = Gtk.Box(spacing=5, halign=Gtk.Align.CENTER)
         topics_content.append(Gtk.Image(icon_name="folder-symbolic", pixel_size=13))
@@ -188,6 +215,7 @@ class AppMode:
         self.new_button = new
         bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Chats"))
         bar.pack_end(new)
+        bar.pack_end(self.main_menu())
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh from the selected agent")
         refresh.connect("clicked", lambda *_: self.load_sessions(force=True))
         bar.pack_start(refresh)
@@ -282,38 +310,73 @@ class AppMode:
         self.window.connect("close-request", self.closing)
         self.build_empty_chat()
 
+    def main_menu(self):
+        """The primary menu: Preferences, Keyboard Shortcuts and About, as in other GNOME apps."""
+        menu = Gio.Menu()
+        for label, name, accel, callback in (
+                ("_Preferences", "preferences", LOCAL["preferences"][1], self.preferences),
+                ("_Keyboard Shortcuts", "shortcuts", LOCAL["shortcuts"][1], self.show_shortcuts),
+                ("_About Gnopilot", "about", None, lambda: self.preferences("about"))):
+            if not self.lookup_action(name):
+                action = Gio.SimpleAction.new(name, None)
+                action.connect("activate", lambda *_, run=callback: run())
+                self.add_action(action)
+            item = Gio.MenuItem.new(label, "app." + name)
+            if accel:
+                # Shown in the menu only; the window's key handler already runs these.
+                item.set_attribute_value("accel", GLib.Variant.new_string(accel))
+            menu.append_item(item)
+        return Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True,
+                              tooltip_text="Main Menu")
+
     # The empty chat: Pip, a question, and a few ways to start
 
     def build_empty_chat(self):
-        self.empty_chat = Gtk.Box(orientation=VERTICAL, spacing=12, vexpand=True, valign=Gtk.Align.CENTER,
+        self.empty_chat = Gtk.Box(orientation=VERTICAL, spacing=10, vexpand=True, valign=Gtk.Align.CENTER,
                                   visible=False, css_classes=["empty-chat"])
-        speech = Gtk.Label(label="Drop files on me, or press Alt+A for a screenshot.", halign=Gtk.Align.CENTER,
-                           css_classes=["speech", "caption", "arrive"])
         self.hero = Gtk.Button(halign=Gtk.Align.CENTER, css_classes=["flat", "pip-hero"], focus_on_click=False,
                                tooltip_text="Hi, I’m Pip")
         self.hero.connect("clicked", lambda button: button.get_child().perk())
+        figure = Gtk.Box(orientation=VERTICAL, halign=Gtk.Align.CENTER, css_classes=["pip-stage"])
+        figure.append(self.hero)
+        figure.append(Gtk.Box(halign=Gtk.Align.CENTER, css_classes=["pip-shadow"]))
+        stage = Gtk.Overlay(child=figure, halign=Gtk.Align.CENTER)
+        for index, (halign, valign, side, top) in enumerate((
+                (Gtk.Align.END, Gtk.Align.START, 18, 18),
+                (Gtk.Align.END, Gtk.Align.START, 6, 46),
+                (Gtk.Align.START, Gtk.Align.START, 30, 6))):
+            stage.add_overlay(Gtk.Label(label="✦", can_target=False, halign=halign, valign=valign,
+                                        margin_start=side, margin_end=side, margin_top=top,
+                                        css_classes=["sparkle", f"sparkle-{index}"]))
         self.empty_title = Gtk.Label(label="What should we work on?", css_classes=["title-1"], wrap=True,
                                      justify=Gtk.Justification.CENTER)
         self.empty_detail = Gtk.Label(css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER)
-        starts = Adw.WrapBox(child_spacing=8, line_spacing=8, halign=Gtk.Align.CENTER, margin_top=8)
-        for icon, title, action in (
-                ("edit-select-all-symbolic", "Attach what’s selected", lambda: self.run_action("selection")),
-                ("applets-screenshooter-symbolic", "Ask about a screenshot", lambda: self.run_action("screen")),
-                ("system-search-symbolic", "Find a local file", lambda: self.fill("/find ")),
-                ("view-paged-symbolic", "Compare numbers in a chart",
-                 lambda: self.fill("Compare these numbers in a bar chart: "))):
-            content = Adw.ButtonContent(icon_name=icon, label=title)
-            button = Gtk.Button(child=content, css_classes=["suggestion"])
+        starts = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        for index, (icon, title, keys, action) in enumerate((
+                ("selection-mode-symbolic", "Attach what’s selected in another app", LOCAL["selection"][0],
+                 lambda: self.run_action("selection")),
+                ("applets-screenshooter-symbolic", "Ask about a screenshot", LOCAL["screen"][0],
+                 lambda: self.run_action("screen")),
+                ("system-search-symbolic", "Find a local file", "/find", lambda: self.fill("/find ")),
+                ("x-office-spreadsheet-symbolic", "Compare numbers in a bar chart", None,
+                 lambda: self.fill("Compare these numbers in a bar chart: ")))):
+            content = Gtk.Box(spacing=12)
+            content.append(Gtk.Image(icon_name=icon))
+            content.append(Gtk.Label(label=title, xalign=0, hexpand=True, wrap=True))
+            if keys:
+                content.append(keycap(keys))
+            button = Gtk.Button(child=content, css_classes=["card", "start"])
             button.connect("clicked", lambda _, act=action: (act(), self.editor.grab_focus()))
-            starts.append(button)
-        for widget in (speech, self.hero, self.empty_title, self.empty_detail, starts):
+            starts.attach(button, index % 2, index // 2, 1, 1)
+        for widget in (stage, self.empty_title, self.empty_detail,
+                       Adw.Clamp(child=starts, maximum_size=640, margin_top=14)):
             self.empty_chat.append(widget)
         self.root.insert_child_after(self.empty_chat, self.heading)
         self.draw_hero()
 
     def draw_hero(self, *_):
         if getattr(self, "hero", None) is not None:
-            self.hero.set_child(companion.Pip(self.window.pip_state, 128))
+            self.hero.set_child(companion.Pip(self.window.pip_state, 112))
 
     def sync_empty_chat(self, start):
         shown = self.app_mode and start
@@ -330,10 +393,11 @@ class AppMode:
             model = self.agent_label.get_label()
             if model not in (self.backend.driver.name, "Set up", "Sign in"):
                 detail.append(model)
+        detail = [GLib.markup_escape_text(part) for part in detail]
         info = self.current_space_info()
         if info:
-            detail.append("in " + info.breadcrumb)
-        self.empty_detail.set_label(" · ".join(detail))
+            detail.append("in <b>" + GLib.markup_escape_text(info.breadcrumb) + "</b>")
+        self.empty_detail.set_markup(" · ".join(detail))
 
     def perk_hero(self):
         if self.empty_chat.get_visible() and self.window.pip_state == "idle":
@@ -533,8 +597,13 @@ class AppMode:
         self.chats_status.set_label("No matching chats." if self.sessions else "No conversations yet.")
         today = datetime.date.today()
         visible = sessions[:CHATS_SHOWN]
-        mixed = len({s["instance"] for s in self.sessions}) > 1
         active = (self.backend.instance_id, self.backend.session)
+
+        def place(session):
+            top, _ = split_space(self.chat_space(session) or "")
+            if not top:
+                return "General"
+            return space_catalog[top].title if top in space_catalog else humanize(top)
 
         if topics_mode:
             # Group chats by top-level directory (topic), ordered by most-recent activity, General last.
@@ -574,12 +643,8 @@ class AppMode:
                     if row is None:
                         break
                     row.session = session
-                    title = session.get("title") or "Untitled chat"
-                    row.set_tooltip_text(title)
-                    box = row.get_child()
                     if not collapsed:
-                        box.get_first_child().set_label(title)
-                        box.get_last_child().set_label(chat_detail(session, mixed, sub))
+                        row.show_chat(session, sub, chat_time(session, today, False))
                         if identity(session) == active:
                             self.chat_list.select_row(row)
                 return
@@ -589,10 +654,10 @@ class AppMode:
             clear_rows(self.chat_list)
             self._chat_row_ids = target_ids
             for session, sub, gkey, gtitle, count, is_proj, collapsed in display_rows:
-                title = session.get("title") or "Untitled chat"
-                row = Gtk.ListBoxRow(tooltip_text="" if collapsed else title,
-                                     activatable=not collapsed, selectable=not collapsed)
-                row.session = session
+                row = ChatRow(indent=True)
+                row.show_chat(session, sub, chat_time(session, today, False))
+                row.set_activatable(not collapsed)
+                row.set_selectable(not collapsed)
                 row.group_mode = "topics"
                 row.group_key = gkey
                 row.group_title = gtitle
@@ -600,13 +665,9 @@ class AppMode:
                 row.group_is_project = is_proj
                 row.group_collapsed = collapsed
                 row.day_label = None
-                box = Gtk.Box(orientation=VERTICAL, spacing=1,
-                              css_classes=["chat-row", "topic-chat-row"], visible=not collapsed)
-                box.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
-                box.append(Gtk.Label(label=chat_detail(session, mixed, sub), xalign=0,
-                                     ellipsize=Pango.EllipsizeMode.END, css_classes=["caption", "dim-label"]))
-                row.set_child(box)
                 if collapsed:
+                    row.get_child().set_visible(False)
+                    row.set_tooltip_text(None)
                     row.add_css_class("collapsed-anchor")
                 self.chat_list.append(row)
                 if not collapsed and identity(session) == active:
@@ -622,17 +683,11 @@ class AppMode:
                 row = self.chat_list.get_row_at_index(idx)
                 if row is None:
                     break
-                row.session = session
-                title = session.get("title") or "Untitled chat"
-                row.set_tooltip_text(title)
                 new_day = day(session.get("updatedAt"), today)
                 if row.day_label != new_day:
                     row.day_label = new_day
                     self.chat_list.invalidate_headers()
-                detail = chat_detail(session, mixed)
-                box = row.get_child()
-                box.get_first_child().set_label(title)
-                box.get_last_child().set_label(detail)
+                row.show_chat(session, place(session), chat_time(session, today, True))
                 if identity(session) == active:
                     self.chat_list.select_row(row)
             return
@@ -641,16 +696,10 @@ class AppMode:
         clear_rows(self.chat_list)
         self._chat_row_ids = target_ids
         for session in visible:
-            title = session.get("title") or "Untitled chat"
-            row = Gtk.ListBoxRow(tooltip_text=title)
-            row.session = session
+            row = ChatRow()
+            row.show_chat(session, place(session), chat_time(session, today, True))
             row.group_mode = "recent"
             row.day_label = day(session.get("updatedAt"), today)
-            box = Gtk.Box(orientation=VERTICAL, spacing=1, css_classes=["chat-row"])
-            box.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
-            box.append(Gtk.Label(label=chat_detail(session, mixed), xalign=0, ellipsize=Pango.EllipsizeMode.END,
-                                 css_classes=["caption", "dim-label"]))
-            row.set_child(box)
             self.chat_list.append(row)
             if identity(session) == active:
                 self.chat_list.select_row(row)

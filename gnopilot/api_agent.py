@@ -114,7 +114,8 @@ def stream_openai(provider, key, model, system, history, cancelled):
     try:
         response = credentials.open_with_key(request, timeout=const.PROVIDER_TIMEOUT)
     except urllib.error.HTTPError as error:
-        raise ProviderError(status_message(error.code, error_detail(error)))
+        with error:
+            raise ProviderError(status_message(error.code, error_detail(error)))
     except (urllib.error.URLError, OSError):
         raise ProviderError("Can't reach the provider. Check your connection and its address.")
     with response:

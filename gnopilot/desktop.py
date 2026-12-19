@@ -138,6 +138,10 @@ def background(task, done, error):
     threading.Thread(target=run, daemon=True).start()
 
 
+def keycap(text):
+    return Gtk.Label(label=text, css_classes=["keycap", "dim-label"], valign=Gtk.Align.CENTER)
+
+
 def chip_icon(name, block):
     text = block.get('text', '')
     if block.get('type') == 'image':
@@ -188,8 +192,11 @@ class Desktop:
         name = app_name.casefold()
         return any(word in name for word in self.settings.capture.protected_apps)
 
-    def preferences(self):
-        Preferences(self).present(self.window)
+    def preferences(self, page=None):
+        dialog = Preferences(self)
+        if page:
+            dialog.stack.set_visible_child_name(page)
+        dialog.present(self.window)
 
     def show_shortcuts(self):
         dialog = shortcuts_dialog()

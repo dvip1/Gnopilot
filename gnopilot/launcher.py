@@ -19,7 +19,7 @@ from .interactive import CARD_HINT, LEGACY_HINT, CardHost
 from . import companion
 from .appmode import AppMode
 from .shortcuts import CAPTURES, action_tip, configured
-from .desktop import Desktop
+from .desktop import Desktop, keycap
 from .palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS
 from .spaces import (
     detect_space_change,
@@ -145,22 +145,38 @@ CSS = """
 .app .composer:focus-within { box-shadow: inset 0 0 0 1px var(--accent-color), 0 2px 8px var(--shade-color); }
 .app .permission { margin: 0 16px 12px 16px; }
 .side-heading { margin: 14px 6px 4px 6px; }
-.chat-day { margin: 16px 14px 6px 14px; }
-.chats { padding: 0 0 18px 0; }
-.chat-row { padding-top: 6px; padding-bottom: 6px; }
-.chat-count { padding: 8px 18px 12px 18px; }
+/* Sidebar: libadwaita's 6px gutter (header buttons, row inset) with 12px headings */
+.chat-day { margin: 18px 12px 6px 12px; }
+.chats { padding-bottom: 18px; }
+.chat-row { padding-top: 8px; padding-bottom: 8px; }
+.chat-count { padding: 8px 12px 12px 12px; }
 .context { padding: 4px 14px 18px 14px; }
 .context row { min-height: 48px; }
 
 /* Empty chat: Pip, a question and a few starting points */
 .empty-chat { padding: 24px; }
-.empty-chat .pip-hero { min-width: 140px; min-height: 140px; padding: 0; border-radius: 70px; background: none; }
-.empty-chat .speech { padding: 8px 14px; border-radius: 12px; background: var(--card-bg-color);
-                      box-shadow: inset 0 0 0 1px var(--border-color); }
-.empty-chat .suggestion { min-height: 40px; padding: 0 14px; border-radius: 12px; }
+.empty-chat .pip-stage { padding: 0 40px; }
+.empty-chat .pip-hero { min-width: 132px; min-height: 132px; padding: 0; border-radius: 66px; background: none; }
+.empty-chat .pip-shadow { min-width: 72px; min-height: 9px; margin-top: -4px; border-radius: 50%;
+                          background: color-mix(in srgb, currentColor 12%, transparent); }
+.empty-chat .sparkle { color: var(--accent-color); font-size: 22px; }
+.empty-chat .sparkle-1 { font-size: 14px; }
+.empty-chat .sparkle-2 { font-size: 11px; color: color-mix(in srgb, currentColor 45%, transparent); }
+.empty-chat .start { padding: 12px 14px; font-weight: normal; }
+.motion .empty-chat .pip-hero { animation: float 3600ms ease-in-out infinite; }
+.motion .empty-chat .pip-shadow { animation: shadow 3600ms ease-in-out infinite; }
+.motion .empty-chat .sparkle { animation: twinkle 2600ms ease-in-out infinite; }
+.motion .empty-chat .sparkle-1 { animation-delay: 900ms; }
+.motion .empty-chat .sparkle-2 { animation-delay: 1700ms; }
+@keyframes float { 0%, 100% { transform: none; } 50% { transform: translateY(-8px); } }
+@keyframes shadow { 0%, 100% { transform: none; opacity: 1; } 50% { transform: scale(0.8, 0.7); opacity: 0.6; } }
+@keyframes twinkle {
+    0%, 100% { opacity: 0.25; transform: scale(0.6); }
+    50% { opacity: 1; transform: scale(1.1) rotate(25deg); }
+}
 
 /* Spaces: Topics sidebar, breadcrumb, filing badge, and README layers */
-.topic-header { margin: 8px 6px 2px 6px; }
+.topic-header { margin: 12px 6px 2px 6px; }
 .topic-header-btn { padding: 2px 6px; min-height: 28px; border-radius: 8px; }
 .topic-add { min-width: 26px; min-height: 26px; padding: 0; border-radius: 7px; opacity: 0.55; }
 .topic-add:hover, .topic-add:focus-visible { opacity: 1; }
@@ -174,7 +190,6 @@ row.collapsed-anchor { min-height: 0; padding: 0; margin: 0; }
 .filed-icon, .space-accent-icon { color: var(--accent-color); }
 .filed-act { min-height: 24px; min-width: 24px; padding: 0 8px; border-radius: 99px; }
 .space-tag { padding: 2px 7px; border-radius: 99px; box-shadow: inset 0 0 0 1px var(--border-color); }
-.space-tag.accent { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color); }
 .space-action { min-height: 32px; }
 .space-empty-card { padding: 14px 12px; border-radius: 12px; background: var(--card-bg-color); }
 .layer-num { min-width: 22px; min-height: 22px; border-radius: 11px; box-shadow: inset 0 0 0 1px var(--border-color); }
@@ -249,10 +264,6 @@ def label(text="", *styles):
 def scroll(child, limit):
     return Gtk.ScrolledWindow(child=child, propagate_natural_height=True,
                               max_content_height=limit, hscrollbar_policy=Gtk.PolicyType.NEVER)
-
-
-def keycap(text):
-    return Gtk.Label(label=text, css_classes=["keycap", "dim-label"], valign=CENTER)
 
 
 def instructions_hint(text):

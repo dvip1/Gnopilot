@@ -175,6 +175,7 @@ def transcribe_hosted(wav, voice):
         with credentials.open_with_key(request, timeout=VOICE_TIMEOUT) as response:
             text = json.loads(response.read(1 << 20)).get("text", "")
     except urllib.error.HTTPError as error:
+        error.close()
         if error.code in (401, 403):
             raise RuntimeError("The dictation service refused the API key. Replace it in Preferences → Voice.") from None
         raise RuntimeError(f"Dictation service error {error.code}.") from None

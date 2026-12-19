@@ -31,11 +31,8 @@ def _heading(title, aside=None):
     return box
 
 
-def _tag(text, accent=False):
-    classes = ["space-tag", "caption-heading"]
-    if accent:
-        classes.append("accent")
-    return Gtk.Label(label=text, valign=CENTER, css_classes=classes)
+def _tag(text):
+    return Gtk.Label(label=text, valign=CENTER, css_classes=["space-tag", "caption-heading", "dim-label"])
 
 
 class SpacesUI:
@@ -515,7 +512,7 @@ class SpacesUI:
                 icon_name="emblem-symbolic-link-symbolic" if info.is_project else "folder-symbolic",
                 css_classes=["space-accent-icon"],
             ))
-            row.add_suffix(_tag(kind_tag, accent=True))
+            row.add_suffix(_tag(kind_tag))
             card.append(row)
             if info.is_project:
                 repo_row = Adw.ActionRow(

@@ -239,6 +239,7 @@ class RedirectTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as caught:
             credentials.open_with_key(request, timeout=5)
         self.assertEqual(caught.exception.code, 307)
+        caught.exception.close()
         server.server_close()
 
 
