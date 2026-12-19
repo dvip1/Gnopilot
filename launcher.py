@@ -1,5 +1,4 @@
 #!/usr/bin/python3
-import random
 import sys
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--doctor"]:
@@ -18,7 +17,7 @@ from backend import Hermes
 from interactive import CARD_HINT, LEGACY_HINT, CardHost
 import companion
 from appmode import AppMode
-from shortcuts import CAPTURES, LOCAL, configured, empty_hint
+from shortcuts import CAPTURES, action_tip, configured
 from desktop import Desktop
 from palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS
 
@@ -28,31 +27,19 @@ CSS = """
 .hermes { --surface: alpha(currentColor, .075); --raised: alpha(currentColor, .045);
           --sunken: alpha(black, .06); --hairline: alpha(currentColor, .08); }
 
-/* Start view */
-.handle { padding: 8px 7px 4px; }
-.grip { background: alpha(currentColor, .16); border-radius: 2px; }
+/* Drag handle */
+.handle { padding: 7px 7px 2px; }
+.grip { background: alpha(currentColor, .14); border-radius: 2px; }
 .handle:hover .grip { background: var(--accent-color); }
-.pin:checked { color: var(--accent-color); background: alpha(var(--accent-color), .14); }
-.starters { padding: 0 14px 14px; }
-.starters button { border-radius: 12px; padding: 12px; background: var(--raised); font-weight: 600; }
-.motion .starters button { transition: background-color 160ms ease-out, transform 160ms ease-out; }
-.starters button:hover { background: var(--surface); }
-.starters button image { opacity: .75; }
-.motion .starters button:hover { transform: translateY(-1px); }
-.motion .starters button:active { transform: scale(0.97); }
 .motion .pip-button:active { transform: scale(0.9); }
 
-.starting .composer { padding: 6px 14px 14px; }
-.starting .composer textview, .starting .hint { font-size: 1.2em; }
-.shortcuts { padding: 6px 8px; background: var(--sunken); box-shadow: inset 0 1px var(--hairline); }
-.shortcuts button { padding: 0 10px; min-height: 32px; border-radius: 8px; font-weight: 400;
-                    color: alpha(currentColor, .8); }
-.shortcuts button:hover, .shortcuts button:focus-visible { color: currentColor; background: var(--raised); }
-.shortcuts .keycap { margin-left: 2px; }
-.key-hint { padding: 0 16px 10px; font-size: 0.82em; }
-
-/* Composer */
-.composer { padding: 10px 14px; }
+/* Composer: one calm card. The draft on top, a quiet toolbar underneath. */
+.composer { padding: 2px 12px 10px 12px; }
+.composer-tools { min-height: 34px; }
+.quiet { min-width: 32px; min-height: 32px; padding: 0; border-radius: 8px; color: alpha(currentColor, .6); }
+.quiet:hover, .quiet:focus-visible { color: currentColor; background: var(--raised); }
+.pin:checked { color: var(--accent-color); background: alpha(var(--accent-color), .14); }
+.mic-button.recording { color: var(--accent-color); background: alpha(var(--accent-bg-color), .16); }
 .dropping { box-shadow: inset 0 0 0 2px var(--accent-color);
             background: alpha(var(--accent-bg-color), .1); }
 .composer textview, .composer text { background: transparent; }
@@ -63,18 +50,34 @@ CSS = """
    placeholder. The slider still shows once a long draft scrolls. */
 .composer scrollbar.vertical slider { min-height: 12px; }
 .slash-hint { font-size: 0.9em; }
-.agent-pill { min-height: 32px; padding: 0 8px 0 12px; border-radius: 99px; font-weight: 500;
-              font-size: 0.92em; color: alpha(currentColor, .72); }
-.agent-pill:hover, .agent-pill:focus-visible { color: currentColor; background: var(--raised); }
+.agent-pill > button { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; font-weight: 500;
+                       font-size: 0.92em; color: alpha(currentColor, .7); }
+.agent-pill > button:hover, .agent-pill > button:focus-visible, .agent-pill > button:checked {
+    color: currentColor; background: var(--raised); }
 .agent-pill image { opacity: .55; }
-.pip-button { min-width: 44px; min-height: 44px; padding: 0; border-radius: 22px; background: var(--raised); }
+.agent-popover > contents { padding: 6px 6px 4px 6px; }
+.agent-popover .section { margin: 8px 8px 4px 8px; }
+.agent-popover list { background: none; }
+.agent-popover row { border-radius: 8px; min-height: 34px; padding: 0 8px; }
+.agent-popover row:selected { background: none; }
+.agent-popover row:hover { background: var(--raised); }
+.agent-popover .check { color: var(--accent-color); }
+.agent-popover .empty { margin: 2px 8px 6px 8px; }
+.agent-popover .footer { margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--hairline); }
+.agent-popover .footer button { font-weight: 400; }
+.choices { margin: 0 6px 2px 6px; }
+.choices button { min-height: 28px; padding: 0 11px; border-radius: 99px; font-weight: 500; font-size: 0.92em;
+                  background: var(--raised); }
+.choices button:hover { background: var(--surface); }
+.choices button:checked { background: alpha(var(--accent-bg-color), .2); color: var(--accent-color); }
+.pip-button { min-width: 34px; min-height: 34px; padding: 0; border-radius: 17px; background: none; }
 .motion .pip-button { transition: background-color 200ms ease-out; }
 .pip-button:hover { background: var(--surface); }
 .pip-button.attention { background: alpha(var(--warning-color), .2); }
 .pip-button.listening { background: alpha(var(--accent-bg-color), .16); }
 .pip-button.oops { background: alpha(var(--error-color), .12); }
 .divider { background: var(--hairline); }
-.send { min-width: 40px; min-height: 40px; padding: 0; }
+.send { min-width: 34px; min-height: 34px; padding: 0; margin-left: 2px; }
 .motion .send { transition: background-color 160ms ease-out, color 160ms ease-out; }
 .send:disabled { background: var(--raised); color: alpha(currentColor, .4); }
 .send.busy { background: alpha(var(--error-color), .14); color: var(--error-color); }
@@ -148,11 +151,9 @@ CSS = """
 
 /* App window: the same pieces, laid out as a reading column with a floating composer */
 .app .thread { padding: 18px 24px 24px 24px; }
-.app .composer { margin: 0 16px 12px 16px; padding: 10px 12px; border-radius: 18px; background: var(--raised);
-                 box-shadow: inset 0 0 0 1px var(--hairline); }
+.app .composer { margin: 0 16px 14px 16px; padding: 8px 10px 8px 10px; border-radius: 18px;
+                 background: var(--raised); box-shadow: inset 0 0 0 1px var(--hairline); }
 .app .composer:focus-within { box-shadow: inset 0 0 0 1px alpha(var(--accent-color), .45); }
-.app .starters { padding: 0 16px 12px; }
-.app .shortcuts { background: none; box-shadow: none; padding: 0 12px 12px; }
 .app .permission { margin: 0 16px 12px 16px; }
 .app .palette-footer { background: none; }
 .side-heading { margin: 14px 6px 4px 6px; font-size: .86em; }
@@ -203,13 +204,7 @@ CSS = """
 VERTICAL = Gtk.Orientation.VERTICAL
 CENTER = Gtk.Align.CENTER
 END = Gtk.Align.END
-GREETINGS = (
-    "What are we up to today?",
-    "Ask me anything, or drop a file in…",
-    "Got a task? Describe it and I’ll get going…",
-    "Hold Ctrl+Space and just say it…",
-    "Curious about something? Ask away…",
-)
+PLACEHOLDER = "Ask anything…"
 # One status line, derived from what the agent is actually doing. (text, icon)
 PHASES = {
     "connecting": ("Connecting to agent…", "network-transmit-receive-symbolic"),
@@ -349,7 +344,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
     def draw_pip(self, *_):
         state = self.window.pip_state
         label = companion.LABELS[state]
-        self.mark.set_child(companion.Pip(state, 30))
+        self.mark.set_child(companion.Pip(state, 24))
         # The round well behind Pip picks up the state's colour, so the mood reads at a glance.
         self.mark.set_css_classes(["flat", "circular", "pip-button", state.removesuffix("-img")])
         self.mark.set_tooltip_text(label + " · Quick actions (/) · Hold Ctrl+Space to dictate")
@@ -357,6 +352,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
                                   [label, "Quick actions (/) · Hold Ctrl+Space to dictate"])
 
     def update_pip(self):
+        if getattr(self, "mic_button", None) is not None:
+            self.sync_mic()
         state = companion.status(self.approvals, self.slumped, self.recording, self.busy,
                                  self.caught, self.answer_ready, self.backend.unavailable)
         if state != self.window.pip_state:
@@ -415,8 +412,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             self.slump(True)
         self.update_pip()
         self.withdraw_notification('hermes-turn')
-        if self.welcome_shown(self.key_hint):
-            self.key_hint.set_label(empty_hint(configured()))
+        self.update_tool_tips()
         self.window.present()
         self.editor.grab_focus()
 
@@ -438,8 +434,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             if self.resize_animation:
                 self.resize_animation.skip()
         self.reveal.set_transition_duration(170 if enabled else 0)
-        for row in self.welcome_rows:
-            row.set_transition_duration(WELCOME_MS if enabled else 0)
 
     def animate_open(self, *_):
         if self.fade:
@@ -481,7 +475,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         root = Gtk.Box(orientation=VERTICAL, width_request=width, css_classes=["hermes"])
         self.root = root
         self.fade = None
-        self.welcome_rows = []
         self.grow_pending = False
         self.window.set_content(root)
         grip = Gtk.Box(width_request=36, height_request=4, halign=CENTER, css_classes=["grip"])
@@ -530,17 +523,21 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.update_motion()
         self.window.get_settings().connect("notify::gtk-enable-animations", self.update_motion)
         self.root.connect("map", self.animate_open)
-        bar = Gtk.Box(spacing=8, css_classes=["composer"])
+        bar = Gtk.Box(orientation=VERTICAL, spacing=2, css_classes=["composer"])
+        self.composer = bar
         root.append(bar)
-        self.mark = Gtk.Button(css_classes=["flat", "circular", "pip-button"], valign=CENTER)
+        line = Gtk.Box(spacing=6)
+        bar.append(line)
+        self.mark = Gtk.Button(css_classes=["flat", "circular", "pip-button"], valign=Gtk.Align.START,
+                               focus_on_click=False)
         self.caught = self.catch_timer = self.oops_timer = None
         self.slumped = False
         self.window.connect("notify::pip-state", self.draw_pip)
         self.draw_pip()
         self.mark.connect("clicked", lambda *_: self.toggle_menu())
-        bar.append(self.mark)
+        line.append(self.mark)
         self.editor = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
-                                   top_margin=5, bottom_margin=5)
+                                   top_margin=6, bottom_margin=6)
         self.editor.update_property(
             [Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
             ["Message to agent", "Enter sends · Shift+Enter adds a line · / opens quick actions"])
@@ -567,58 +564,81 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.slash.append(Gtk.Label(label="actions", css_classes=["caption"]))
         placeholder.append(self.slash)
         overlay.add_overlay(placeholder)
-        bar.append(overlay)
-        self.button = Gtk.Button(valign=CENTER, css_classes=["circular", "send"], focus_on_click=False)
-        self.button.connect("clicked", lambda *_: self.action())
-        self.pin_icon = Gtk.ToggleButton(icon_name="view-pin-symbolic", valign=CENTER,
-                                         css_classes=["flat", "circular", "pin"],
-                                         tooltip_text="Pin window (Ctrl+P)")
-        self.pin_icon.update_property([Gtk.AccessibleProperty.LABEL], ["Pin window"])
-        self.pin_icon.connect("toggled", lambda button: self.set_pinned(button.get_active()))
-        # Always beside the pin, in the start view and during a chat, so it is easy to find.
-        self.expand = Gtk.Button(icon_name="focus-windows-symbolic", valign=CENTER,
-                                       tooltip_text="Open in a window (Ctrl+E)", css_classes=["flat", "circular"])
-        self.expand.update_property([Gtk.AccessibleProperty.LABEL], ["Open in a window"])
-        self.expand.connect("clicked", lambda *_: self.set_app_mode(True))
-        bar.append(self.build_agent_button())
-        bar.append(self.expand)
-        bar.append(self.pin_icon)
-        bar.append(self.button)
-        self.starters = Gtk.Box(spacing=8, homogeneous=True, css_classes=["starters"])
-        for title, prompt, icon in (
-            ("Explain a concept", "Explain in plain language, with an example: ", "emoji-objects-symbolic"),
-            ("Compare options", "Compare these options in a table and recommend one: ", "view-dual-symbolic"),
-            ("Plan a task", "Show me the steps to ", "view-list-ordered-symbolic"),
-        ):
-            content = Gtk.Box(orientation=VERTICAL, spacing=10)
-            content.append(Gtk.Image(icon_name=icon, pixel_size=16, halign=Gtk.Align.START))
-            content.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
-            button = Gtk.Button(child=content, css_classes=["flat"], tooltip_text=prompt.strip())
-            button.connect("clicked", lambda _, draft=prompt: self.fill(draft))
-            self.starters.append(button)
-        root.append(self.welcome(self.starters))
-        # The empty state names the shortcuts that actually work on this desktop.
-        self.key_hint = Gtk.Label(label=empty_hint(configured()), xalign=0, wrap=True,
-                                  css_classes=["key-hint", "dim-label"])
-        root.append(self.welcome(self.key_hint))
-        self.build_shortcuts()
-        root.append(self.welcome(self.shortcuts))
+        line.append(overlay)
+        bar.append(self.build_tools())
         self.reveal.connect("notify::reveal-child", self.update_welcome)
         self.init_app_mode()
         self.reset()
         for widget in (self.history, self.chips, self.mic):
             widget.connect("notify::visible", self.update_welcome)
 
-    def welcome(self, widget):
-        """Wrap a start-view row so it folds away instead of vanishing in one frame."""
-        reveal = Gtk.Revealer(child=widget, reveal_child=True,
-                              transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
-                              transition_duration=WELCOME_MS if self.root.has_css_class("motion") else 0)
-        self.welcome_rows.append(reveal)
-        return reveal
+    def quiet_button(self, icon, accessible, callback, toggle=False):
+        kind = Gtk.ToggleButton if toggle else Gtk.Button
+        button = kind(icon_name=icon, valign=CENTER, focus_on_click=False, css_classes=["flat", "quiet"])
+        button.update_property([Gtk.AccessibleProperty.LABEL], [accessible])
+        button.connect("toggled" if toggle else "clicked", callback)
+        return button
 
-    def welcome_shown(self, widget):
-        return widget.get_parent().get_reveal_child()
+    def build_tools(self):
+        """The composer's bottom row: context on the left; agent, voice, window and Send on the right."""
+        tools = Gtk.Box(spacing=2, css_classes=["composer-tools"])
+        self.tool_buttons = {}
+        for action, icon, title in (("attach", "mail-attachment-symbolic", "Attach files"),
+                                    ("clipboard", "edit-paste-symbolic", "Attach clipboard"),
+                                    ("screen", "camera-photo-symbolic", "Capture screen"),
+                                    ("history", "document-open-recent-symbolic", "Recent chats")):
+            button = self.quiet_button(icon, title, lambda _, name=action: self.run_action(name))
+            self.tool_buttons[action] = button
+            tools.append(button)
+        # The app window keeps recent chats in its sidebar instead.
+        self.recent = self.tool_buttons["history"]
+        tools.append(Gtk.Box(hexpand=True))
+        tools.append(self.build_agent_button())
+        self.mic_button = self.quiet_button("audio-input-microphone-symbolic", "Dictate", self.toggle_voice)
+        self.mic_button.add_css_class("mic-button")
+        tools.append(self.mic_button)
+        # Compact only: open in a window, and pin against focus loss.
+        self.expand = self.quiet_button("focus-windows-symbolic", "Open in a window",
+                                        lambda *_: self.set_app_mode(True))
+        self.expand.set_tooltip_text("Open in a window (Ctrl+E)")
+        tools.append(self.expand)
+        self.pin_icon = self.quiet_button("view-pin-symbolic", "Pin window",
+                                          lambda button: self.set_pinned(button.get_active()), toggle=True)
+        self.pin_icon.add_css_class("pin")
+        self.pin_icon.set_tooltip_text("Pin window (Ctrl+P)")
+        tools.append(self.pin_icon)
+        self.button = Gtk.Button(valign=CENTER, css_classes=["circular", "send"], focus_on_click=False)
+        self.button.connect("clicked", lambda *_: self.action())
+        tools.append(self.button)
+        self.update_tool_tips()
+        return tools
+
+    def update_tool_tips(self):
+        """Tooltips name the shortcuts that work on this desktop right now, global ones included."""
+        found = configured()
+        tips = {"attach": action_tip("Attach files", "attach"),
+                "clipboard": action_tip("Attach clipboard", "clipboard") + "\n"
+                             + action_tip("Attach selected text", "selection", found),
+                "screen": action_tip("Capture screen", "screen", found),
+                "history": action_tip("Recent chats", "history")}
+        for action, tip in tips.items():
+            self.tool_buttons[action].set_tooltip_text(tip)
+        self.sync_mic()
+
+    def toggle_voice(self, *_):
+        if self.recording:
+            self.voice_end()
+            return
+        self.voice_start()
+        if self.recording:
+            self.notice("Listening… Click the microphone again to finish, or press Esc to discard.")
+        self.editor.grab_focus()
+
+    def sync_mic(self):
+        recording = bool(self.recording)
+        (self.mic_button.add_css_class if recording else self.mic_button.remove_css_class)("recording")
+        self.mic_button.set_tooltip_text("Finish dictating" if recording
+                                         else "Dictate (click, or hold Ctrl+Space)")
 
     def grow_history(self, *_):
         # The first message opens the thread from nothing, in step with the start view folding away.
@@ -636,42 +656,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.resize_animation.set_easing(Adw.Easing.EASE_OUT_CUBIC)
         self.resize_animation.play()
 
-    def build_shortcuts(self):
-        def shortcut(action, title):
-            content = Gtk.Box(spacing=7)
-            content.append(Gtk.Image(icon_name=ICONS[action]))
-            content.append(Gtk.Label(label=title))
-            keys = LOCAL[action][0] if action in LOCAL else None
-            if keys and action != "history":
-                content.append(keycap(keys.replace("+", " ")))
-            button = Gtk.Button(child=content, css_classes=["flat"],
-                                tooltip_text=f"{ACTIONS[action]} ({keys})" if keys else ACTIONS[action])
-            button.connect("clicked", lambda *_: self.run_action(action))
-            return button
-
-        self.shortcuts = Gtk.Box(spacing=2, css_classes=["shortcuts"])
-        actions = Adw.WrapBox(child_spacing=2, hexpand=True)
-        for action, title in (("attach", "Attach"), ("clipboard", "Clipboard"),
-                              ("screen", "Screenshot")):
-            actions.append(shortcut(action, title))
-        self.shortcuts.append(actions)
-        self.recent = shortcut("history", "Recent chats")
-        self.recent.get_child().append(keycap("Ctrl H"))
-        self.recent.set_tooltip_text("Resume a conversation (Ctrl+H)")
-        self.recent.set_valign(CENTER)
-        self.shortcuts.append(self.recent)
-
     def update_welcome(self, *_):
         empty = not self.buffer.get_char_count()
         start = not (self.history.get_visible() or self.reveal.get_reveal_child()
                      or self.busy or self.recording or self.items)
-        shortcuts_rev = self.shortcuts.get_parent()
-        if shortcuts_rev.get_reveal_child() != start:
-            shortcuts_rev.set_reveal_child(start)
-        show_starters = start and empty
-        for row in (self.starters.get_parent(), self.key_hint.get_parent()):
-            if row.get_reveal_child() != show_starters:
-                row.set_reveal_child(show_starters)
         # While dictating, the mic level and notice speak for themselves; no hints underneath.
         show_slash = (not start and empty and not self.busy and not self.recording
                       and not self.history.get_visible())
@@ -826,7 +814,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.tools = {}
         self.response = None
         self.update_divider()
-        self.hint.set_label(random.choice(GREETINGS))
+        self.hint.set_label(PLACEHOLDER)
         self.buffer.set_text("")
         self.changed()
         self.draw_context()
@@ -1166,6 +1154,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         return False
 
     def event(self, kind, value):
+        if kind == "catalog":
+            # Metadata only: it must not split a replayed message or flush a streaming answer.
+            self.store_catalog(value)
+            return
         if kind not in ("replay", "thinking") and self._replay_role is not None:
             self._flush_replay()
         if kind not in ("text", "thinking"):

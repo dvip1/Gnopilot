@@ -22,7 +22,7 @@ import tests  # noqa: E402  (fake agent command and GTK setup)
 from launcher import CSS, PHASES, PHASE_TEXT, Launcher, Hermes, GLib, Gtk, Gdk  # noqa: E402
 import companion  # noqa: E402
 import desktop  # noqa: E402
-from shortcuts import LOCAL, KEYS, empty_hint, binding_label  # noqa: E402
+from shortcuts import LOCAL, KEYS, action_tip, binding_label  # noqa: E402
 
 
 def rules(css):
@@ -40,12 +40,14 @@ class Headless(unittest.TestCase):
                     for selector in selectors.split(","):
                         self.assertTrue(selector.strip().startswith(".motion"), selectors)
 
-    def test_empty_hint_names_working_shortcuts(self):
-        self.assertEqual(empty_hint({}), "Alt+S attaches selected text · Alt+A captures the screen"
-                                         " · Ctrl+Space dictates")
-        line = empty_hint({"toggle": "Copilot", "selection": "Ctrl+Copilot"})
-        self.assertTrue(line.startswith("Copilot opens Hermes · Ctrl+Copilot attaches selected text from any app"))
-        self.assertIn("Alt+A captures the screen", line)
+    def test_tooltips_name_working_shortcuts(self):
+        self.assertEqual(action_tip("Capture screen", "screen"), "Capture screen (Alt+A)")
+        self.assertEqual(action_tip("Attach selected text", "selection", {"selection": "Ctrl+Copilot"}),
+                         "Attach selected text (Alt+S · Ctrl+Copilot from any app)")
+        self.assertEqual(action_tip("Agent", "nothing"), "Agent")
+        # No start-view prose names one agent while another is active.
+        import shortcuts
+        self.assertFalse(hasattr(shortcuts, "empty_hint"))
         self.assertEqual(binding_label("<Shift><Super>F23"), "Copilot")
         self.assertEqual(binding_label("not a binding"), "not a binding")
 
@@ -125,18 +127,27 @@ def gui():
             while app.root.get_opacity() <= 0.95:
                 yield
             app.fill("")
-            # 1.3 Empty state: real shortcuts, within the compact bounds.
-            assert app.welcome_shown(app.key_hint) and app.key_hint.get_label().endswith("Ctrl+Space dictates")
-            assert "Alt" in app.key_hint.get_label() or "Copilot" in app.key_hint.get_label()
+            # 1.3 Empty state: one calm composer card. Real shortcuts live in tooltips.
             for _ in range(3):
                 yield
-            assert 155 <= app.window.get_height() < 280, app.window.get_height()
-            labels = []
-            child = app.shortcuts.get_first_child().get_first_child()
-            while child:
-                labels.extend(w.get_label() for w in child.get_child() if isinstance(w, Gtk.Label))
-                child = child.get_next_sibling()
-            assert "Ctrl O" in labels and "Alt V" in labels and "Alt A" in labels, labels
+            assert 110 <= app.window.get_height() <= 160, app.window.get_height()
+            tips = {name: button.get_tooltip_text() for name, button in app.tool_buttons.items()}
+            assert "Ctrl+O" in tips["attach"] and "Alt+V" in tips["clipboard"], tips
+            assert "Alt+S" in tips["clipboard"] and "Alt+A" in tips["screen"] and "Ctrl+H" in tips["history"], tips
+            assert "Ctrl+Space" in app.mic_button.get_tooltip_text()
+            assert "Ctrl+E" in app.expand.get_tooltip_text() and "Ctrl+P" in app.pin_icon.get_tooltip_text()
+            # Clicking the mic records until clicked again, like holding Ctrl+Space.
+            with patch.object(desktop.subprocess, "Popen", return_value=FakeProc()), \
+                    patch.object(desktop, "transcribe", return_value=""), \
+                    patch.object(desktop, "recording_level", return_value=0.0):
+                app.mic_button.emit("clicked")
+                assert app.recording and app.mic_button.has_css_class("recording")
+                assert "microphone" in app.note.get_label()
+                app.mic_button.emit("clicked")
+                assert not app.recording and not app.mic_button.has_css_class("recording")
+                while app.capture is not None:
+                    yield
+            app.notice("")
             # No overlapping hints while recording.
             app.recording = True
             app.update_welcome()

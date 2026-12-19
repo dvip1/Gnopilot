@@ -196,12 +196,9 @@ class Shortcuts(unittest.TestCase):
         app = Mock()
         app.get_setting.return_value = True
         app.window.get_settings.return_value.get_property.return_value = False
-        app.welcome_rows = [Mock(), Mock()]
         Launcher.update_motion(app)
         app.root.remove_css_class.assert_called_once_with("motion")
         app.reveal.set_transition_duration.assert_called_once_with(0)
-        for row in app.welcome_rows:
-            row.set_transition_duration.assert_called_once_with(0)
         app.window.get_settings.return_value.get_property.return_value = True
         app.get_setting.return_value = False
         Launcher.update_motion(app)
@@ -641,16 +638,21 @@ def gui():
             assert app.window.get_visible()
             while not app.window.get_height():
                 yield
-            assert 155 <= app.window.get_height() < 280, app.window.get_height()
+            # One calm composer card: no starter cards, prose or keycap bar in the start view.
+            assert 110 <= app.window.get_height() <= 160, app.window.get_height()
             while app.root.get_opacity() <= 0.95:
                 yield
             assert app.root.has_css_class("motion") == bool(
                 app.get_setting("animate") and app.window.get_settings().get_property("gtk-enable-animations"))
             app.fill("")  # Clear any keystrokes received while the test window took focus.
-            assert app.welcome_shown(app.starters)
-            app.starters.get_first_child().emit("clicked")
-            assert app.input().startswith("Explain") and not app.busy and not app.welcome_shown(app.starters)
-            app.fill("")
+            assert not hasattr(app, "starters") and not hasattr(app, "key_hint")
+            assert app.hint.get_label() == "Ask anything…" and app.hint.get_visible()
+            assert app.composer.get_last_child().has_css_class("composer-tools")
+            # Tool buttons act like their keys and name them.
+            assert "Ctrl+O" in app.tool_buttons["attach"].get_tooltip_text()
+            assert "Alt+V" in app.tool_buttons["clipboard"].get_tooltip_text()
+            assert "Alt+A" in app.tool_buttons["screen"].get_tooltip_text()
+            assert app.recent.get_visible() and app.expand.get_visible() and app.pin_icon.get_visible()
             assert app.pinned and app.pin_icon.get_active()
             app.pin_icon.emit("clicked")
             assert not app.pinned
@@ -806,6 +808,10 @@ def gui():
             # Expanded: a normal resizable window that keeps the chat and never hides on Escape.
             assert app.app_mode and app.window.get_resizable() and app.window.get_content() is app.app_layout
             assert app.root.get_parent() is app.clamp and not app.handle.get_visible()
+            # The same composer, minus the compact-only controls the window already has.
+            assert not (app.recent.get_visible() or app.expand.get_visible() or app.pin_icon.get_visible())
+            assert app.agent_button.get_visible() and app.mic_button.get_visible()
+            assert app.tool_buttons["attach"].get_visible()
             while app.window.get_width() <= app.launcher_width:
                 yield
             assert app.quick_key(Gdk.KEY_e, ctrl) and not app.app_mode
@@ -883,9 +889,9 @@ def gui():
             app.reset()
             assert not app.history.get_visible()
             app.fill("Follow-up")
-            assert app.welcome_shown(app.shortcuts)
+            assert app.recent.get_visible()
             app.recent.emit("clicked")
-            assert not app.welcome_shown(app.shortcuts)
+            assert app.reveal.get_reveal_child()
             while not app.rows:
                 yield
             app.execute(next(i for i, row in enumerate(app.rows) if row[0] == "Old chat"))
@@ -916,7 +922,7 @@ def gui():
             assert app.window.pip_state == "idle"
             app.reset()
             yield
-            assert 155 <= app.window.get_height() < 280, app.window.get_height()
+            assert 110 <= app.window.get_height() <= 160, app.window.get_height()
             with unittest.mock.patch.object(app, "get_setting", return_value=True):
                 app.fill("visual example")
                 app.action()

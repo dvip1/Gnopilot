@@ -43,7 +43,9 @@ The installer adds the two capture shortcuts when the toggle uses the Shift+Supe
 
 When a reply mentions an existing local document or media file, click **Open** below the reply to use its default desktop app. The folder icon opens its containing directory. Paths with spaces work inside backticks or Markdown links. Files open only when clicked.
 
-Choose a starter to fill the editor, edit the draft and press Enter. Click the pin beside Send or press Ctrl+P to keep Hermes open while you work elsewhere. Drag the small handle at the top to move the window. The optional Shell extension keeps pinned windows above other apps and skips recentering them.
+The launcher is one composer card: type on the top line and press Enter. The quiet row underneath attaches files (Ctrl+O), clipboard text (Alt+V) or a screenshot (Alt+A) and opens recent chats (Ctrl+H); hover an icon to see its shortcuts, including global ones. Click the microphone to dictate, or hold Ctrl+Space. Click the pin beside Send or press Ctrl+P to keep Hermes open while you work elsewhere.
+
+**Agent, model and thinking.** The pill beside the microphone shows the current model and thinking level, such as `<model> · High`. Click it to switch agent (Hermes, Antigravity or local actions), model, thinking level and mode without leaving the launcher. A change applies to the open chat at once and is remembered for new chats. The launcher remembers the choices each agent advertised in `$XDG_STATE_HOME/hermes-launcher/agent-catalog.json` (names only, readable only by you), so they show immediately after a restart. Before an agent's first chat, **Load models** asks it for its list by opening and closing one empty session; opening the launcher never does this. **Account & setup…** at the bottom of the menu handles sign-in, the working folder and dependencies. When an agent prints a sign-in link, choose **Open sign-in link** or **Copy link** to paste it into the browser profile you use for that account. Drag the small handle at the top to move the window. The optional Shell extension keeps pinned windows above other apps and skips recentering them.
 
 **Visual replies** are enabled by default. Try “Compare 3, 6 and 9 hours in a bar chart.” The launcher appends formatting guidance to ordinary prompts. Hermes may store that guidance in session history and other clients may show it. Turn off **Request visual replies** in Preferences to stop adding it. Slash commands pass through unchanged.
 
@@ -61,7 +63,7 @@ Pip is the small winged character beside the prompt. Pip stays still while you d
 
 Click Pip or type `/` to see the available actions. Type a few letters in order, such as `sshot` for screenshot. Actions you use often or recently move up the list. Ranking remembers only the last 40 action names until you quit. Use Up and Down to select a result. The footer shows what Enter will do.
 
-Choose **Recent chats** on the welcome screen or press Ctrl+H to search and resume a conversation. The welcome screen also lets you attach files, clipboard text or a screenshot. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
+Click the recent chats icon in the composer or press Ctrl+H to search and resume a conversation. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
 
 Click an attachment to preview it and use × to remove it. Text selections and images offer suggestions when the input is empty. A suggestion fills the editor for review. Press Enter to send.
 
@@ -109,6 +111,6 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 /usr/bin/python3 tests.py --gui
 ```
 
-The second test needs a desktop and opens a separate test window. It checks the welcome screen, recent chats, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
+The second test needs a desktop and opens a separate test window. It checks the composer, recent chats, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
 
 To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and Hermes data intact.

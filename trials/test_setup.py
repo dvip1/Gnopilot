@@ -8,6 +8,7 @@ import tests
 import doctor
 from launcher import Launcher, GLib, Gdk, Adw, VISUAL_HINT
 from agents import DRIVERS, Driver
+from onboarding import catalog_path, load_catalogs
 
 
 def action_rows(widget):
@@ -15,6 +16,12 @@ def action_rows(widget):
         if isinstance(child, Adw.ActionRow):
             yield child
         yield from action_rows(child)
+
+
+def clipboard_text(app, into):
+    """Read the launcher's own clipboard (synthetic links only)."""
+    into.clear()
+    app.window.get_clipboard().read_text_async(None, lambda c, r: into.append(c.read_text_finish(r)))
 
 
 def run():
@@ -82,10 +89,40 @@ def run():
         assert "Agent default" in titles, titles
         assert "Credential fields unavailable" in titles, titles
         assert "Sign in using Terminal" in titles, titles
+        terminal = next(r for r in action_rows(app.agent_dialog) if r.get_title() == "Sign in using Terminal")
+        assert "--login" in terminal.get_subtitle() and "Retry connection" in terminal.get_subtitle()
         assert not app.backend.session
         app.agent_dialog.close()
         while app.agent_dialog:
             yield
+        # The composer's agent menu, before any chat: no cached models yet, so it offers Load models.
+        # Opening it never starts a session.
+        assert app.agent_label.get_label() == "Antigravity", app.agent_label.get_label()
+        app.agent_button.popup()
+        yield
+        assert app.agent_popover.get_visible() and "load" in app.popover_rows and "model" not in app.popover_rows
+        assert app.popover_rows["agent"].current == "agy"
+        assert not app.backend.session and not app.backend.pending
+        app.popover_rows["load"].emit("clicked")
+        while "model" not in app.popover_rows:
+            yield
+        assert not app.backend.session and not app.backend.used and not app.backend.status.models
+        cache = catalog_path()
+        assert cache.stat().st_mode & 0o777 == 0o600, oct(cache.stat().st_mode)
+        assert load_catalogs(cache)["agy"]["models"] == {"a": "First", "b": "Second"}
+        assert app.agent_label.get_label() == "First · High", app.agent_label.get_label()
+        # Choosing before a chat saves the choice for new chats and updates the pill at once.
+        rows = list(app.popover_rows["model"])
+        app.popover_rows["model"].emit("row-activated", rows[1])
+        assert app.backend.preferred_config["model"] == "b" and app.agent_label.get_label() == "Second · High"
+        assert app.config.get_string("agent:agy", "model") == "b"
+        app.popover_rows["mode"].buttons["plan"].set_active(True)
+        assert app.backend.preferred_config["mode"] == "plan" and "Mode: Plan" in app.agent_button.get_tooltip_text()
+        app.popover_rows["mode"].buttons["default"].set_active(True)
+        app.popover_rows["model"].emit("row-activated", rows[0])
+        assert app.agent_label.get_label() == "First · High"
+        app.agent_popover.popdown()
+        assert not app.backend.session
         app.action()
         assert app.input() == "Synthetic draft" and app.items and not app.busy
         assert app.chips.get_first_child().image_warning.get_visible()
@@ -111,6 +148,20 @@ def run():
         while app.busy:
             yield
         assert app.backend.model == "a" and app.backend.status.commands == {"review": "review"}
+        # During a chat the same menu changes the live session.
+        app.agent_button.popup()
+        yield
+        assert app.popover_rows["thought_level"].current == "high"
+        app.popover_rows["thought_level"].buttons["low"].set_active(True)
+        while app.backend.pending:
+            yield
+        assert app.backend.status.thought_level == "low" and app.agent_label.get_label() == "First · Low"
+        assert app.config.get_string("agent:agy", "thought_level") == "low"
+        app.popover_rows["thought_level"].buttons["high"].set_active(True)
+        while app.backend.pending:
+            yield
+        assert app.backend.status.thought_level == "high"
+        app.agent_popover.popdown()
         # Local actions stay separate from advertised agent commands.
         app.begin_search("/rev")
         assert any(row[0] == "/review" for row in app.rows), app.rows
@@ -120,12 +171,39 @@ def run():
             yield
         assert "Second" in app.agent_label.get_label()
         assert "Thinking: High" in app.agent_button.get_tooltip_text()
-        # A sign-in link printed by the agent becomes a one-click offer.
+        # A new chat, or a restart, shows the remembered choices before any session exists.
+        app.catalogs = load_catalogs(catalog_path())
+        app.new_chat()
+        assert not app.backend.session and not app.backend.status.models
+        assert app.agent_label.get_label() == "First · High", app.agent_label.get_label()
+        # A sign-in link printed by the agent becomes a one-click offer, with Copy link for any browser.
+        copied = []
         app.event("auth_url", "https://example.com/auth")
         assert app.offer_button.get_visible() and app.offer_button.get_label() == "Open sign-in link"
+        assert app.offer_extra.get_visible() and app.offer_extra.get_label() == "Copy link"
+        app.offer_extra.emit("clicked")
+        assert app.offer_extra.get_label() == "Copied" and app.offer_button.get_visible()
+        clipboard_text(app, copied)
+        while not copied:
+            yield
+        assert copied == ["https://example.com/auth"], copied
+        # In Setup, the signing-in row offers Copy link beside Open link.
+        app.show_setup()
+        app.show_auth_link("https://example.com/auth?step=2")
+        assert app._auth_row.get_visible() and app._auth_copy_button.get_visible()
+        assert app._auth_link_button.get_visible()
+        app._auth_copy_button.emit("clicked")
+        assert app._auth_copy_button.get_label() == "Copied"
+        clipboard_text(app, copied)
+        while not copied:
+            yield
+        assert copied == ["https://example.com/auth?step=2"], copied
+        app.agent_dialog.close()
+        while app.agent_dialog:
+            yield
         # Saved per-agent choices are applied to the next backend for that agent.
         app.save_preference("thought_level", "low")
-        assert app.make_backend("agy").preferred_config == {"thought_level": "low"}
+        assert app.make_backend("agy").preferred_config["thought_level"] == "low"
         # Signed-out (-32000) surfaces a chat-level Sign in action.
         app.fill("auth")
         app.action()

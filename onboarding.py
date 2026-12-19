@@ -1,4 +1,6 @@
 """Desktop agent selection and setup. Agents handle all credential entry."""
+import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -30,6 +32,52 @@ def terminal_wrap(argv):
 
 # Per-agent chat preferences, saved under [agent:<id>] and applied when a chat starts.
 PREFERENCES = (("model", "Model"), ("thought_level", "Thinking"), ("mode", "Mode"))
+PLURAL = {"model": "models", "thought_level": "thought_levels", "mode": "modes"}
+AGENTS = (("hermes", "Hermes"), ("agy", "Antigravity"), ("local", "Local"))
+
+
+def catalog_path():
+    return Path(GLib.get_user_state_dir()) / "hermes-launcher" / "agent-catalog.json"
+
+
+def clean_catalog(raw):
+    """Keep only the choice names an agent advertised: string maps and current values."""
+    if not isinstance(raw, dict):
+        return {}
+    entry = {}
+    for plural in PLURAL.values():
+        options = raw.get(plural)
+        if isinstance(options, dict):
+            options = {k: v for k, v in options.items() if isinstance(k, str) and k and isinstance(v, str)}
+            if options:
+                entry[plural] = options
+    for key in (*PLURAL, "model_config"):
+        if isinstance(raw.get(key), str):
+            entry[key] = raw[key]
+    return entry if any(plural in entry for plural in PLURAL.values()) else {}
+
+
+def load_catalogs(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {agent: entry for agent, raw in data.items()
+            if isinstance(agent, str) and (entry := clean_catalog(raw))}
+
+
+def save_catalogs(path, catalogs):
+    """Write the model lists privately and atomically. They never hold credentials or chats."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp = path.with_name(path.name + ".tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(catalogs, handle, indent=1, sort_keys=True)
+    os.chmod(temp, 0o600)
+    os.replace(temp, path)
 
 
 def spawn_reaped(argv, env=None, cwd=None):
@@ -44,6 +92,7 @@ class Onboarding:
         self.visual_bridge = None
         self.auth_link = None
         self._auth_row = None
+        self.catalogs = load_catalogs(catalog_path())
         self.local_only = self.get_setting("local-only", False)
         try:
             default = self.config.get_string("settings", "agent")
@@ -139,16 +188,57 @@ class Onboarding:
         backend.chats_requested = True
         self.load_sessions()
 
-    # The composer's agent pill
+    # Model lists the agents advertised, remembered across restarts
+
+    def store_catalog(self, snapshot):
+        agent = self.backend.instance_id
+        entry = clean_catalog(snapshot)
+        if not entry or self.catalogs.get(agent) == entry:
+            return
+        self.catalogs[agent] = entry
+        try:
+            save_catalogs(catalog_path(), self.catalogs)
+        except OSError:
+            pass  # The choices still show for this session.
+        self.update_agent_button()
+        if self.agent_popover.get_visible():
+            self.fill_agent_popover()
+
+    def agent_choices(self):
+        """What the pill and the popover offer: the live chat's choices, else this agent's cached
+        list with the saved preferences applied. Never starts a session."""
+        status = self.backend.status
+        live = bool(status.models or status.config_options)
+        if live:
+            choices = {"models": status.models, "model": status.model,
+                       "thought_levels": status.thought_levels, "thought_level": status.thought_level,
+                       "modes": status.modes, "mode": status.mode}
+            if "model" in status.config_options:
+                choices["model"] = status.config_options["model"]["current"] or status.model
+        else:
+            cached = self.catalogs.get(self.backend.instance_id, {})
+            choices = {}
+            for key, plural in PLURAL.items():
+                options = cached.get(plural, {})
+                saved = self.backend.preferred_config.get(key)
+                choices[plural] = options
+                choices[key] = saved if saved in options else cached.get(key, "")
+        choices["live"] = live
+        return choices
+
+    # The composer's agent pill and its popover
 
     def build_agent_button(self):
         content = Gtk.Box(spacing=4)
-        self.agent_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=22)
+        self.agent_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=24)
         content.append(self.agent_label)
         content.append(Gtk.Image(icon_name="pan-down-symbolic", pixel_size=12))
-        self.agent_button = Gtk.Button(child=content, css_classes=["flat", "agent-pill"],
-                                       valign=Gtk.Align.CENTER, focus_on_click=False)
-        self.agent_button.connect("clicked", lambda *_: self.show_setup())
+        self.agent_popover = Gtk.Popover(css_classes=["agent-popover"], position=Gtk.PositionType.TOP)
+        self.agent_popover.connect("closed", lambda *_: self.window.get_visible() and self.editor.grab_focus())
+        self.agent_button = Gtk.MenuButton(child=content, popover=self.agent_popover, valign=Gtk.Align.CENTER,
+                                           css_classes=["flat", "agent-pill"], focus_on_click=False)
+        # Rebuilt each time it opens, so it always shows the current agent and choices.
+        self.agent_button.set_create_popup_func(lambda *_: self.fill_agent_popover())
         self.update_agent_button()
         return self.agent_button
 
@@ -163,20 +253,174 @@ class Onboarding:
             title = "Sign in"
             details.append(f"Sign in to {backend.driver.name}")
         else:
-            # The pill names what changes answers most: the model, else the agent.
-            model = status.models.get(backend.model, backend.model) if backend.model else ""
-            title = model or backend.driver.name
+            # The pill names what changes answers most: the model and how hard it thinks.
+            choices = self.agent_choices()
+            model = choices["models"].get(choices["model"], choices["model"]) if choices["model"] else ""
+            thinking = choices["thought_levels"].get(choices["thought_level"], choices["thought_level"])
+            title = " · ".join(part for part in (model, thinking) if part) if model else backend.driver.name
             details.append(backend.driver.name)
             if model:
                 details.append(model)
-            if status.thought_level:
-                details.append("Thinking: " + status.thought_levels.get(status.thought_level, status.thought_level))
-            if status.mode:
-                details.append("Mode: " + status.modes.get(status.mode, status.mode))
+            if thinking:
+                details.append("Thinking: " + thinking)
+            if choices["mode"]:
+                details.append("Mode: " + choices["modes"].get(choices["mode"], choices["mode"]))
         self.agent_label.set_label(title)
         summary = " · ".join(details)
-        self.agent_button.set_tooltip_text(f"{summary}\nAgents and models")
-        self.agent_button.update_property([Gtk.AccessibleProperty.LABEL], [f"{summary}. Agents and models"])
+        self.agent_button.set_tooltip_text(f"{summary}\nAgent, model and thinking")
+        self.agent_button.update_property([Gtk.AccessibleProperty.LABEL],
+                                          [f"{summary}. Agent, model and thinking"])
+
+    def fill_agent_popover(self):
+        popover = self.agent_popover
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, width_request=300)
+        popover.set_child(box)
+        self.popover_rows = {}
+
+        def heading(text):
+            box.append(Gtk.Label(label=text, xalign=0, css_classes=["caption-heading", "dim-label", "section"]))
+
+        heading("Agent")
+        current = "local" if self.local_only else self.backend.instance_id
+        box.append(self.choice_chips("agent", dict(AGENTS), current, self.pick_agent))
+        backend = self.backend
+        busy = self.busy or bool(backend.pending and not backend.warming)
+        if not self.local_only and not backend.unavailable:
+            choices = self.agent_choices()
+            if choices["models"]:
+                heading("Model")
+                rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, sensitive=not busy)
+                for value, name in choices["models"].items():
+                    row = Gtk.ListBoxRow(tooltip_text=value)
+                    row.value = value
+                    line = Gtk.Box(spacing=8)
+                    line.append(Gtk.Label(label=name, xalign=0, hexpand=True,
+                                          ellipsize=Pango.EllipsizeMode.END))
+                    line.append(Gtk.Image(icon_name="object-select-symbolic", css_classes=["check"],
+                                          opacity=1 if value == choices["model"] else 0))
+                    row.set_child(line)
+                    rows.append(row)
+                rows.connect("row-activated", lambda _, row: self.choose_setting("model", row.value))
+                self.popover_rows["model"] = rows
+                box.append(Gtk.ScrolledWindow(child=rows, propagate_natural_height=True, max_content_height=240,
+                                              hscrollbar_policy=Gtk.PolicyType.NEVER))
+            for key, title in (("thought_level", "Thinking"), ("mode", "Mode")):
+                options = choices[PLURAL[key]]
+                if options:
+                    heading(title)
+                    chips = self.choice_chips(key, options, choices[key],
+                                              lambda value, k=key: self.choose_setting(k, value))
+                    chips.set_sensitive(not busy)
+                    box.append(chips)
+            if not any(choices[plural] for plural in PLURAL.values()):
+                heading("Model")
+                box.append(self.load_models_row())
+            elif busy:
+                box.append(Gtk.Label(label="Changes are available when this reply finishes.", xalign=0, wrap=True,
+                                     css_classes=["caption", "dim-label", "empty"]))
+        footer = Gtk.Box(css_classes=["footer"])
+        signed_out = not self.local_only and backend.status.auth == "unauthenticated"
+        title = "Sign in…" if signed_out else "Set up…" if backend.unavailable and not self.local_only \
+            else "Account & setup…"
+        setup = Gtk.Button(label=title, hexpand=True, css_classes=["flat"],
+                           tooltip_text="Sign-in, working folder and dependencies")
+        setup.get_child().set_xalign(0)
+        setup.connect("clicked", lambda *_: (popover.popdown(), self.show_setup()))
+        self.popover_rows["setup"] = setup
+        footer.append(setup)
+        box.append(footer)
+
+    def choice_chips(self, key, options, current, choose):
+        chips = Adw.WrapBox(child_spacing=4, line_spacing=4, css_classes=["choices"])
+        group = None
+        buttons = {}
+        for value, name in options.items():
+            button = Gtk.ToggleButton(label=name, active=value == current, focus_on_click=False)
+            if group is None:
+                group = button
+            else:
+                button.set_group(group)
+            buttons[value] = button
+
+            def toggled(button, value=value):
+                if button.get_active() and value != chips.current:
+                    if choose(value) is False:
+                        # Refused: show the old choice again.
+                        old = buttons.get(chips.current)
+                        if old is not None:
+                            old.set_active(True)
+                    else:
+                        chips.current = value
+            button.connect("toggled", toggled)
+            chips.append(button)
+        chips.current = current
+        chips.buttons = buttons
+        self.popover_rows[key] = chips
+        return chips
+
+    def load_models_row(self):
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["empty"])
+        note = Gtk.Label(label="Agent default. Its choices appear after the first chat, or load them now.",
+                         xalign=0, wrap=True, css_classes=["caption", "dim-label"])
+        row.append(note)
+        button = Gtk.Button(label="Load models", halign=Gtk.Align.START, css_classes=["pill", "small"],
+                            tooltip_text="Ask the agent for its models without starting a chat")
+        row.append(button)
+        self.popover_rows["load"] = button
+
+        def loaded(kind, detail):
+            if kind == "error":
+                note.set_label(detail or "Could not load models. Try again after signing in.")
+                button.set_label("Try again")
+                button.set_sensitive(True)
+                self.update_agent_button()
+            elif self.agent_popover.get_visible():
+                self.fill_agent_popover()
+
+        def load(*_):
+            if not self.backend.probe(loaded):
+                note.set_label("The agent is busy. Try again in a moment.")
+                return
+            button.set_label("Loading…")
+            button.set_sensitive(False)
+        button.connect("clicked", load)
+        return row
+
+    def pick_agent(self, key):
+        self.agent_popover.popdown()
+        driver = DRIVERS.get(key)
+        if driver and not driver.resolve() and not (key == self.backend.instance_id and self.backend.command):
+            # Installing an agent is a setup task with its own instructions.
+            self.show_setup()
+            return False
+        return self.select_agent(key)
+
+    def choose_setting(self, category, value):
+        """Apply a model, thinking or mode choice now when a chat is open, and for every new chat."""
+        backend = self.backend
+        if backend.session:
+            def applied(kind, detail):
+                self.update_agent_button()
+                if kind == "error":
+                    self.notice(detail or "The agent rejected this setting.")
+                if self.agent_popover.get_visible():
+                    self.fill_agent_popover()
+            if self.busy or backend.pending:
+                self.notice("Wait for the agent to finish, then try again.")
+                return False
+            if category == "model":
+                started = backend.set_model(value, applied)
+            else:
+                started = backend.set_config_option(category, value, applied)
+            if not started:
+                self.notice("The agent cannot change this right now.")
+                return False
+        self.save_preference(category, value)
+        self.update_agent_button()
+        if category == "model" and "model" in self.popover_rows:
+            for row in self.popover_rows["model"]:
+                row.get_child().get_last_child().set_opacity(1 if row.value == value else 0)
+        return True
 
     # Sign-in links printed by the agent
 
@@ -184,14 +428,43 @@ class Onboarding:
         self.auth_link = url
         if self.agent_dialog:
             if self._auth_row:
-                self._auth_row.set_subtitle("Open the sign-in link to continue in your browser.")
+                self._auth_row.set_visible(True)
+                self._auth_row.set_subtitle("Open the link, or copy it into the browser you use for this account.")
                 self._auth_link_button.set_visible(True)
-            toast = Adw.Toast(title="Sign-in link ready", button_label="Open", timeout=0)
-            toast.connect("button-clicked", lambda *_: self.open_link(url))
+                self._auth_copy_button.set_visible(True)
+            toast = Adw.Toast(title="Sign-in link ready", button_label="Copy link", timeout=0)
+            toast.connect("button-clicked", lambda *_: self.copy_link(url))
             self.agent_dialog.add_toast(toast)
         else:
             self.offer_action("Finish signing in to the agent in your browser.", "Open sign-in link",
-                              lambda: self.open_link(url))
+                              lambda: self.open_link(url), ("Copy link", lambda: self.copy_link(url)))
+
+    def copy_link(self, url):
+        self.window.get_clipboard().set(url)
+        if self.agent_dialog:
+            self.agent_dialog.add_toast(Adw.Toast(title="Link copied. Paste it into your browser."))
+
+    def copy_link_button(self, url_getter):
+        button = Gtk.Button(label="Copy link", valign=Gtk.Align.CENTER, css_classes=["flat"],
+                            tooltip_text="Copy the sign-in link to paste into any browser")
+        timer = [None]
+
+        def restore():
+            timer[0] = None
+            button.set_label("Copy link")
+            return False
+
+        def copied(*_):
+            url = url_getter()
+            if not url:
+                return
+            self.copy_link(url)
+            button.set_label("Copied")
+            if timer[0] is not None:
+                GLib.source_remove(timer[0])
+            timer[0] = GLib.timeout_add(1400, restore)
+        button.connect("clicked", copied)
+        return button
 
     def open_link(self, url):
         def launched(launcher, result):
@@ -209,7 +482,7 @@ class Onboarding:
             return
         if not self.app_mode:
             self.set_app_mode(True)
-        dialog = self.agent_dialog = Adw.PreferencesDialog(title="Agents and models",
+        dialog = self.agent_dialog = Adw.PreferencesDialog(title="Account and setup",
                                                           content_width=520, content_height=560)
         self.open_modal(dialog)
         page = Adw.PreferencesPage(title="Setup")
@@ -320,24 +593,23 @@ class Onboarding:
 
         # Chat settings: what the agent advertises for this chat, remembered for new chats.
         chat = Adw.PreferencesGroup(title=backend.driver.name)
-        if status.models or status.thought_levels or status.modes:
+        if status.models or status.thought_levels or status.modes or self.catalogs.get(backend.instance_id):
             chat.set_description("Changes apply now and to new chats.")
         page.add(chat)
         saved = backend.preferred_config
-        if status.models:
-            current = backend.model
-            if "model" in status.config_options:
-                current = status.config_options["model"]["current"] or current
-            chat.add(self.choice_row("model", "Model", status.models, current))
+        choices = self.agent_choices()
+        if choices["models"]:
+            chat.add(self.choice_row("model", "Model", choices["models"], choices["model"]))
         else:
-            hint = "Choices appear once a chat starts."
+            hint = "Choices appear once a chat starts, or use Load models in the composer’s agent menu."
             if saved.get("model"):
                 hint = f"Saved choice: {saved['model']}. " + hint
             chat.add(Adw.ActionRow(title="Agent default", subtitle=hint, use_markup=False))
-        if status.thought_levels:
-            chat.add(self.choice_row("thought_level", "Thinking", status.thought_levels, status.thought_level))
-        if status.modes:
-            chat.add(self.choice_row("mode", "Mode", status.modes, status.mode))
+        if choices["thought_levels"]:
+            chat.add(self.choice_row("thought_level", "Thinking", choices["thought_levels"],
+                                     choices["thought_level"]))
+        if choices["modes"]:
+            chat.add(self.choice_row("mode", "Mode", choices["modes"], choices["mode"]))
         cwd_row = Adw.ActionRow(title="Working folder", use_markup=False,
                                 subtitle=backend.selected_cwd or "Scratch space (default)")
         choose_dir = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER, sensitive=not backend.session)
@@ -357,17 +629,21 @@ class Onboarding:
                                         visible=backend.pending == "authenticate", use_markup=False)
         link_btn = Gtk.Button(label="Open link", valign=Gtk.Align.CENTER, visible=bool(self.auth_link))
         link_btn.connect("clicked", lambda *_: self.auth_link and self.open_link(self.auth_link))
+        copy_btn = self.copy_link_button(lambda: self.auth_link)
+        copy_btn.set_visible(bool(self.auth_link))
+        auth_status_row.add_suffix(copy_btn)
         auth_status_row.add_suffix(link_btn)
         cancel_btn = Gtk.Button(label="Cancel", valign=Gtk.Align.CENTER, css_classes=["flat"])
         cancel_btn.connect("clicked", lambda *_: (backend.cancel_auth(), update_auth_row()))
         auth_status_row.add_suffix(cancel_btn)
         account.add(auth_status_row)
-        self._auth_row, self._auth_link_button = auth_status_row, link_btn
+        self._auth_row, self._auth_link_button, self._auth_copy_button = auth_status_row, link_btn, copy_btn
 
         def update_auth_row():
             signing_in = backend.pending == "authenticate"
             auth_status_row.set_visible(signing_in)
             link_btn.set_visible(signing_in and bool(self.auth_link))
+            copy_btn.set_visible(signing_in and bool(self.auth_link))
 
         def auth(method):
             self.auth_link = None
@@ -380,13 +656,25 @@ class Onboarding:
                                   subtitle="Credentials stay with the agent’s CLI.",
                                   expanded=signed_out, use_markup=False)
 
-        def option(title, subtitle, action=None):
-            row = Adw.ActionRow(title=title, subtitle=subtitle, use_markup=False)
+        def option(title, subtitle, action=None, command=None):
+            row = Adw.ActionRow(title=title, subtitle=subtitle, use_markup=False, subtitle_lines=3)
             if action:
                 row.set_activatable(True)
                 row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
                 row.connect("activated", lambda *_: action())
+            elif command:
+                copy = Gtk.Button(label="Copy command", valign=Gtk.Align.CENTER, css_classes=["flat"])
+                copy.connect("clicked", lambda *_: (self.window.get_clipboard().set(command),
+                                                    self.agent_dialog and self.agent_dialog.add_toast(
+                                                        Adw.Toast(title="Command copied. Run it in a terminal."))))
+                row.add_suffix(copy)
             sign_in.add_row(row)
+
+        def terminal_hint(command, can_open):
+            if can_open:
+                return (f"Opens Terminal and runs {command}. Finish in the browser it opens, or copy the "
+                        "link it prints into any browser. Then choose Retry connection.")
+            return f"Run {command} in a terminal, then choose Retry connection."
 
         terminal_shown = False
         cli_only = []
@@ -401,14 +689,16 @@ class Onboarding:
                 if args:
                     terminal_shown = True
                     command = shlex.join((*backend.driver.command, *args))
-                    option("Sign in using Terminal", command,
-                           (lambda a=args: self.open_login(a)) if terminal_command(backend.driver, args) else None)
+                    can_open = bool(terminal_command(backend.driver, args))
+                    option("Sign in using Terminal", terminal_hint(command, can_open),
+                           (lambda a=args: self.open_login(a)) if can_open else None, command)
             else:
                 cli_only.append(name)
         if backend.driver.login and not terminal_shown:
             command = shlex.join((*backend.driver.command, *backend.driver.login))
-            option("Sign in using Terminal", command,
-                   (lambda: self.open_login(backend.driver.login)) if terminal_command(backend.driver) else None)
+            can_open = bool(terminal_command(backend.driver))
+            option("Sign in using Terminal", terminal_hint(command, can_open),
+                   (lambda: self.open_login(backend.driver.login)) if can_open else None, command)
         if cli_only:
             # API keys and cloud projects are read from the agent's environment, never typed here.
             option("Credential fields unavailable",
@@ -434,32 +724,17 @@ class Onboarding:
             row.set_selected(keys.index(current))
         chosen = [current]
 
-        def applied(kind, detail):
-            # The row already shows the choice; only a failure needs words.
-            self.update_agent_button()
-            if kind == "error":
-                if self.agent_dialog:
-                    self.agent_dialog.add_toast(Adw.Toast(title=detail or "The agent rejected this setting."))
-                else:
-                    self.notice(detail or "The agent rejected this setting.")
-
         def changed(*_):
             index = row.get_selected()
             value = keys[index] if 0 <= index < len(keys) else None
             if value is None or value == chosen[0]:
                 return
-            backend = self.backend
-            if category == "model":
-                started = backend.set_model(value, applied)
-            else:
-                started = backend.set_config_option(category, value, applied)
-            if not started:
+            if not self.choose_setting(category, value):
                 if chosen[0] in keys:
                     row.set_selected(keys.index(chosen[0]))
                 self.agent_dialog.add_toast(Adw.Toast(title="Wait for the agent to finish, then try again."))
                 return
             chosen[0] = value
-            self.save_preference(category, value)
 
         row.connect("notify::selected", changed)
         return row
@@ -510,4 +785,7 @@ class Onboarding:
         except OSError:
             self.agent_dialog.add_toast(Adw.Toast(title="Cannot start Terminal. Run the command shown."))
             return
-        self.agent_dialog.add_toast(Adw.Toast(title="After signing in, choose Retry connection."))
+        toast = Adw.Toast(title="Finish signing in from Terminal, then retry.", button_label="Retry connection",
+                          timeout=0)
+        toast.connect("button-clicked", lambda *_: self.agent_dialog and self.retry_agent())
+        self.agent_dialog.add_toast(toast)

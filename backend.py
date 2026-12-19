@@ -50,6 +50,8 @@ class Hermes:
         self._pending_prefs = []
         self.title = ""
         self._early_updates = []
+        self._probe = None
+        self._last_catalog = None
 
     def set_cwd(self, path=None):
         """Choose a working directory for new chats, or None to use scratch space."""
@@ -207,7 +209,43 @@ class Hermes:
 
     def is_unused_warm(self):
         return bool(self.process and not self.used and not self.queued and not self._list_callback
+                    and not self._probe
                     and (self.warming or (self.initialized and not self.pending)))
+
+    def catalog(self):
+        """The advertised choices for this agent, without any chat content or credentials."""
+        status = self.status
+        snapshot = {}
+        if status.models:
+            snapshot.update(models=dict(status.models), model=status.model,
+                            model_config=status.model_config)
+        for category, plural in (("thought_level", "thought_levels"), ("mode", "modes")):
+            option = status.config_options.get(category)
+            if option and option["options"]:
+                snapshot[plural] = dict(option["options"])
+                snapshot[category] = option["current"]
+        return snapshot
+
+    def _catalog_changed(self):
+        snapshot = self.catalog()
+        if snapshot and snapshot != self._last_catalog:
+            self._last_catalog = snapshot
+            self.event("catalog", snapshot)
+
+    def probe(self, callback):
+        """Open and close one empty session to read model choices. Only on an explicit request."""
+        if (self.session or self.loading or self.queued or self._probe or self._control
+                or (self.pending and not self.warming)):
+            return False
+        self._probe = callback
+        self.warming = False
+        self._connect()
+        return True
+
+    def _probed(self, kind, detail=""):
+        callback, self._probe = self._probe, None
+        if callback:
+            callback(kind, detail)
 
     def new_session(self):
         if self.process and (self._command() != self._started_command
@@ -306,6 +344,8 @@ class Hermes:
                 self.prompt()
             else:
                 self.request("session/new", cwd=self.cwd, mcpServers=self.mcp_servers, **extra)
+        elif self._probe:
+            self.request("session/new", cwd=self._scratch, mcpServers=[])
         else:
             self.event("ready", "")
 
@@ -382,6 +422,7 @@ class Hermes:
                 self.title = update["title"]
         else:
             self.status.configure(update)
+            self._catalog_changed()
 
     def _incoming(self, method, ident, params):
         session = params.get("sessionId")
@@ -444,6 +485,10 @@ class Hermes:
                 self._listed("error", detail)
             elif method == "session/close":
                 return
+            elif method == "session/new" and self._probe and not self.queued:
+                self.pending = None
+                self._early_updates.clear()
+                self._probed("error", detail)
             elif self._pending_prefs or (method in ("session/set_config_option", "session/set_model") and self.queued and not self._control):
                 # Saved preference no longer valid on this agent; continue with agent default.
                 self.pending = None
@@ -499,6 +544,16 @@ class Hermes:
                     if target == session:
                         self._metadata(update)
                 self._early_updates.clear()
+            self._catalog_changed()
+            if method == "session/new" and self._probe and not self.queued:
+                # The probe only reads choices; close its empty session at once.
+                if self.status.can_close:
+                    self.request("session/close", sessionId=session)
+                self.session = None
+                self.status.clear_session()
+                self._probed("done")
+                return
+            if method == "session/new":
                 self._pending_prefs = [
                     (cat, self.preferred_config[cat])
                     for cat in ("model", "thought_level", "mode")
@@ -526,6 +581,7 @@ class Hermes:
             if cat in self.status.config_options:
                 self.status.config_options[cat]["current"] = val
             self.status.configure(result)
+            self._catalog_changed()
             if not self._apply_next_preference():
                 self.event("ready", self.model)
                 if self.queued and self.process is proc:
@@ -544,6 +600,7 @@ class Hermes:
                 if cat in self.status.config_options:
                     self.status.config_options[cat]["current"] = val
                 self.status.configure(result)
+                self._catalog_changed()
             cb("done", "")
 
     def decide(self, key, allow):
@@ -600,7 +657,7 @@ class Hermes:
                 self.event("offline", "Agent disconnected. Your next message starts a new session.")
 
     def fail(self, message):
-        silent = self._control or (not self.used and (self.warming or self._list_callback))
+        silent = self._control or self._probe or (not self.used and (self.warming or self._list_callback))
         self.close(message)
         if not silent:
             self.event("error", message)
@@ -621,8 +678,8 @@ class Hermes:
         self.title = ""
         self._early_updates.clear()
         self.status.clear_session()
-        callbacks = self._list_callback, self._control
-        self._list_callback = self._control = None
+        callbacks = self._list_callback, self._control, self._probe
+        self._list_callback = self._control = self._probe = None
         if proc:
             if outgoing is not None:
                 try:

@@ -350,7 +350,8 @@ class Desktop:
         self.draw_chips(added=True)
         return True
 
-    def offer_action(self, message, label, action):
+    def offer_action(self, message, label, action, secondary=None):
+        """A notice with one action, and optionally a second that keeps the notice (like Copy link)."""
         self.notice(message)
         if getattr(self, 'notice_timer', None) is not None:
             GLib.source_remove(self.notice_timer)
@@ -364,6 +365,18 @@ class Desktop:
         self.offer_button.set_label(label)
         self.offer_handler = self.offer_button.connect('clicked', run)
         self.offer_button.set_visible(True)
+        if secondary:
+            title, extra = secondary
+
+            def again(button):
+                if generation != self.generation:
+                    return
+                extra()
+                # Say it worked on the button itself; a new notice would dismiss the offer.
+                button.set_label('Copied' if title.startswith('Copy') else title)
+            self.offer_extra.set_label(title)
+            self.offer_extra_handler = self.offer_extra.connect('clicked', again)
+            self.offer_extra.set_visible(True)
         if hasattr(self.offer_button, 'announce'):
             self.offer_button.announce(f'{message} {label}', Gtk.AccessibleAnnouncementPriority.MEDIUM)
         self.resize_thread()
@@ -373,12 +386,19 @@ class Desktop:
             self.offer_button.disconnect(self.offer_handler)
             self.offer_handler = None
             self.offer_button.set_visible(False)
+        if self.offer_extra_handler is not None:
+            self.offer_extra.disconnect(self.offer_extra_handler)
+            self.offer_extra_handler = None
+            self.offer_extra.set_visible(False)
 
     def init_attachment_tools(self, root):
-        self.offer_button = Gtk.Button(visible=False, halign=Gtk.Align.START,
-                                       css_classes=['flat'], margin_start=12)
-        self.offer_handler = None
-        root.insert_child_after(self.offer_button, self.note)
+        offers = Gtk.Box(spacing=4, halign=Gtk.Align.START, margin_start=12)
+        self.offer_button = Gtk.Button(visible=False, css_classes=['flat'])
+        self.offer_extra = Gtk.Button(visible=False, css_classes=['flat'])
+        offers.append(self.offer_button)
+        offers.append(self.offer_extra)
+        self.offer_handler = self.offer_extra_handler = None
+        root.insert_child_after(offers, self.note)
         self.note.connect('notify::label', self.dismiss_offer)
         self.note.connect('notify::visible', self.dismiss_offer)
         self.suggestions = Adw.WrapBox(visible=False, child_spacing=4, margin_top=4,

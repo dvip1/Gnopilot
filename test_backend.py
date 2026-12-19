@@ -202,6 +202,32 @@ class Contract(unittest.TestCase):
         self.assertFalse(c.permissions)
         self.assertFalse(c._requests)
 
+    def test_probe_reads_choices_without_a_chat(self):
+        c = self.client()
+        results = []
+        self.assertTrue(c.probe(lambda kind, detail: results.append(kind)))
+        self.assertFalse(c.probe(results.append), "one probe at a time")
+        self.until(lambda: results)
+        self.assertEqual(results, ["done"])
+        # The empty session is closed and forgotten; nothing counts as a chat.
+        self.assertIsNone(c.session)
+        self.assertFalse(c.used or c.status.models or c.status.config_options)
+        self.until(lambda: not c._requests)
+        catalog = [value for kind, value in self.events if kind == "catalog"][-1]
+        self.assertEqual(catalog["models"], {"a": "First", "b": "Second"})
+        self.assertEqual((catalog["model"], catalog["thought_level"], catalog["mode"]), ("a", "high", "default"))
+        self.assertEqual(catalog["modes"], {"default": "Default", "plan": "Plan"})
+        self.assertNotIn("error", [kind for kind, _ in self.events])
+        self.assertTrue(c.is_unused_warm())
+        # A probe that cannot finish reports to its caller only.
+        self.events.clear()
+        hung = self.client(mode="hang")
+        failed = []
+        self.assertTrue(hung.probe(lambda kind, detail: failed.append((kind, detail))))
+        hung.close()
+        self.assertEqual(failed, [("error", "Agent closed.")])
+        self.assertEqual(self.events, [])
+
     def test_transport_failures_and_late_reply(self):
         for mode in ("malformed", "oversize", "hang"):
             self.events.clear()

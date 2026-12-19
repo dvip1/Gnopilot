@@ -79,15 +79,9 @@ def configured():
         return {}
 
 
-def empty_hint(found):
-    """One line for the start view naming only shortcuts that work right now."""
-    parts = []
-    if "toggle" in found:
-        parts.append(found["toggle"] + " opens Hermes")
-    for name, text in (("selection", "attaches selected text"), ("screen", "captures the screen")):
-        if name in found:
-            parts.append(f"{found[name]} {text} from any app")
-        else:
-            parts.append(f"{LOCAL[name][0]} {text}")
-    parts.append(LOCAL["voice"][0] + " dictates")
-    return " · ".join(parts)
+def action_tip(title, name, found=None):
+    """A tooltip naming the keys that work right now: the local key, then any global shortcut."""
+    keys = [LOCAL[name][0]] if name in LOCAL else []
+    if found and name in found:
+        keys.append(found[name] + " from any app")
+    return f"{title} ({' · '.join(keys)})" if keys else title

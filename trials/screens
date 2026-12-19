@@ -1,0 +1,12 @@
+#!/bin/bash
+# Render launcher screenshots on a private headless compositor: trials/screens OUTPUT_DIR
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=$(realpath -m "${1:-screens}")
+profile=$(mktemp -d)
+trap 'rm -rf -- "$profile" 2>/dev/null || true' EXIT
+env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$profile" XDG_RUNTIME_DIR="$profile" \
+    XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" \
+    GSETTINGS_BACKEND=memory GIO_USE_VFS=local GTK_A11Y=none \
+    dbus-run-session -- mutter --headless --no-x11 --virtual-monitor 1280x800 -- \
+    /usr/bin/python3 trials/screens.py "$out"
