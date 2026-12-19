@@ -108,6 +108,7 @@ class AppMode:
         self.app_mode = False
         self.chat_items = []
         self._chat_row_ids = ()
+        self._context_key = None
         self._size_reset = False
 
         sidebar = self.build_sidebar()
@@ -382,7 +383,7 @@ class AppMode:
             if self.settings.layout.maximized:
                 self.window.maximize()
             self.history.set_max_content_height(self.room)
-            self.load_sessions()
+            self.load_sessions(draw=False)
         else:
             self.save_app_size()
             self.window.unfullscreen()
@@ -507,19 +508,42 @@ class AppMode:
 
     # Attachments and files in the conversation
 
-    def draw_context(self):
+    def draw_context(self, *, force=False):
         if not getattr(self, "app_mode", False):
             return
-        if hasattr(self, "close_space_popover"):
-            self.close_space_popover()
-        clear(self.context_box)
-        self.draw_space_context(self.context_box)
         files = {}
         child = self.thread.get_first_child()
         while child:
             if isinstance(child, AnswerView):
                 files.update(dict.fromkeys(child.files))
             child = child.get_next_sibling()
+        space_fp = self._space_cache[0] if getattr(self, "_space_cache", None) else None
+        if space_fp is None and hasattr(self, "_spaces_cache"):
+            self._spaces_cache()
+            space_fp = self._space_cache[0]
+        sub_mtime = None
+        if self.active_space and "/" in self.active_space:
+            try:
+                st = (self.scratch_dir() / self.active_space / "README.md").lstat()
+                sub_mtime = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sub_mtime = None
+        key = (
+            self.active_space,
+            sub_mtime,
+            bool(self.backend.session),
+            space_fp,
+            tuple((name, id(block)) for name, block in self.items),
+            tuple((name, id(block)) for name, block in self.chat_items),
+            tuple(files),
+        )
+        if not force and key == getattr(self, "_context_key", None) and self.context_box.get_first_child() is not None:
+            return
+        self._context_key = key
+        if hasattr(self, "close_space_popover"):
+            self.close_space_popover()
+        clear(self.context_box)
+        self.draw_space_context(self.context_box)
         groups = [("In draft", self.items), ("Sent", self.chat_items)]
         for title, items in groups:
             if not items:

@@ -14,7 +14,7 @@ from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 
 from .onboarding import Onboarding
 from .mcp_bridge import Bridge, strip_hint
-from .answers import Visual, VISUAL_HINT, Answers, tool_text
+from .answers import AnswerView, SelectableLabel, SelectionManager, Visual, VISUAL_HINT, Answers, tool_text
 from .backend import Hermes
 from .interactive import CARD_HINT, LEGACY_HINT, CardHost
 from . import companion
@@ -328,8 +328,8 @@ WELCOME_MS = 240
 
 
 def label(text="", *styles):
-    return Gtk.Label(label=text, selectable=True, wrap=True, xalign=0,
-                     wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=list(styles))
+    return SelectableLabel(label=text, selectable=True, wrap=True, xalign=0,
+                           wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=list(styles))
 
 
 def scroll(child, limit):
@@ -604,6 +604,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.grow_pending = False
         self.window.set_content(root)
         self.thread = Gtk.Box(orientation=VERTICAL, spacing=14, css_classes=["thread"])
+        self.thread_selection = SelectionManager(self.thread)
         self.history = scroll(self.thread, self.limit)
         self.adj = self.history.get_vadjustment()
         self.history.connect("notify::visible", lambda h, _: setattr(self, "grow_pending", h.get_visible()))
@@ -863,6 +864,25 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
                 and (focus is None or focus is self.editor or focus.is_ancestor(self.editor))):
             self.undo_new_chat()
             return True
+        if modifiers == Gdk.ModifierType.CONTROL_MASK and Gdk.keyval_to_lower(key) == Gdk.KEY_c:
+            has_editable_sel = False
+            if isinstance(focus, Gtk.TextView):
+                has_editable_sel = focus.get_buffer().get_has_selection()
+            elif isinstance(focus, Gtk.Editable):
+                ok, s, e = focus.get_selection_bounds()
+                has_editable_sel = bool(ok and s != e)
+            if not has_editable_sel and getattr(self, "thread_selection", None) is not None:
+                selected = self.thread_selection.selected_text()
+                if selected:
+                    self.window.get_clipboard().set(selected)
+                    return True
+        if modifiers == Gdk.ModifierType.CONTROL_MASK and Gdk.keyval_to_lower(key) == Gdk.KEY_a:
+            if (focus is not None and not isinstance(focus, (Gtk.TextView, Gtk.Editable))
+                    and getattr(self, "thread_selection", None) is not None):
+                answer = focus.get_ancestor(AnswerView)
+                if answer is not None:
+                    self.thread_selection.select_all(answer)
+                    return True
         if self.quick_key(key, mods):
             return True
         # While set_app_mode() reparents the composer, GTK can briefly focus None or a toolbar button.
@@ -965,7 +985,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.resize_animation.set_easing(Adw.Easing.EASE_OUT_CUBIC)
         self.resize_animation.play()
 
-    def reset(self):
+    def reset(self, *, _for_restore=False):
         self.expire_undo()
         if self.visual_bridge:
             self.visual_bridge.cancel()
@@ -1006,9 +1026,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.system_hint = False
         self.backend.system_prompt_append = ""
         self.update_agent_button()
-        self.update_space_ui()
+        if not _for_restore:
+            self.update_space_ui()
         self.items.clear()
-        self.draw_chips()
+        if not _for_restore:
+            self.draw_chips()
         self.last_answer = ""
         self.notice("")
         while child := self.thread.get_first_child():
@@ -1020,12 +1042,15 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.permissions.hide()
         self.tools = {}
         self.response = None
-        self.update_divider()
-        self.hint.set_label(PLACEHOLDER)
-        self.buffer.set_text("")
-        self.changed()
-        self.draw_context()
-        self.editor.grab_focus()
+        if not _for_restore:
+            self.update_divider()
+            self.hint.set_label(PLACEHOLDER)
+            self.buffer.set_text("")
+            self.changed()
+            self.draw_context()
+            self.editor.grab_focus()
+        elif self.buffer.get_char_count():
+            self.buffer.set_text("")
 
     def changed(self, *_):
         self.refresh()
@@ -1422,7 +1447,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.update_agent_button()
             if self.agent_picker is not None:
                 self.fill_agent_picker()
-            self.update_space_ui()
             self.refresh_attachment_support()
             self.import_agent_chats()
         elif kind == "thinking":
@@ -1483,7 +1507,6 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.update_agent_button()
             if self.agent_picker is not None:
                 self.fill_agent_picker()
-            self.update_space_ui()
             self.refresh_attachment_support()
             if self.visual_bridge:
                 if kind == "done" and not value and self.backend.turn_complete:

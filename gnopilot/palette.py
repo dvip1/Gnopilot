@@ -442,7 +442,7 @@ class Palette:
         except GLib.Error as exc:
             self.notice(exc.message)
 
-    def update_index(self, instance, rows):
+    def update_index(self, instance, rows, *, draw=True):
         try:
             if rows:
                 self.index.merge(instance, rows)
@@ -452,12 +452,13 @@ class Palette:
             self.notice("Recent chats unavailable. Your agent still keeps its conversations.")
         if self.input().startswith('/history '):
             self.refresh()
-        self.draw_chats()
+        if draw:
+            self.draw_chats()
 
-    def load_sessions(self, force=False):
+    def load_sessions(self, force=False, *, draw=True):
         backend = self.backend
         instance = backend.instance_id
-        self.update_index(instance, [])
+        self.update_index(instance, [], draw=draw)
         if self.local_only:
             if force:
                 self.notice("Local-only mode is active. Choose an agent in Setup to refresh chats.")
@@ -489,7 +490,7 @@ class Palette:
                 return False
         self.recent_actions.appendleft('history')
         draft, items = self.saved_draft, self.items[:]
-        self.reset()
+        self.reset(_for_restore=True)
         self.active_space = self.chat_space(item)
         self._space_context_sent = True
         self.update_space_ui()

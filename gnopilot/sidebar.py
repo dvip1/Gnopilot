@@ -6,6 +6,7 @@ recent chats while the field is empty; "Show more" opens the same dialog for one
 filter is a popover. The sidebar itself stays plain text.
 """
 import datetime
+import os
 from pathlib import Path
 
 from gi.repository import Adw, GLib, Gtk, Pango
@@ -61,6 +62,7 @@ class ChatRow(Gtk.ListBoxRow):
     def __init__(self, indent=False):
         super().__init__()
         self.day_label = None
+        self._shown = None
         grid = Gtk.Grid(column_spacing=8, row_spacing=1, css_classes=["chat-row"])
         if indent:
             grid.add_css_class("topic-chat-row")
@@ -77,6 +79,10 @@ class ChatRow(Gtk.ListBoxRow):
         self.session = session
         title = session.get("title") or "Untitled chat"
         agent = driver_name(session["instance"])
+        state = (title, agent, place or "", time or "")
+        if state == self._shown:
+            return
+        self._shown = state
         self.set_tooltip_text(f"{title}\n{agent}")
         self.title.set_label(title)
         self.time.set_label(time)
@@ -200,8 +206,8 @@ class Sidebar:
     def _agent_ok(self, session):
         return self._agent_filter is None or session["instance"] == self._agent_filter
 
-    def _topic_of(self, session):
-        top, sub = split_space(self.chat_space(session) or "")
+    def _topic_of(self, session, _cache=None):
+        top, sub = split_space(self.chat_space(session, _cache=_cache) or "")
         return top or "general", sub
 
     @staticmethod
@@ -210,8 +216,8 @@ class Sidebar:
             return "General"
         return catalog[gkey].title if gkey in catalog else humanize(gkey)
 
-    def _place(self, session, catalog):
-        gkey, sub = self._topic_of(session)
+    def _place(self, session, catalog, _cache=None):
+        gkey, sub = self._topic_of(session, _cache)
         title = self._topic_title(gkey, catalog)
         return f"{title} › {sub}" if sub else title
 
@@ -219,6 +225,8 @@ class Sidebar:
         return (self.backend.instance_id, self.backend.session)
 
     def _catalog(self):
+        if hasattr(self, "_spaces_cache"):
+            return self._spaces_cache()[1]
         return {info.key: info for info in list_spaces(self.scratch_dir())}
 
     def open_session(self, session, *, reveal_topic=False):
@@ -230,7 +238,8 @@ class Sidebar:
             topic, _ = self._topic_of(session)
             self._collapsed_topics.discard(topic)
             self._expanded_topics.add(topic)
-            self.draw_chats()
+            if current:
+                self.draw_chats()
         if current:
             self.focus_editor()
             return
@@ -242,6 +251,8 @@ class Sidebar:
         if not self.restore(session):
             self.saved_draft = prev_draft
             return
+        if reveal_topic:
+            self.draw_chats()
         self.focus_editor()
 
     def _popover_closed(self, *_):
@@ -272,7 +283,8 @@ class Sidebar:
             self.chats_status.set_label("Loading conversations…")
             return
         self.update_filter()
-        catalog = self._catalog()
+        cache = self._spaces_cache() if hasattr(self, "_spaces_cache") else None
+        catalog = cache[1] if cache is not None else self._catalog()
         sessions = [s for s in self.sessions if self._agent_ok(s)]
         if self._agent_filter and self.sessions:
             self.chats_status.set_label(f"No chats with {driver_name(self._agent_filter)}.")
@@ -283,7 +295,7 @@ class Sidebar:
 
         grouped = {}
         for session in sessions:  # Newest first, so the first topic is the one used last.
-            gkey, sub = self._topic_of(session)
+            gkey, sub = self._topic_of(session, cache)
             grouped.setdefault(gkey, []).append((session, sub))
         order = list(grouped)
         if order:
@@ -425,12 +437,13 @@ class Sidebar:
         With a topic, "Show more": that topic's chats, searchable among themselves."""
         if self._search_open or not self.app_mode:
             return
-        self._search_open = True
         self._search_topic = topic
         title = self._topic_title(topic, self._catalog()) if topic else ""
         self.chat_search.set_placeholder_text(f"Search {title}" if topic else "Search chats")
         self.search_dialog.set_title(title or "Search Chats")
-        self.chat_search.set_text("")
+        if self.chat_search.get_text():
+            self.chat_search.set_text("")
+        self._search_open = True
         self.draw_search()
         self.search_dialog.present(self.window)
         self.search_dialog.set_focus(self.chat_search)
@@ -464,25 +477,35 @@ class Sidebar:
             row.set_header(Gtk.Label(label=label, xalign=0, css_classes=["caption-heading", "dim-label", "chat-day"]))
 
     def draw_search(self):
-        clear_rows(self.search_list)
         if self.sessions is None:
+            clear_rows(self.search_list)
             self.show_search_status("Loading Conversations…", "")
             return
         query = self.chat_search.get_text().strip().casefold()
-        catalog = self._catalog()
+        cache = self._spaces_cache() if hasattr(self, "_spaces_cache") else None
+        catalog = cache[1] if cache is not None else self._catalog()
         topic = self._search_topic
-        sessions = [s for s in self.sessions
-                    if self._agent_ok(s) and (topic is None or self._topic_of(s)[0] == topic)]
+        entries = []
+        for s in self.sessions:
+            if not self._agent_ok(s):
+                continue
+            gkey, sub = self._topic_of(s, cache)
+            if topic is not None and gkey != topic:
+                continue
+            entries.append((s, gkey, sub))
 
-        def fields(s):
-            gkey, sub = self._topic_of(s)
+        def fields(entry):
+            s, gkey, sub = entry
+            space_key = f"{gkey}/{sub}" if sub else ("" if gkey == "general" else gkey)
+            cwd = s.get("cwd") or ""
             return (s.get("title") or s["sessionId"], driver_name(s["instance"]), s["instance"],
-                    self.chat_space(s) or "", self._topic_title(gkey, catalog), sub or "",
-                    Path(s.get("cwd") or "").name)
+                    space_key, self._topic_title(gkey, catalog), sub or "",
+                    os.path.basename(cwd.rstrip("/")) if cwd else "")
 
         # Empty, it lists recent chats by day; typed, the best matches first.
-        results = ranked(sessions, query, fields) if query else sessions
+        results = ranked(entries, query, fields) if query else entries
         if not results:
+            clear_rows(self.search_list)
             if query:
                 self.show_search_status("No Results Found", "Try a different search")
             else:
@@ -496,17 +519,35 @@ class Sidebar:
         elif truncated:
             self.chat_count.set_label(f"Showing the latest {CHATS_LISTED} chats from this agent")
         today = datetime.date.today()
-        for session in results[:CHATS_SHOWN]:
-            row = ChatRow()
+        active = self._active()
+        visible = results[:CHATS_SHOWN]
+        selected = None
+        for idx, (session, gkey, sub) in enumerate(visible):
+            row = self.search_list.get_row_at_index(idx)
+            if row is None:
+                row = ChatRow()
+                self.search_list.append(row)
             # Within one topic, only a subtopic is worth naming.
-            place = self._topic_of(session)[1] if topic else self._place(session, catalog)
+            if topic:
+                place = sub
+            else:
+                title = self._topic_title(gkey, catalog)
+                place = f"{title} › {sub}" if sub else title
             row.show_chat(session, place, chat_time(session, today, not query))
             row.day_label = None if query else day(session.get("updatedAt"), today)
-            self.search_list.append(row)
-            if identity(session) == self._active():
-                self.search_list.select_row(row)
-        if query and (first := self.search_list.get_row_at_index(0)):
-            self.search_list.select_row(first)
+            if identity(session) == active:
+                selected = row
+        while (extra := self.search_list.get_row_at_index(len(visible))) is not None:
+            self.search_list.remove(extra)
+        self.search_list.invalidate_headers()
+        if query:
+            first = self.search_list.get_row_at_index(0)
+            if first is not None:
+                self.search_list.select_row(first)
+        elif selected is not None:
+            self.search_list.select_row(selected)
+        else:
+            self.search_list.unselect_all()
 
     def show_search_status(self, title, description):
         self.search_status.set_title(title)

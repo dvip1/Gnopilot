@@ -91,8 +91,8 @@ def parse_linked_repo(text):
     elif len(lines) >= 3 and lines[0].startswith("# ") and not lines[1].strip():
         # Legacy starter layout: "# Title\n\npath: /abs/path"
         candidates.append(lines[2])
-    home = Path.home().resolve()
-    blocked = {Path("/"), home, home / ".ssh", home / ".gnupg", home / ".aws", home / ".config"}
+    home = None
+    blocked = None
     for line in candidates:
         m = REPO_LINE_RE.match(line)
         if not m:
@@ -107,31 +107,38 @@ def parse_linked_repo(text):
             resolved = candidate.resolve()
         except OSError:
             continue
+        if blocked is None:
+            home = Path.home().resolve()
+            blocked = {Path("/"), home, home / ".ssh", home / ".gnupg", home / ".aws", home / ".config"}
         if resolved in blocked:
             continue
         return candidate
     return None
 
 
-def _is_safe_file(path, root=None):
+def _is_safe_file(path, root=None, *, _resolved_root=None):
     """Reject symlinks and (when root is given) any path escaping scratch/."""
-    path = Path(path)
-    if path.is_symlink():
+    path_str = os.fspath(path)
+    if os.path.islink(path_str):
         return False
     if root is not None:
-        base = Path(root).resolve()
-        cur = path
-        while cur != cur.parent:
-            if cur.is_symlink():
+        base = _resolved_root if _resolved_root is not None else Path(root).resolve()
+        base_str = str(base)
+        root_str = os.fspath(root)
+        # Walk lexical ancestors up to root/base checking for symlinks without calling realpath per step.
+        cur = os.path.normpath(path_str)
+        root_norm = os.path.normpath(root_str)
+        while True:
+            if cur == root_norm or cur == base_str:
+                break
+            if os.path.islink(cur):
                 return False
-            try:
-                if cur.resolve() == base:
-                    break
-            except OSError:
-                return False
-            cur = cur.parent
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
         try:
-            path.resolve().relative_to(base)
+            Path(path_str).resolve().relative_to(base)
         except (OSError, ValueError):
             return False
     return True
@@ -163,10 +170,10 @@ def _write_private_file(path, content, *, root=None):
         raise
 
 
-def read_readme(path, max_chars=None, *, root=None):
+def read_readme(path, max_chars=None, *, root=None, _resolved_root=None):
     """Read a README.md file safely without following symlinks, returning '' if absent."""
     path = Path(path)
-    if not _is_safe_file(path, root):
+    if not _is_safe_file(path, root, _resolved_root=_resolved_root):
         return ""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -221,43 +228,96 @@ def _safe_child(scratch, *parts):
     return target
 
 
+def space_fingerprint(scratch):
+    """Lightweight stat-only fingerprint of scratch/ top-level dirs and READMEs for cache validation."""
+    root_str = os.fspath(scratch)
+    try:
+        root_st = os.stat(root_str)
+    except OSError:
+        return (root_str, None)
+    items = []
+    try:
+        with os.scandir(root_str) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    dir_st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                readme_path = os.path.join(entry.path, "README.md")
+                try:
+                    rm_st = os.lstat(readme_path)
+                    rm_sig = (rm_st.st_mtime_ns, rm_st.st_size, rm_st.st_mode)
+                except OSError:
+                    rm_sig = None
+                items.append((name, dir_st.st_mtime_ns, rm_sig))
+    except OSError:
+        return (root_str, None)
+    items.sort()
+    return (root_str, root_st.st_mtime_ns, tuple(items))
+
+
 def list_spaces(scratch):
     """Discover all top-level spaces (and their subtopics) inside scratch/."""
     root = Path(scratch)
-    if not root.is_dir():
+    root_str = os.fspath(root)
+    if not os.path.isdir(root_str):
+        return []
+    try:
+        resolved_root = root.resolve()
+    except OSError:
         return []
     result = []
     try:
-        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        with os.scandir(root_str) as it:
+            entries = sorted(it, key=lambda e: e.name.lower())
     except OSError:
         return []
     for entry in entries:
-        if entry.name.startswith(".") or not entry.is_dir() or entry.is_symlink():
+        name = entry.name
+        if name.startswith("."):
             continue
-        topic = normalize_space(entry.name)
-        if not topic or "/" in topic or entry.name != topic:
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
             continue
-        readme = entry / "README.md"
-        text = read_readme(readme, root=root)
+        topic = normalize_space(name)
+        if not topic or "/" in topic or name != topic:
+            continue
+        entry_path = Path(entry.path)
+        readme = entry_path / "README.md"
+        text = read_readme(readme, root=root, _resolved_root=resolved_root)
         linked = parse_linked_repo(text)
         subs = []
         if linked is None:
             try:
-                sub_entries = sorted(entry.iterdir(), key=lambda p: p.name.lower())
+                with os.scandir(entry.path) as sub_it:
+                    sub_entries = sorted(sub_it, key=lambda e: e.name.lower())
             except OSError:
                 sub_entries = []
             for sub in sub_entries:
-                if sub.name.startswith(".") or not sub.is_dir() or sub.is_symlink():
+                sname = sub.name
+                if sname.startswith("."):
                     continue
-                sub_key = normalize_space(f"{topic}/{sub.name}")
-                if sub_key and "/" in sub_key and sub.name == sub_key.split("/")[1]:
-                    subs.append(sub.name)
+                try:
+                    if sub.is_symlink() or not sub.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                sub_key = normalize_space(f"{topic}/{sname}")
+                if sub_key and "/" in sub_key and sname == sub_key.split("/")[1]:
+                    subs.append(sname)
         result.append(SpaceInfo(
             key=topic,
             topic=topic,
             subtopic=None,
             title=parse_title(text, topic),
-            directory=entry,
+            directory=entry_path,
             readme=readme,
             linked_repo=linked,
             subtopics=tuple(subs),
@@ -409,13 +469,13 @@ def effective_cwd(scratch, space):
     return str(info.directory)
 
 
-def infer_space_from_cwd(scratch, cwd):
+def infer_space_from_cwd(scratch, cwd, *, spaces=None, resolved_root=None, linked_repos=None):
     """Map a session cwd back to its space key, or None if General/external."""
     if not cwd or not isinstance(cwd, str):
         return None
     try:
         resolved = Path(cwd).expanduser().resolve()
-        root = Path(scratch).resolve()
+        root = resolved_root if resolved_root is not None else Path(scratch).resolve()
     except OSError:
         return None
     # Direct child (1 or 2 levels) inside scratch/
@@ -430,22 +490,26 @@ def infer_space_from_cwd(scratch, cwd):
     except ValueError:
         pass
     # Match against any linked project space in scratch/, preferring the most specific path.
-    best = None
-    for info in list_spaces(root):
-        if info.linked_repo:
-            try:
-                repo = info.linked_repo.resolve()
-            except OSError:
-                continue
-            matched = resolved == repo
-            if not matched:
+    if linked_repos is None:
+        all_spaces = list_spaces(root) if spaces is None else spaces
+        linked_repos = []
+        for info in all_spaces:
+            if info.linked_repo:
                 try:
-                    resolved.relative_to(repo)
-                    matched = True
-                except ValueError:
-                    pass
-            if matched and (best is None or len(repo.parts) > best[0]):
-                best = (len(repo.parts), info.key)
+                    linked_repos.append((info.linked_repo.resolve(), info.key))
+                except OSError:
+                    continue
+    best = None
+    for repo, key in linked_repos:
+        matched = resolved == repo
+        if not matched:
+            try:
+                resolved.relative_to(repo)
+                matched = True
+            except ValueError:
+                pass
+        if matched and (best is None or len(repo.parts) > best[0]):
+            best = (len(repo.parts), key)
     return best[1] if best else None
 
 

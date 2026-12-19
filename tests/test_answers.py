@@ -16,8 +16,9 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from gnopilot.answers import (AnswerView, CodeBlock, FILE_SCHEME, QUOTE, RULE, TABLE, TOOL_OUTPUT_LIMIT,
-                              Tool, Visual, inline_markup, markdown_blocks, markdown_tables, markup, prose_markup)
+from gnopilot.answers import (AnswerView, CodeBlock, FILE_SCHEME, QUOTE, RULE, SelectionManager, TABLE,
+                              TOOL_OUTPUT_LIMIT, Tool, Visual, inline_markup, markdown_blocks, markdown_tables,
+                              markup, prose_markup)
 
 
 class MarkdownTests(unittest.TestCase):
@@ -207,6 +208,51 @@ class AnswerWidgetTests(unittest.TestCase):
         code.wrap_toggle.set_active(True)
         self.assertTrue(code.body.get_wrap())
         self.assertEqual(code.scroll.get_policy()[0], Gtk.PolicyType.NEVER)
+
+    def test_multi_block_selection_formatting_and_copy(self):
+        src = (
+            "Intro paragraph.\n\n"
+            "1. **First item:** details one.\n"
+            "2. **Second item:** details two.\n\n"
+            "Closing line.\n\n"
+            "| A | B |\n| --- | --- |\n| 1 | 2 |"
+        )
+        window = Gtk.Window(default_width=640, default_height=480)
+        view = AnswerView(src, Mock())
+        window.set_child(view)
+        window.present()
+        ctx = GLib.MainContext.default()
+        for _ in range(15):
+            while ctx.pending():
+                ctx.iteration(False)
+        try:
+            mgr = view._own_selection
+            self.assertIsInstance(mgr, SelectionManager)
+            entries = mgr._collect_labels()
+            # Select across list item 1 (mid-item) through item 2 and closing line.
+            mgr._apply_range(entries, 1, 6, 3, len(entries[3].get_text()))
+            text = mgr.selected_text()
+            self.assertEqual(
+                text,
+                "item: details one.\n2. Second item: details two.\n\nClosing line.",
+            )
+            # Right-click copy-clipboard on any selected label copies the full multi-block selection.
+            clipboard = Mock()
+            with patch.object(entries[2], "get_clipboard", return_value=clipboard):
+                entries[2].emit("copy-clipboard")
+            clipboard.set.assert_called_once_with(text)
+            # Table selection joins cells with tabs and rows with newlines.
+            mgr._apply_range(entries, 4, 0, 7, len(entries[7].get_text()))
+            self.assertEqual(mgr.selected_text(), "A\tB\n1\t2")
+            # select_all and clear_selection.
+            mgr.select_all(view)
+            full = mgr.selected_text()
+            self.assertIn("Intro paragraph.\n\n1. First item:", full)
+            self.assertTrue(full.endswith("A\tB\n1\t2"))
+            mgr.clear_selection()
+            self.assertEqual(mgr.selected_text(), "")
+        finally:
+            window.destroy()
 
 
 if __name__ == "__main__":

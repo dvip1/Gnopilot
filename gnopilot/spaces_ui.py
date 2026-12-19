@@ -16,6 +16,7 @@ from .spaces import (
     read_readme,
     shorten_home,
     slugify,
+    space_fingerprint,
     split_space,
     write_readme,
 )
@@ -44,21 +45,73 @@ class SpacesUI:
         self._space_snapshot = None
         self._space_context_sent = False
         self._space_popover = None
+        self._space_cache = None
 
     def scratch_dir(self):
         return Path(self.backend._scratch)
 
-    def chat_space(self, session):
+    def invalidate_space_cache(self):
+        self._space_cache = None
+        if hasattr(self, "_context_key"):
+            self._context_key = None
+
+    def _spaces_cache(self):
+        """Return fingerprint-validated (spaces_list, catalog, resolved_root, linked_repos, cwd_cache)."""
+        scratch = self.scratch_dir()
+        fp = space_fingerprint(scratch)
+        cached = getattr(self, "_space_cache", None)
+        if cached is not None and cached[0] == fp:
+            return cached[1]
+        spaces_list = list_spaces(scratch)
+        catalog = {info.key: info for info in spaces_list}
+        try:
+            resolved_root = scratch.resolve()
+        except OSError:
+            resolved_root = scratch
+        linked_repos = []
+        for info in spaces_list:
+            if info.linked_repo:
+                try:
+                    linked_repos.append((info.linked_repo.resolve(), info.key))
+                except OSError:
+                    continue
+        bundle = (spaces_list, catalog, resolved_root, tuple(linked_repos), {})
+        self._space_cache = (fp, bundle)
+        return bundle
+
+    def chat_space(self, session, *, _cache=None):
         """Resolve a chat record's normalized space key (explicit first, then inferred from cwd)."""
         if not isinstance(session, dict):
             return None
         explicit = normalize_space(session.get("space"))
         if explicit:
             return explicit
-        return infer_space_from_cwd(self.scratch_dir(), session.get("cwd"))
+        cwd = session.get("cwd")
+        if not cwd or not isinstance(cwd, str):
+            return None
+        spaces_list, _, resolved_root, linked_repos, cwd_cache = (
+            _cache if _cache is not None else self._spaces_cache()
+        )
+        if cwd in cwd_cache:
+            return cwd_cache[cwd]
+        inferred = infer_space_from_cwd(
+            self.scratch_dir(), cwd,
+            spaces=spaces_list, resolved_root=resolved_root, linked_repos=linked_repos,
+        )
+        cwd_cache[cwd] = inferred
+        return inferred
 
     def current_space_info(self):
-        return get_space(self.scratch_dir(), self.active_space) if self.active_space else None
+        if not self.active_space:
+            return None
+        key = normalize_space(self.active_space)
+        if not key:
+            return None
+        if "/" not in key:
+            _, catalog, *_ = self._spaces_cache()
+            if key in catalog:
+                return catalog[key]
+        return get_space(self.scratch_dir(), key)
 
     def space_icon_name(self, info):
         if info is None:
@@ -133,6 +186,7 @@ class SpacesUI:
         scratch = self.scratch_dir()
         if normalized:
             ensure_space(scratch, normalized)
+            self.invalidate_space_cache()
         self.active_space = normalized
         if not self.backend.session:
             self.backend.set_cwd(effective_cwd(scratch, normalized) if normalized else None)
@@ -281,24 +335,26 @@ class SpacesUI:
             row.set_child(box)
             list_box.append(row)
 
+        cache = self._spaces_cache()
+        spaces_list = cache[0]
+        # Count chats per top-level space once per popover open.
+        counts = {}
+        for s in (self.sessions or ()):
+            sk = self.chat_space(s, _cache=cache)
+            if sk:
+                top, _ = split_space(sk)
+                counts[top] = counts.get(top, 0) + 1
+
         def populate_pick(query=""):
             while r := list_box.get_row_at_index(0):
                 list_box.remove(r)
             q = query.strip().casefold()
-            spaces = list_spaces(scratch)
-            # Count chats per top-level space
-            counts = {}
-            for s in (self.sessions or ()):
-                sk = self.chat_space(s)
-                if sk:
-                    top, _ = split_space(sk)
-                    counts[top] = counts.get(top, 0) + 1
 
             if not in_session and (not q or q in "auto scratch"):
                 add_pick_row("folder-symbolic", "Auto (Scratch)",
                              "Agent files into a topic if needed", None)
 
-            for info in spaces:
+            for info in spaces_list:
                 matching_subs = [sub for sub in info.subtopics
                                  if not q or q in sub or q in info.key or q in info.title.casefold()]
                 if q and q not in info.key and q not in info.title.casefold() and not matching_subs:
@@ -350,152 +406,173 @@ class SpacesUI:
         pick_box.append(footer)
         stack.add_named(pick_box, "pick")
 
-        # --- View 2: New Topic (max 2 levels) ---
-        new_box = Gtk.Box(orientation=VERTICAL, spacing=8, margin_start=4, margin_end=4, margin_bottom=4)
-        new_head = Gtk.Box(spacing=6)
-        back1 = Gtk.Button(icon_name="go-previous-symbolic", css_classes=["flat"])
-        back1.connect("clicked", lambda *_: stack.set_visible_child_name("pick"))
-        new_head.append(back1)
-        new_head.append(Gtk.Label(label="New topic", xalign=0, css_classes=["heading"]))
-        new_box.append(new_head)
-
-        new_box.append(Gtk.Label(label="Name", xalign=0, css_classes=["caption", "dim-label"]))
-        nt_entry = Gtk.Entry(placeholder_text="e.g. probability or maths")
-        new_box.append(nt_entry)
-
-        new_box.append(Gtk.Label(label="Inside", xalign=0, css_classes=["caption", "dim-label"]))
-        parent_topics = [s for s in list_spaces(scratch) if not s.is_project]
-        parent_keys = [""] + [s.key for s in parent_topics]
-        parent_labels = ["Nothing (top-level topic)"] + [f"{s.title} ({s.key}/)" for s in parent_topics]
-        nt_parent = Gtk.DropDown(model=Gtk.StringList.new(parent_labels))
-        cur_top, _ = split_space(self.active_space)
-        if cur_top in parent_keys:
-            nt_parent.set_selected(parent_keys.index(cur_top))
-        new_box.append(nt_parent)
-
-        nt_preview = Gtk.Label(xalign=0, wrap=True, css_classes=["caption", "dim-label", "monospace"])
-        new_box.append(nt_preview)
-        nt_create = Gtk.Button(label="Create", css_classes=["suggested-action"])
-        new_box.append(nt_create)
-
-        def sync_nt(*_):
-            slug = slugify(nt_entry.get_text())
-            pidx = nt_parent.get_selected()
-            parent = parent_keys[pidx] if 0 <= pidx < len(parent_keys) else ""
-            key = f"{parent}/{slug}" if (parent and slug) else slug
-            nt_preview.set_label(
-                f"Creates scratch/{key or '…'}/README.md (max 2 levels)"
-            )
-            nt_create.set_sensitive(bool(slug))
-
-        nt_entry.connect("changed", sync_nt)
-        nt_parent.connect("notify::selected", sync_nt)
-        sync_nt()
-
-        def create_topic(*_):
-            raw_title = nt_entry.get_text().strip()
-            slug = slugify(raw_title)
-            if not slug:
-                return
-            pidx = nt_parent.get_selected()
-            parent = parent_keys[pidx] if 0 <= pidx < len(parent_keys) else ""
-            key = f"{parent}/{slug}" if parent else slug
-            ensure_space(scratch, key, title=raw_title)
-            self.close_space_popover()
-            self.apply_space(key)
-
-        nt_create.connect("clicked", create_topic)
-        nt_entry.connect("activate", create_topic)
-        stack.add_named(new_box, "new_topic")
-
-        # --- View 3: Link local folder ---
-        link_box = Gtk.Box(orientation=VERTICAL, spacing=8, margin_start=4, margin_end=4, margin_bottom=4)
-        link_head = Gtk.Box(spacing=6)
-        back2 = Gtk.Button(icon_name="go-previous-symbolic", css_classes=["flat"])
-        back2.connect("clicked", lambda *_: stack.set_visible_child_name("pick"))
-        link_head.append(back2)
-        link_head.append(Gtk.Label(label="Link local folder", xalign=0, css_classes=["heading"]))
-        link_box.append(link_head)
-
-        link_box.append(Gtk.Label(label="Project folder", xalign=0, css_classes=["caption", "dim-label"]))
-        path_row = Gtk.Box(spacing=6)
-        lk_path = Gtk.Entry(placeholder_text="/path/to/project", hexpand=True)
-        lk_choose = Gtk.Button(label="Choose…")
-        path_row.append(lk_path)
-        path_row.append(lk_choose)
-        link_box.append(path_row)
-
-        link_box.append(Gtk.Label(label="Space name", xalign=0, css_classes=["caption", "dim-label"]))
-        lk_name = Gtk.Entry(placeholder_text="derived from folder")
-        link_box.append(lk_name)
-
-        lk_note = Gtk.Label(
-            label="Agents run with cwd in that folder. Your notes stay in scratch/<name>/README.md outside git.",
-            xalign=0, wrap=True, css_classes=["caption", "dim-label"],
-        )
-        link_box.append(lk_note)
-        lk_create = Gtk.Button(label="Link folder", css_classes=["suggested-action"])
-        link_box.append(lk_create)
-
-        def sync_lk(*_):
-            p = Path(lk_path.get_text().strip()).expanduser() if lk_path.get_text().strip() else None
-            derived = slugify(lk_name.get_text().strip() or (p.name if p else ""))
-            lk_create.set_sensitive(bool(p and p.is_absolute() and derived))
-
         picking = [False]
+        built_views = {}
 
-        def pick_local_folder(*_):
-            dialog = Gtk.FileDialog(title="Choose project folder")
-            picking[0] = True
-            pop.set_autohide(False)
-            self.open_modal(dialog)
+        def ensure_new_topic_view():
+            if "new_topic" in built_views:
+                return built_views["new_topic"]
+            new_box = Gtk.Box(orientation=VERTICAL, spacing=8, margin_start=4, margin_end=4, margin_bottom=4)
+            new_head = Gtk.Box(spacing=6)
+            back1 = Gtk.Button(icon_name="go-previous-symbolic", css_classes=["flat"])
+            back1.connect("clicked", lambda *_: stack.set_visible_child_name("pick"))
+            new_head.append(back1)
+            new_head.append(Gtk.Label(label="New topic", xalign=0, css_classes=["heading"]))
+            new_box.append(new_head)
 
-            def picked(dlg, result):
-                try:
-                    folder = dlg.select_folder_finish(result)
-                    path = folder.get_path() if folder else None
-                    if path:
-                        lk_path.set_text(shorten_home(path))
-                        if not lk_name.get_text().strip():
-                            lk_name.set_text(slugify(Path(path).name))
-                        sync_lk()
-                except GLib.Error:
-                    pass
-                finally:
-                    picking[0] = False
-                    self.dialog_closed(dialog)
-                    if self._space_popover is pop and pop.get_parent() is not None:
-                        pop.set_autohide(True)
-                        if not pop.get_visible():
-                            pop.popup()
+            new_box.append(Gtk.Label(label="Name", xalign=0, css_classes=["caption", "dim-label"]))
+            nt_entry = Gtk.Entry(placeholder_text="e.g. probability or maths")
+            new_box.append(nt_entry)
 
-            dialog.select_folder(self.window, None, picked)
+            new_box.append(Gtk.Label(label="Inside", xalign=0, css_classes=["caption", "dim-label"]))
+            parent_topics = [s for s in spaces_list if not s.is_project]
+            parent_keys = [""] + [s.key for s in parent_topics]
+            parent_labels = ["Nothing (top-level topic)"] + [f"{s.title} ({s.key}/)" for s in parent_topics]
+            nt_parent = Gtk.DropDown(model=Gtk.StringList.new(parent_labels))
+            cur_top, _ = split_space(self.active_space)
+            if cur_top in parent_keys:
+                nt_parent.set_selected(parent_keys.index(cur_top))
+            new_box.append(nt_parent)
 
-        lk_choose.connect("clicked", pick_local_folder)
-        lk_path.connect("changed", sync_lk)
-        lk_name.connect("changed", sync_lk)
-        sync_lk()
+            nt_preview = Gtk.Label(xalign=0, wrap=True, css_classes=["caption", "dim-label", "monospace"])
+            new_box.append(nt_preview)
+            nt_create = Gtk.Button(label="Create", css_classes=["suggested-action"])
+            new_box.append(nt_create)
 
-        def create_linked(*_):
-            raw_path = lk_path.get_text().strip()
-            if not raw_path:
-                return
-            repo = Path(raw_path).expanduser()
-            if not repo.is_absolute():
-                return
-            slug = slugify(lk_name.get_text().strip() or repo.name)
-            if not slug:
-                return
-            ensure_space(scratch, slug, title=humanize(slug), linked_repo=repo)
-            self.close_space_popover()
-            self.apply_space(slug)
+            def sync_nt(*_):
+                slug = slugify(nt_entry.get_text())
+                pidx = nt_parent.get_selected()
+                parent = parent_keys[pidx] if 0 <= pidx < len(parent_keys) else ""
+                key = f"{parent}/{slug}" if (parent and slug) else slug
+                nt_preview.set_label(
+                    f"Creates scratch/{key or '…'}/README.md (max 2 levels)"
+                )
+                nt_create.set_sensitive(bool(slug))
 
-        lk_create.connect("clicked", create_linked)
-        lk_name.connect("activate", create_linked)
-        stack.add_named(link_box, "link_folder")
+            nt_entry.connect("changed", sync_nt)
+            nt_parent.connect("notify::selected", sync_nt)
+            sync_nt()
 
-        new_btn.connect("clicked", lambda *_: (stack.set_visible_child_name("new_topic"), nt_entry.grab_focus()))
-        link_btn.connect("clicked", lambda *_: (stack.set_visible_child_name("link_folder"), lk_path.grab_focus()))
+            def create_topic(*_):
+                raw_title = nt_entry.get_text().strip()
+                slug = slugify(raw_title)
+                if not slug:
+                    return
+                pidx = nt_parent.get_selected()
+                parent = parent_keys[pidx] if 0 <= pidx < len(parent_keys) else ""
+                key = f"{parent}/{slug}" if parent else slug
+                ensure_space(scratch, key, title=raw_title)
+                self.invalidate_space_cache()
+                self.close_space_popover()
+                self.apply_space(key)
+
+            nt_create.connect("clicked", create_topic)
+            nt_entry.connect("activate", create_topic)
+            stack.add_named(new_box, "new_topic")
+            built_views["new_topic"] = nt_entry
+            return nt_entry
+
+        def ensure_link_folder_view():
+            if "link_folder" in built_views:
+                return built_views["link_folder"]
+            link_box = Gtk.Box(orientation=VERTICAL, spacing=8, margin_start=4, margin_end=4, margin_bottom=4)
+            link_head = Gtk.Box(spacing=6)
+            back2 = Gtk.Button(icon_name="go-previous-symbolic", css_classes=["flat"])
+            back2.connect("clicked", lambda *_: stack.set_visible_child_name("pick"))
+            link_head.append(back2)
+            link_head.append(Gtk.Label(label="Link local folder", xalign=0, css_classes=["heading"]))
+            link_box.append(link_head)
+
+            link_box.append(Gtk.Label(label="Project folder", xalign=0, css_classes=["caption", "dim-label"]))
+            path_row = Gtk.Box(spacing=6)
+            lk_path = Gtk.Entry(placeholder_text="/path/to/project", hexpand=True)
+            lk_choose = Gtk.Button(label="Choose…")
+            path_row.append(lk_path)
+            path_row.append(lk_choose)
+            link_box.append(path_row)
+
+            link_box.append(Gtk.Label(label="Space name", xalign=0, css_classes=["caption", "dim-label"]))
+            lk_name = Gtk.Entry(placeholder_text="derived from folder")
+            link_box.append(lk_name)
+
+            lk_note = Gtk.Label(
+                label="Agents run with cwd in that folder. Your notes stay in scratch/<name>/README.md outside git.",
+                xalign=0, wrap=True, css_classes=["caption", "dim-label"],
+            )
+            link_box.append(lk_note)
+            lk_create = Gtk.Button(label="Link folder", css_classes=["suggested-action"])
+            link_box.append(lk_create)
+
+            def sync_lk(*_):
+                p = Path(lk_path.get_text().strip()).expanduser() if lk_path.get_text().strip() else None
+                derived = slugify(lk_name.get_text().strip() or (p.name if p else ""))
+                lk_create.set_sensitive(bool(p and p.is_absolute() and derived))
+
+            def pick_local_folder(*_):
+                dialog = Gtk.FileDialog(title="Choose project folder")
+                picking[0] = True
+                pop.set_autohide(False)
+                self.open_modal(dialog)
+
+                def picked(dlg, result):
+                    try:
+                        folder = dlg.select_folder_finish(result)
+                        path = folder.get_path() if folder else None
+                        if path:
+                            lk_path.set_text(shorten_home(path))
+                            if not lk_name.get_text().strip():
+                                lk_name.set_text(slugify(Path(path).name))
+                            sync_lk()
+                    except GLib.Error:
+                        pass
+                    finally:
+                        picking[0] = False
+                        self.dialog_closed(dialog)
+                        if self._space_popover is pop and pop.get_parent() is not None:
+                            pop.set_autohide(True)
+                            if not pop.get_visible():
+                                pop.popup()
+
+                dialog.select_folder(self.window, None, picked)
+
+            lk_choose.connect("clicked", pick_local_folder)
+            lk_path.connect("changed", sync_lk)
+            lk_name.connect("changed", sync_lk)
+            sync_lk()
+
+            def create_linked(*_):
+                raw_path = lk_path.get_text().strip()
+                if not raw_path:
+                    return
+                repo = Path(raw_path).expanduser()
+                if not repo.is_absolute():
+                    return
+                slug = slugify(lk_name.get_text().strip() or repo.name)
+                if not slug:
+                    return
+                ensure_space(scratch, slug, title=humanize(slug), linked_repo=repo)
+                self.invalidate_space_cache()
+                self.close_space_popover()
+                self.apply_space(slug)
+
+            lk_create.connect("clicked", create_linked)
+            lk_name.connect("activate", create_linked)
+            stack.add_named(link_box, "link_folder")
+            built_views["link_folder"] = lk_path
+            return lk_path
+
+        def open_new_topic(*_):
+            entry = ensure_new_topic_view()
+            stack.set_visible_child_name("new_topic")
+            entry.grab_focus()
+
+        def open_link_folder(*_):
+            entry = ensure_link_folder_view()
+            stack.set_visible_child_name("link_folder")
+            entry.grab_focus()
+
+        new_btn.connect("clicked", open_new_topic)
+        link_btn.connect("clicked", open_link_folder)
 
         def closed(*_):
             if picking[0]:
@@ -659,6 +736,7 @@ class SpacesUI:
                 buf = view.get_buffer()
                 new_text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
                 write_readme(scratch, sp_key, new_text)
+                self.invalidate_space_cache()
                 self.update_space_ui()
                 if hasattr(self, "draw_chats"):
                     self.draw_chats()

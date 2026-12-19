@@ -24,14 +24,20 @@ class History:
     # previous version without touching the newer database.
     def __init__(self, directory):
         self.path = Path(directory) / "history-v1.sqlite3"
+        self._schema_ino = None
 
     def _open(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            os.chmod(self.path.parent, 0o700)
+            st = self.path.stat()
+            ino = (st.st_dev, st.st_ino)
         except OSError:
-            pass
-        self.path.touch(mode=0o600, exist_ok=True)
+            ino = None
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(self.path.parent, 0o700)
+            except OSError:
+                pass
+            self.path.touch(mode=0o600, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=5.0)
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, 1):
@@ -42,13 +48,20 @@ class History:
                 instance TEXT, sessionId TEXT, title TEXT, cwd TEXT, updatedAt TEXT,
                 PRIMARY KEY(instance,sessionId))""")
             db.execute("PRAGMA user_version=1")
-        has_spaces = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_spaces'"
-        ).fetchone()
-        if not has_spaces:
-            db.execute("""CREATE TABLE IF NOT EXISTS chat_spaces (
-                instance TEXT, sessionId TEXT, space TEXT,
-                PRIMARY KEY(instance,sessionId))""")
+            self._schema_ino = None
+        if ino is None or self._schema_ino != ino:
+            has_spaces = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_spaces'"
+            ).fetchone()
+            if not has_spaces:
+                db.execute("""CREATE TABLE IF NOT EXISTS chat_spaces (
+                    instance TEXT, sessionId TEXT, space TEXT,
+                    PRIMARY KEY(instance,sessionId))""")
+            try:
+                st = self.path.stat()
+                self._schema_ino = (st.st_dev, st.st_ino)
+            except OSError:
+                self._schema_ino = None
         db.row_factory = sqlite3.Row
         return db
 

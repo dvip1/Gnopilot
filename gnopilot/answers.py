@@ -7,7 +7,7 @@ import re
 import xml.etree.ElementTree as ET
 from itertools import groupby
 
-from gi.repository import Adw, Gtk, GLib, Pango, Gio
+from gi.repository import Adw, Gdk, Graphene, Gtk, GLib, Pango, Gio
 
 from .const import TOOL_OUTPUT_LIMIT, TOOL_PANEL_HEIGHT
 from .interactive import Card
@@ -618,9 +618,85 @@ def markup(text):
                      for lang, body in blocks(text))
 
 
+def _selection_rgba(widget):
+    """Resolve the current theme's selection highlight color (accent at 30% alpha)."""
+    rgba = None
+    # Libadwaita / Gnopilot themes override --accent-bg-color; fall back to StyleManager accent.
+    root = widget.get_root()
+    app = root.get_application() if hasattr(root, "get_application") else None
+    themes = getattr(app, "themes", None) if app is not None else None
+    if themes is not None and themes.theme != "adwaita":
+        from .theme import palette
+        accent = palette(themes.theme, Adw.StyleManager.get_default().get_dark())[3]
+        parsed = Gdk.RGBA()
+        if parsed.parse(accent):
+            rgba = parsed
+    if rgba is None:
+        rgba = Adw.StyleManager.get_default().get_accent_color_rgba()
+    out = Gdk.RGBA()
+    out.red, out.green, out.blue, out.alpha = rgba.red, rgba.green, rgba.blue, 0.30
+    return out
+
+
+class SelectableLabel(Gtk.Label):
+    """Gtk.Label with an additional Pango-layout highlight for cross-block selections."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._multi_sel = None  # (start_char, end_char) or None
+
+    def set_multi_selection(self, start, end):
+        if start is None or end is None or start == end:
+            val = None
+        else:
+            val = (start, end) if start < end else (end, start)
+        if val != self._multi_sel:
+            self._multi_sel = val
+            self.queue_draw()
+
+    def get_multi_selection(self):
+        return self._multi_sel
+
+    def do_snapshot(self, snapshot):
+        sel = self._multi_sel
+        if sel is not None:
+            text = self.get_text()
+            if text:
+                lo = max(0, min(sel[0], len(text)))
+                hi = max(0, min(sel[1], len(text)))
+                if lo < hi:
+                    start_b = len(text[:lo].encode("utf-8"))
+                    end_b = len(text[:hi].encode("utf-8"))
+                    x_off, y_off = self.get_layout_offsets()
+                    layout = self.get_layout()
+                    rgba = _selection_rgba(self)
+                    scale = float(Pango.SCALE)
+                    rect = Graphene.Rect()
+                    it = layout.get_iter()
+                    while True:
+                        line = it.get_line_readonly()
+                        ls = line.start_index
+                        le = ls + line.length
+                        seg_s = max(ls, start_b)
+                        seg_e = min(le, end_b)
+                        if seg_s < seg_e:
+                            x0 = line.index_to_x(seg_s, False)
+                            x1 = line.index_to_x(seg_e, False)
+                            y0, y1 = it.get_line_yrange()
+                            lx = x_off + min(x0, x1) / scale
+                            lw = abs(x1 - x0) / scale
+                            ly = y_off + y0 / scale
+                            lh = max(1.0, (y1 - y0) / scale)
+                            rect.init(lx, ly, lw, lh)
+                            snapshot.append_color(rgba, rect)
+                        if not it.next_line():
+                            break
+        Gtk.Label.do_snapshot(self, snapshot)
+
+
 def selectable(*styles):
-    return Gtk.Label(selectable=True, wrap=True, xalign=0, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                     css_classes=list(styles))
+    return SelectableLabel(selectable=True, wrap=True, xalign=0, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                           css_classes=list(styles))
 
 
 VISUAL_HINT = """
@@ -842,6 +918,10 @@ class Visual(Gtk.Box):
                     cell.add_css_class("heading")
                 if (kind == "bars" and j) or (kind == "table" and re.fullmatch(r"[+-]?[\d.,]+%?", value)):
                     cell.set_xalign(1)
+                if kind == "table":
+                    cell._sel_meta = ("table", id(grid), i)
+                elif kind == "steps":
+                    cell._sel_meta = ("list", id(grid), f"{i + 1}. ")
                 col = {"steps": 1, "bars": j*2, "table": j}[kind]
                 grid.attach(cell, col, i, 1, 1)
         text = "\n".join(f"{i+1}. {r[0]}" if kind == "steps" else "\t".join(r) for i, r in enumerate(rows))
@@ -866,7 +946,7 @@ class CodeBlock(Gtk.Box):
         bar.append(self.wrap_toggle)
         self.body = selectable("monospace", "code-body")
         self.body.set_wrap(False)
-        bar.append(CopyButton("Copy code", self.body.get_text, "caption"))
+        bar.append(CopyButton("Copy code", lambda: self._code, "caption"))
         self.append(bar)
         self.scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
                                          vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
@@ -932,7 +1012,7 @@ def export_file(value):
 def reply_files(parts):
     found = {}
     for lang, body in parts:
-        if lang is not None:
+        if lang is not None or "/" not in body:
             continue
         for match in FILE_REFERENCE.finditer(body):
             value = match[1] or match[2] or match[3].rstrip(".,;:!?)]}*")
@@ -944,6 +1024,477 @@ def reply_files(parts):
     return list(found)
 
 
+def _label_char_at(label, local_x, local_y):
+    """Map widget-local (x, y) on a Gtk.Label to a Python character offset."""
+    text = label.get_text()
+    if not text:
+        return 0
+    height = label.get_height()
+    if local_y < 0:
+        return 0
+    if height > 0 and local_y > height:
+        return len(text)
+    x_off, y_off = label.get_layout_offsets()
+    layout = label.get_layout()
+    px = int(round((local_x - x_off) * Pango.SCALE))
+    py = int(round((local_y - y_off) * Pango.SCALE))
+    _inside, byte_idx, trailing = layout.xy_to_index(px, py)
+    raw = text.encode("utf-8")
+    clamped = max(0, min(byte_idx, len(raw)))
+    char_idx = len(raw[:clamped].decode("utf-8", "ignore")) + trailing
+    return max(0, min(char_idx, len(text)))
+
+
+class SelectionManager:
+    """Unified multi-block text selection & copy across Gtk.Label widgets in a container.
+
+    Leaves single-click link activation, double-click word selection, triple-click paragraph
+    selection, and single-label drags completely native; claims the drag the instant the
+    pointer crosses into another block or starts on a list marker / inter-block gap.
+    Uses SelectableLabel's custom Pango snapshot highlight for multi-block selections so
+    multiple labels stay highlighted simultaneously without fighting GTK4's single primary
+    selection owner.
+    """
+
+    def __init__(self, container):
+        self.container = container
+        container._selection_manager = self
+        self._drag = None
+        self._scroll_timer = None
+        self._marker_label = None
+        self._multi_labels = []  # Labels currently holding a custom multi-block highlight.
+        self._context_menu = None
+
+        self._gesture = Gtk.GestureDrag.new()
+        self._gesture.set_button(1)
+        self._gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self._gesture.connect("drag-begin", self._on_drag_begin)
+        self._gesture.connect("drag-update", self._on_drag_update)
+        self._gesture.connect("drag-end", self._on_drag_end)
+        self._gesture.connect("cancel", self._on_drag_cancel)
+        container.add_controller(self._gesture)
+
+        self._right_click = Gtk.GestureClick.new()
+        self._right_click.set_button(3)
+        self._right_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self._right_click.connect("pressed", self._on_right_click)
+        container.add_controller(self._right_click)
+
+        container.connect("unmap", self._on_unmap)
+
+    def _on_unmap(self, *_):
+        self._stop_scroll()
+        self._close_context_menu()
+
+    def _close_context_menu(self):
+        menu, self._context_menu = self._context_menu, None
+        if menu is not None:
+            menu.popdown()
+            menu.unparent()
+
+    def _collect_labels(self, root=None):
+        root = root or self.container
+        out = []
+
+        def walk(widget):
+            child = widget.get_first_child()
+            while child is not None:
+                if child.get_visible():
+                    if isinstance(child, (Gtk.Button, Gtk.ToggleButton, Gtk.MenuButton, Card)):
+                        pass
+                    elif isinstance(child, Gtk.Expander):
+                        if child.get_expanded() and child.get_child() is not None:
+                            walk(child.get_child())
+                    elif isinstance(child, Gtk.Label):
+                        if child.get_selectable():
+                            self._hook_label(child)
+                            out.append(child)
+                    else:
+                        walk(child)
+                child = child.get_next_sibling()
+
+        walk(root)
+        return out
+
+    def _hook_label(self, label):
+        if getattr(label, "_sel_hooked_mgr", None) is self:
+            return
+        label._sel_hooked_mgr = self
+        label.connect("copy-clipboard", self._on_label_copy)
+
+    def _on_label_copy(self, label):
+        if getattr(label, "_sel_hooked_mgr", None) is not self:
+            return
+        selected = self._selected_entries()
+        if len(selected) > 1 or (len(selected) == 1 and (
+                isinstance(selected[0][0], SelectableLabel) and selected[0][0].get_multi_selection() is not None
+                or (self._marker_label is selected[0][0] and selected[0][1] == 0))):
+            text = self._format_entries(selected)
+            if text:
+                label.get_clipboard().set(text)
+                label.stop_emission_by_name("copy-clipboard")
+
+    def _selected_entries(self, root=None):
+        entries = []
+        for lbl in self._collect_labels(root):
+            ms = lbl.get_multi_selection() if isinstance(lbl, SelectableLabel) else None
+            if ms is not None:
+                lo, hi = ms
+                if lo != hi:
+                    entries.append((lbl, lo, hi))
+                    continue
+            ok, start, end = lbl.get_selection_bounds()
+            if ok and start != end:
+                lo, hi = (start, end) if start <= end else (end, start)
+                entries.append((lbl, lo, hi))
+        return entries
+
+    def _format_entries(self, selected):
+        if not selected:
+            return ""
+        multi = len(selected) > 1
+        out = []
+        prev_meta = None
+        for lbl, lo, hi in selected:
+            chunk = lbl.get_text()[lo:hi]
+            if not chunk:
+                continue
+            meta = getattr(lbl, "_sel_meta", ("block", None, ""))
+            kind, group_id, extra = meta
+            if kind == "list" and lo == 0 and (multi or self._marker_label is lbl):
+                chunk = extra + chunk
+            if out:
+                if (kind == "list" and prev_meta and prev_meta[0] == "list"
+                        and prev_meta[1] == group_id):
+                    out.append("\n")
+                elif (kind == "table" and prev_meta and prev_meta[0] == "table"
+                      and prev_meta[1] == group_id):
+                    out.append("\t" if prev_meta[2] == extra else "\n")
+                else:
+                    out.append("\n\n")
+            out.append(chunk)
+            prev_meta = meta
+        return "".join(out)
+
+    def selected_text(self, root=None):
+        return self._format_entries(self._selected_entries(root))
+
+    def has_selection(self, root=None):
+        return bool(self._selected_entries(root))
+
+    def _clear_multi(self):
+        if self._multi_labels:
+            for lbl in self._multi_labels:
+                if isinstance(lbl, SelectableLabel):
+                    lbl.set_multi_selection(None, None)
+            self._multi_labels.clear()
+
+    def clear_selection(self, *, keep=None):
+        self._marker_label = None
+        self._clear_multi()
+        for lbl in self._collect_labels():
+            if lbl is keep:
+                continue
+            if isinstance(lbl, SelectableLabel) and lbl.get_multi_selection() is not None:
+                lbl.set_multi_selection(None, None)
+            ok, start, end = lbl.get_selection_bounds()
+            if ok and start != end:
+                lbl.select_region(0, 0)
+
+    def select_all(self, scope=None):
+        target = scope or self.container
+        target_labels = self._collect_labels(target)
+        self.clear_selection()
+        highlighted = []
+        for lbl in target_labels:
+            length = len(lbl.get_text())
+            if length <= 0:
+                continue
+            if isinstance(lbl, SelectableLabel):
+                lbl.set_multi_selection(0, length)
+                highlighted.append(lbl)
+            else:
+                lbl.select_region(0, -1)
+        self._multi_labels = highlighted
+        text = self.selected_text(target)
+        if text:
+            display = self.container.get_display()
+            if display is not None:
+                display.get_primary_clipboard().set(text)
+
+    def _on_right_click(self, gesture, n_press, x, y):
+        if not self._multi_labels:
+            return
+        text = self.selected_text()
+        if not text:
+            return
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self._close_context_menu()
+        box = Gtk.Box(orientation=VERTICAL, spacing=2)
+        copy_btn = Gtk.Button(label="Copy", css_classes=["flat"], halign=Gtk.Align.FILL)
+        copy_btn.get_child().set_xalign(0)
+        def do_copy(*_):
+            clip = self.container.get_clipboard()
+            if clip is not None:
+                clip.set(text)
+            self._close_context_menu()
+        copy_btn.connect("clicked", do_copy)
+        box.append(copy_btn)
+        sel_btn = Gtk.Button(label="Select All", css_classes=["flat"], halign=Gtk.Align.FILL)
+        sel_btn.get_child().set_xalign(0)
+        picked = self.container.pick(x, y, Gtk.PickFlags.DEFAULT)
+        answer = picked.get_ancestor(AnswerView) if picked is not None else None
+        def do_select_all(*_):
+            self._close_context_menu()
+            self.select_all(answer or self.container)
+        sel_btn.connect("clicked", do_select_all)
+        box.append(sel_btn)
+        pop = Gtk.Popover(child=box, has_arrow=False, autohide=True)
+        pop.set_parent(self.container)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(rect)
+        pop.connect("closed", lambda *_: self._close_context_menu())
+        self._context_menu = pop
+        pop.popup()
+
+    def _is_interactive_target(self, x, y):
+        widget = self.container.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while widget is not None and widget is not self.container:
+            if isinstance(widget, (Gtk.Button, Gtk.ToggleButton, Gtk.MenuButton,
+                                   Gtk.Scrollbar, Gtk.Editable, Gtk.TextView, Card)):
+                return True
+            parent = widget.get_parent()
+            if isinstance(parent, Gtk.Expander) and parent.get_label_widget() is widget:
+                return True
+            widget = parent
+        return False
+
+    def _picked_marker_row(self, x, y):
+        widget = self.container.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while widget is not None and widget is not self.container:
+            if widget.has_css_class("md-marker"):
+                return widget.get_parent()
+            widget = widget.get_parent()
+        return None
+
+    def _collect_geometry(self):
+        labels = self._collect_labels()
+        entries = []
+        rects = []
+        for lbl in labels:
+            ok, rect = lbl.compute_bounds(self.container)
+            if not ok or rect.get_width() <= 0 or rect.get_height() <= 0:
+                continue
+            entries.append(lbl)
+            rects.append((rect.get_x(), rect.get_y(), rect.get_width(), rect.get_height()))
+        return entries, rects
+
+    def _locate(self, entries, rects, x, y):
+        """Map container (x, y) to (label_index, char_offset, exact_hit)."""
+        if not entries:
+            return None
+        row_matches = []
+        for idx, (rx, ry, rw, rh) in enumerate(rects):
+            if ry <= y <= ry + rh:
+                if rx <= x <= rx + rw:
+                    return idx, _label_char_at(entries[idx], x - rx, y - ry), True
+                row_matches.append((idx, rx, ry, rw, rh))
+        if row_matches:
+            row_matches.sort(key=lambda item: item[1])
+            for idx, rx, ry, rw, rh in row_matches:
+                if x < rx:
+                    return idx, 0, False
+                if x <= rx + rw:
+                    return idx, _label_char_at(entries[idx], x - rx, y - ry), False
+            last_idx, rx, ry, rw, rh = row_matches[-1]
+            return last_idx, _label_char_at(entries[last_idx], x - rx, y - ry), False
+        if y < rects[0][1]:
+            return 0, 0, False
+        if y > rects[-1][1] + rects[-1][3]:
+            return len(entries) - 1, len(entries[-1].get_text()), False
+        above_idx = 0
+        below_idx = len(entries) - 1
+        for idx, (rx, ry, rw, rh) in enumerate(rects):
+            if ry + rh <= y:
+                above_idx = idx
+            elif ry >= y:
+                below_idx = idx
+                break
+        dist_above = y - (rects[above_idx][1] + rects[above_idx][3])
+        dist_below = rects[below_idx][1] - y
+        if dist_above <= dist_below:
+            return above_idx, len(entries[above_idx].get_text()), False
+        return below_idx, 0, False
+
+    def _apply_range(self, entries, a_idx, a_char, c_idx, c_char):
+        if (c_idx, c_char) < (a_idx, a_char):
+            s_idx, s_char, e_idx, e_char = c_idx, c_char, a_idx, a_char
+        else:
+            s_idx, s_char, e_idx, e_char = a_idx, a_char, c_idx, c_char
+        highlighted = []
+        for idx, lbl in enumerate(entries):
+            # Clear any native Gtk.Label selection so there is never a double highlight.
+            ok, ns, ne = lbl.get_selection_bounds()
+            if ok and ns != ne:
+                lbl.select_region(0, 0)
+            if idx < s_idx or idx > e_idx:
+                if isinstance(lbl, SelectableLabel):
+                    lbl.set_multi_selection(None, None)
+                continue
+            tlen = len(lbl.get_text())
+            if s_idx == e_idx:
+                lo, hi = s_char, e_char
+            elif idx == s_idx:
+                lo, hi = s_char, tlen
+            elif idx == e_idx:
+                lo, hi = 0, e_char
+            else:
+                lo, hi = 0, tlen
+            if isinstance(lbl, SelectableLabel):
+                lbl.set_multi_selection(lo, hi)
+                if lo != hi:
+                    highlighted.append(lbl)
+            elif lo != hi:
+                lbl.select_region(lo, hi)
+        self._multi_labels = highlighted
+
+    def _on_drag_begin(self, gesture, start_x, start_y):
+        self._stop_scroll()
+        self._close_context_menu()
+        self._drag = None
+        if self._is_interactive_target(start_x, start_y):
+            return
+        entries, rects = self._collect_geometry()
+        if not entries:
+            return
+        loc = self._locate(entries, rects, start_x, start_y)
+        if loc is None:
+            return
+        anchor_idx, anchor_char, exact = loc
+        anchor_lbl = entries[anchor_idx]
+        marker_row = self._picked_marker_row(start_x, start_y)
+        started_on_marker = marker_row is not None and anchor_lbl.get_parent() is marker_row
+        if started_on_marker:
+            anchor_char = 0
+        self.clear_selection(keep=anchor_lbl if exact else None)
+        self._marker_label = anchor_lbl if started_on_marker else None
+        self._drag = {
+            "entries": entries,
+            "rects": rects,
+            "start_x": start_x,
+            "start_y": start_y,
+            "cur_x": start_x,
+            "cur_y": start_y,
+            "anchor_idx": anchor_idx,
+            "anchor_char": anchor_char,
+            "anchor_rect": rects[anchor_idx],
+            "exact": exact,
+            "started_on_marker": started_on_marker,
+            "claimed": False,
+        }
+
+    def _on_drag_update(self, gesture, offset_x, offset_y):
+        drag = self._drag
+        if drag is None:
+            return
+        cx = drag["start_x"] + offset_x
+        cy = drag["start_y"] + offset_y
+        drag["cur_x"] = cx
+        drag["cur_y"] = cy
+        if not drag["claimed"]:
+            ax, ay, aw, ah = drag["anchor_rect"]
+            if drag["exact"]:
+                crossed_v = cy < ay - 2 or cy > ay + ah + 2
+                crossed_h = (cx < ax - 4 or cx > ax + aw + 4) and any(
+                    i != drag["anchor_idx"] and ry <= cy <= ry + rh
+                    for i, (_rx, ry, _rw, rh) in enumerate(drag["rects"])
+                )
+                if not (crossed_v or crossed_h):
+                    return
+            else:
+                if abs(offset_x) + abs(offset_y) < 4:
+                    return
+            drag["claimed"] = True
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self._update_drag_selection()
+        self._maybe_autoscroll()
+
+    def _update_drag_selection(self):
+        drag = self._drag
+        if drag is None or not drag["claimed"]:
+            return
+        loc = self._locate(drag["entries"], drag["rects"], drag["cur_x"], drag["cur_y"])
+        if loc is None:
+            return
+        cur_idx, cur_char, _ = loc
+        self._apply_range(drag["entries"], drag["anchor_idx"], drag["anchor_char"], cur_idx, cur_char)
+
+    def _maybe_autoscroll(self):
+        scroll = self.container.get_ancestor(Gtk.ScrolledWindow)
+        if scroll is None or self._drag is None:
+            self._stop_scroll()
+            return
+        pt_in = Graphene.Point()
+        pt_in.init(self._drag["cur_x"], self._drag["cur_y"])
+        ok, pt = self.container.compute_point(scroll, pt_in)
+        if not ok:
+            self._stop_scroll()
+            return
+        sh = scroll.get_height()
+        margin = 28
+        delta = 0.0
+        if pt.y < margin:
+            delta = -max(4.0, (margin - pt.y) * 0.45)
+        elif sh > 0 and pt.y > sh - margin:
+            delta = max(4.0, (pt.y - (sh - margin)) * 0.45)
+        if delta == 0.0:
+            self._stop_scroll()
+            return
+        self._scroll_delta = delta
+        if self._scroll_timer is None:
+            self._scroll_timer = GLib.timeout_add(16, self._tick_scroll, scroll)
+
+    def _tick_scroll(self, scroll):
+        if self._drag is None or not self._drag["claimed"]:
+            self._scroll_timer = None
+            return False
+        adj = scroll.get_vadjustment()
+        old = adj.get_value()
+        upper = max(0.0, adj.get_upper() - adj.get_page_size())
+        new = max(0.0, min(upper, old + self._scroll_delta))
+        if new == old:
+            self._scroll_timer = None
+            return False
+        adj.set_value(new)
+        self._drag["cur_y"] += new - old
+        self._update_drag_selection()
+        return True
+
+    def _stop_scroll(self):
+        if self._scroll_timer is not None:
+            GLib.source_remove(self._scroll_timer)
+            self._scroll_timer = None
+
+    def _on_drag_end(self, gesture, offset_x, offset_y):
+        self._stop_scroll()
+        drag = self._drag
+        self._drag = None
+        if drag is None or not drag["claimed"]:
+            return
+        text = self.selected_text()
+        if text:
+            display = self.container.get_display()
+            if display is not None:
+                display.get_primary_clipboard().set(text)
+        else:
+            self._marker_label = None
+
+    def _on_drag_cancel(self, gesture, sequence):
+        self._stop_scroll()
+        self._drag = None
+
+
 class AnswerView(Gtk.Box):
     def __init__(self, text, notice, host=None, replay=False):
         self.host = host
@@ -952,7 +1503,22 @@ class AnswerView(Gtk.Box):
         self.notice = notice
         self.files = {}
         self.parts = []
+        self._own_selection = None
         self.render(text, replay=replay)
+
+    def do_root(self):
+        Gtk.Box.do_root(self)
+        # Attach a standalone SelectionManager only if no ancestor (e.g. Launcher.thread) manages selection.
+        if self._own_selection is None:
+            parent = self.get_parent()
+            managed = False
+            while parent is not None:
+                if getattr(parent, "_selection_manager", None) is not None:
+                    managed = True
+                    break
+                parent = parent.get_parent()
+            if not managed:
+                self._own_selection = SelectionManager(self)
 
     def _linked_label(self, *styles):
         lbl = selectable(*styles)
@@ -963,8 +1529,10 @@ class AnswerView(Gtk.Box):
         rows = getattr(box, "_items", None)
         if rows is None:
             rows = box._items = []
+        group_id = id(box)
         for idx, item in enumerate(items):
             level, kind, marker, text = item
+            prefix = f"{'  ' * level}{marker} "
             if idx < len(rows):
                 row, mark, body, prev = rows[idx]
                 if prev == item:
@@ -977,6 +1545,7 @@ class AnswerView(Gtk.Box):
                     mark.set_label(marker)
                 if prev[3] != text:
                     body.set_markup(inline_markup(text, links=True))
+                body._sel_meta = ("list", group_id, prefix)
                 rows[idx] = (row, mark, body, item)
             else:
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
@@ -986,6 +1555,7 @@ class AnswerView(Gtk.Box):
                 body = self._linked_label("answer")
                 body.set_hexpand(True)
                 body.set_markup(inline_markup(text, links=True))
+                body._sel_meta = ("list", group_id, prefix)
                 row.append(mark)
                 row.append(body)
                 box.append(row)

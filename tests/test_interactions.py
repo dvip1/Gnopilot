@@ -453,6 +453,27 @@ def gui():
             assert app.undo is not None
             app.reset()
             assert app.undo is None and not app.undo_bar.get_visible()
+            # Multi-block Ctrl+C copies highlighted thread text even while editor has focus,
+            # and Ctrl+A inside an answer selects the entire answer.
+            answer = app.answer_view("First para.\n\n1. Alpha\n2. Beta", replay=True)
+            app.history.show()
+            app.thread.append(answer)
+            for _ in range(3):
+                yield
+            labels = app.thread_selection._collect_labels(answer)
+            labels[1].grab_focus()
+            assert press(Gdk.KEY_a, ctrl)
+            assert app.thread_selection.selected_text() == "First para.\n\n1. Alpha\n2. Beta"
+            app.editor.grab_focus()
+            clipboard = Mock()
+            with patch.object(app.window, "get_clipboard", return_value=clipboard):
+                assert press(Gdk.KEY_c, ctrl)
+            clipboard.set.assert_called_once_with("First para.\n\n1. Alpha\n2. Beta")
+            # When the editor itself has a selection, Ctrl+C falls through to the editor.
+            app.fill("draft words")
+            app.buffer.select_range(app.buffer.get_iter_at_offset(0), app.buffer.get_iter_at_offset(5))
+            assert not press(Gdk.KEY_c, ctrl)
+            app.reset()
             app.set_app_mode(False)
         except Exception as exc:
             failures.append(exc)

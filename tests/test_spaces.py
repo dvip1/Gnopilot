@@ -21,6 +21,7 @@ from gnopilot.spaces import (
     parse_linked_repo,
     slugify,
     snapshot_scratch,
+    space_fingerprint,
     space_prompt_context,
     split_space,
     strip_space_hint,
@@ -88,6 +89,17 @@ class SpacesCoreTests(unittest.TestCase):
             self.assertEqual(infer_space_from_cwd(scratch, str(repo / "gnopilot")), "linux_agent")
             # Notes stay outside the git repo
             self.assertFalse((repo / "README.md").exists())
+            # Precomputed spaces / linked_repos match direct inference and fingerprint invalidates on edit.
+            spaces = list_spaces(scratch)
+            fp1 = space_fingerprint(scratch)
+            linked = [(repo.resolve(), "linux_agent")]
+            self.assertEqual(
+                infer_space_from_cwd(scratch, str(repo / "gnopilot"),
+                                     spaces=spaces, resolved_root=scratch.resolve(), linked_repos=linked),
+                "linux_agent",
+            )
+            write_readme(scratch, "linux_agent", proj.readme.read_text() + "\nUpdated note.\n")
+            self.assertNotEqual(space_fingerprint(scratch), fp1)
 
     def test_prompt_context_and_replay_stripping(self):
         with tempfile.TemporaryDirectory() as d:
