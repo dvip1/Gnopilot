@@ -1,0 +1,532 @@
+"""The expanded Hermes window: recent chats, the conversation, and what the chat contains.
+
+The launcher's own widgets move into this layout and back, so the conversation, draft,
+attachments and Hermes session are never copied between two windows.
+"""
+import datetime
+import json
+import os
+from pathlib import Path
+import socket
+
+from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
+
+from .agents import driver_name
+from .answers import AnswerView, export_file
+from .desktop import chip_icon
+from .palette import clear, ranked
+from .history import identity, local_time
+
+VERTICAL = Gtk.Orientation.VERTICAL
+SIZE = (1220, 810)
+COLUMN = 780
+
+
+def home(path):
+    text = str(path)
+    root = str(Path.home())
+    return "~" + text[len(root):] if text == root or text.startswith(root + "/") else text
+
+
+def summary(block):
+    """One line describing an attachment, without its full contents."""
+    if block["type"] == "image":
+        return block.get("mimeType", "Image")
+    if block["type"] == "resource_link":
+        return home(Gio.File.new_for_uri(block["uri"]).get_path() or block["uri"])
+    text = block.get("text", "")
+    if text.startswith(("Attached file path: ", "Attached folder path: ")):
+        return home(text.partition(": ")[2])
+    if text.startswith(("Selection:", "Clipboard:", "Previous window:")):
+        text = text.partition(":")[2]
+    return " ".join(text.split())[:120]
+
+
+def day(stamp, today=None):
+    local = local_time(stamp)
+    if not local:
+        return "Earlier"
+    date = local.date()
+    today = today or datetime.date.today()
+    delta = (today - date).days
+    if delta <= 0:
+        return "Today"
+    if delta == 1:
+        return "Yesterday"
+    if delta < 7:
+        return date.strftime("%A")
+    return date.strftime("%-d %B %Y" if date.year != today.year else "%-d %B")
+
+
+def chat_detail(session, mixed):
+    stamp = local_time(session.get("updatedAt"))
+    parts = [driver_name(session["instance"])] if mixed or not stamp else []
+    if stamp:
+        parts.append(stamp.strftime("%H:%M"))
+    return " · ".join(parts)
+
+
+def header(title):
+    return Gtk.Label(label=title, xalign=0, css_classes=["heading", "dim-label", "side-heading"])
+
+
+def clear_rows(listbox):
+    """Remove only rows from a Gtk.ListBox; remove_all() also unparents the placeholder."""
+    while row := listbox.get_row_at_index(0):
+        listbox.remove(row)
+
+
+def _niri_ipc(sock_path, payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        sock.connect(sock_path)
+        sock.sendall((json.dumps(payload) + "\n").encode())
+        chunks = []
+        while chunk := sock.recv(65536):
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        return json.loads(b"".join(chunks).decode().splitlines()[0])
+
+
+def recenter_niri(width, height):
+    """Center our own floating window on Niri without unmapping or dropping keyboard focus."""
+    sock_path = os.environ.get("NIRI_SOCKET")
+    if not sock_path:
+        return False
+    try:
+        windows = _niri_ipc(sock_path, "Windows").get("Ok", {}).get("Windows", [])
+        pid = os.getpid()
+        ours = next((w for w in windows if w.get("pid") == pid and w.get("is_floating")), None)
+        if not ours:
+            return False
+        logical = _niri_ipc(sock_path, "FocusedOutput").get("Ok", {}).get("FocusedOutput", {}).get("logical") or {}
+        out_w = int(logical.get("width") or 0)
+        out_h = int(logical.get("height") or 0)
+        if out_w <= 0 or out_h <= 0:
+            return False
+        x = max(16, (out_w - int(width)) // 2)
+        y = max(16, (out_h - 40 - int(height)) // 2)
+        _niri_ipc(sock_path, {"Action": {"MoveFloatingWindow": {
+            "id": ours["id"], "x": {"SetFixed": float(x)}, "y": {"SetFixed": float(y)},
+        }}})
+        return True
+    except (OSError, ValueError, KeyError, IndexError):
+        return False
+
+
+class AppMode:
+    def init_app_mode(self):
+        self.app_mode = False
+        self.chat_items = []
+        self._chat_row_ids = ()
+
+        # Recent chats
+        self.chat_list = Gtk.ListBox(css_classes=["navigation-sidebar", "chats"])
+        self.chat_list.set_header_func(self.chat_header)
+        self.chat_list.connect("row-activated", self.open_chat)
+        self.chats_status = Gtk.Label(label="Loading conversations…", wrap=True, margin_top=24,
+                                      margin_start=18, margin_end=18, css_classes=["dim-label"])
+        self.chat_list.set_placeholder(self.chats_status)
+        self.chat_search = Gtk.SearchEntry(placeholder_text="Search chats", margin_start=12, margin_end=12,
+                                           margin_top=2, margin_bottom=4)
+        self.chat_search.connect("search-changed", lambda *_: self.draw_chats())
+        self.chat_search.connect("stop-search", lambda *_: self.focus_editor())
+        new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New chat (Ctrl+N)")
+        new.update_property([Gtk.AccessibleProperty.LABEL], ["New chat"])
+        new.connect("clicked", lambda *_: self.new_chat())
+        self.new_button = new
+        bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Chats"))
+        bar.pack_end(new)
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh from the selected agent")
+        refresh.connect("clicked", lambda *_: self.load_sessions(force=True))
+        bar.pack_start(refresh)
+        chats = Gtk.Box(orientation=VERTICAL)
+        chats.append(self.chat_search)
+        self.chat_scroll = Gtk.ScrolledWindow(child=self.chat_list, vexpand=True,
+                                              hscrollbar_policy=Gtk.PolicyType.NEVER)
+        chats.append(self.chat_scroll)
+        self.chat_count = Gtk.Label(visible=False, wrap=True, xalign=0,
+                                    css_classes=["caption", "dim-label", "chat-count"])
+        chats.append(self.chat_count)
+        sidebar = Adw.ToolbarView(content=chats)
+        sidebar.add_top_bar(bar)
+
+        # Conversation
+        self.app_title = Adw.WindowTitle(title="New chat")
+        self.center_bar = Adw.HeaderBar(show_start_title_buttons=False, title_widget=self.app_title)
+        self.panel_toggle = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic",
+                                             tooltip_text="What’s in this chat")
+        collapse = Gtk.Button(icon_name="focus-windows-symbolic", tooltip_text="Collapse to launcher (Ctrl+E)")
+        collapse.connect("clicked", lambda *_: self.set_app_mode(False))
+        self.center_bar.pack_end(self.panel_toggle)
+        self.center_bar.pack_end(collapse)
+        self.fullscreen_button = Gtk.Button()
+        self.fullscreen_button.connect("clicked", self.toggle_fullscreen)
+        self.center_bar.pack_start(self.fullscreen_button)
+        self.window.connect("notify::fullscreened", self.sync_fullscreen)
+        self.sync_fullscreen()
+        self.clamp = Adw.Clamp(maximum_size=COLUMN, tightening_threshold=560)
+        center = Adw.ToolbarView(content=self.clamp)
+        center.add_top_bar(self.center_bar)
+
+        # In this chat
+        self.context_box = Gtk.Box(orientation=VERTICAL, spacing=8, css_classes=["context"])
+        context_bar = Adw.HeaderBar(show_start_title_buttons=False,
+                                    title_widget=Adw.WindowTitle(title="In this chat"))
+        panel = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.context_box, vexpand=True,
+                                                           hscrollbar_policy=Gtk.PolicyType.NEVER))
+        panel.add_top_bar(context_bar)
+
+        self.inner = Adw.OverlaySplitView(content=center, sidebar=panel, collapsed=False,
+                                          sidebar_position=Gtk.PackType.END,
+                                          min_sidebar_width=260, max_sidebar_width=320)
+        self.panel_toggle.bind_property("active", self.inner, "show-sidebar",
+                                        GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        # Window controls belong at the far right, on whichever pane is outermost.
+        self.inner.connect("notify::show-sidebar", lambda split, _: self.center_bar.set_show_end_title_buttons(
+            not split.get_show_sidebar()))
+        self.app_layout = Adw.OverlaySplitView(sidebar=sidebar, content=self.inner, collapsed=False,
+                                               min_sidebar_width=240, max_sidebar_width=300)
+        chats_button = Gtk.ToggleButton(icon_name="sidebar-show-symbolic",
+                                         tooltip_text="Recent chats (Ctrl+H)")
+        self.center_bar.pack_start(chats_button)
+        self.app_layout.bind_property("collapsed", chats_button, "visible", GObject.BindingFlags.SYNC_CREATE)
+        self.app_layout.bind_property("show-sidebar", chats_button, "active",
+                                      GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        # Pin prevents uncollapsing from auto-opening an empty context panel, while collapsing folds it away.
+        self.inner.set_pin_sidebar(True)
+        self.inner.connect("notify::collapsed", lambda split, _: split.get_collapsed() and split.set_show_sidebar(False))
+        # Keep collapsed overlay sidebars mutually exclusive so narrow windows never trap focus.
+        def sync_overlays(opened, other):
+            if opened.get_collapsed() and opened.get_show_sidebar() and other.get_collapsed() and other.get_show_sidebar():
+                other.set_show_sidebar(False)
+        self.app_layout.connect("notify::show-sidebar", lambda *_: sync_overlays(self.app_layout, self.inner))
+        self.inner.connect("notify::show-sidebar", lambda *_: sync_overlays(self.inner, self.app_layout))
+        # Narrow or tiled windows fold the side panes over the conversation instead of squeezing it.
+        # This also covers the first frames of expanding, before the window has its new size.
+        for width, splits in ((1100, (self.inner,)), (820, (self.inner, self.app_layout))):
+            point = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f"max-width: {width}sp"))
+            for split in splits:
+                point.add_setter(split, "collapsed", True)
+            self.window.add_breakpoint(point)
+        self.window.connect("close-request", self.closing)
+
+    # Switching
+
+    def toggle_fullscreen(self, *_):
+        if self.window.is_fullscreen():
+            self.window.unfullscreen()
+        else:
+            self.set_app_mode(True)
+            self.window.fullscreen()
+
+    def sync_fullscreen(self, *_):
+        active = self.window.is_fullscreen()
+        self.fullscreen_button.set_icon_name("view-restore-symbolic" if active else "view-fullscreen-symbolic")
+        self.fullscreen_button.set_tooltip_text("Leave fullscreen (F11)" if active else "Fullscreen (F11)")
+
+    def focus_chats(self):
+        self.app_layout.set_show_sidebar(True)
+        self.chat_search.grab_focus()
+
+    def focus_editor(self):
+        folded = False
+        for split in (self.app_layout, self.inner):
+            if split.get_collapsed() and split.get_show_sidebar():
+                if not folded:
+                    # A folding overlay that still holds focus hands it to the next pane, and the
+                    # conversation can't take focus while an overlay covers it. Drop focus first.
+                    self.window.set_focus(None)
+                    folded = True
+                split.set_show_sidebar(False)
+        if folded:
+            if not self.editor.grab_focus():
+                # The conversation accepts focus once the fold animation ends.
+                deadline = GLib.get_monotonic_time() + 1_000_000
+
+                def retry():
+                    if self.window.get_focus() is not None or self.editor.grab_focus():
+                        return False
+                    return GLib.get_monotonic_time() < deadline
+                GLib.timeout_add(20, retry)
+            return
+        self.editor.grab_focus()
+
+    def _settle_editor_focus(self):
+        """Re-assert editor focus after reparenting/layout ticks if GTK handed it to a button."""
+        def restore():
+            if (self.window and self.window.get_visible() and not self.modal
+                    and not self.window.get_visible_dialog()
+                    and not (self.agent_popover and self.agent_popover.get_visible())):
+                focus = self.window.get_focus()
+                if focus is None or not isinstance(focus, (Gtk.TextView, Gtk.Editable)):
+                    self.window.set_focus(self.editor)
+                    self.editor.grab_focus()
+            return False
+        GLib.idle_add(restore)
+        GLib.timeout_add(60, restore)
+
+    def set_app_mode(self, on, *, closing=False):
+        if on == self.app_mode or self.window is None:
+            return
+        if on and self.pinned:
+            # Unpin while the launcher still has focus, so the extension accepts the request.
+            self.pin_icon.set_active(False)
+        was_visible = self.window.get_visible()
+        self.app_mode = on
+        if self.resize_animation:
+            self.resize_animation.skip()
+        self.window.set_content(None)
+        target_w, target_h = self.launcher_width, 120
+        if on:
+            self.root.set_size_request(-1, -1)
+            self.clamp.set_child(self.root)
+            self.root.add_css_class("app")
+            self.window.set_content(self.app_layout)
+            target_w, target_h = self.app_size()
+            self.window.set_size_request(640, 480)
+            self.window.set_resizable(True)
+            self.window.set_default_size(target_w, target_h)
+            has_context = bool(self.items or self.chat_items)
+            self.inner.set_show_sidebar(self.get_setting("context-panel", has_context))
+            if self.get_window_setting("maximized", False):
+                self.window.maximize()
+            self.history.set_max_content_height(self.room)
+            self.load_sessions()
+        else:
+            self.save_app_size()
+            self.window.unfullscreen()
+            self.window.unmaximize()
+            self.clamp.set_child(None)
+            self.root.remove_css_class("app")
+            self.root.set_size_request(self.launcher_width, -1)
+            self.window.set_content(self.root)
+            self.window.set_size_request(self.launcher_width, 120)
+            self.window.set_default_size(self.launcher_width, 0)
+            self.window.set_resizable(False)
+        self.history.get_parent().set_vexpand(on)
+        self.handle.set_visible(not on)
+        self.heading.set_visible(not on and bool(self.title_label.get_label()))
+        for widget in (self.recent, self.expand, self.pin_icon):
+            widget.set_visible(not on)
+        self.search_title(self.reveal)
+        self.update_divider()
+        self.resize_thread()
+        self.draw_chats()
+        self.draw_context()
+        if was_visible and not closing and not self.window.is_fullscreen() and not self.window.is_maximized():
+            def center():
+                if self.window and self.window.get_visible() and self.app_mode == on:
+                    if not on and self.window.get_height() > self.compact_room:
+                        return False
+                    w = target_w if on else self.launcher_width
+                    h = target_h if on else max(120, self.window.get_height())
+                    recenter_niri(w, h)
+                return False
+            if on:
+                recenter_niri(target_w, target_h)
+            GLib.idle_add(center)
+            GLib.timeout_add(40, center)
+        if not closing:
+            self._refocus_until = GLib.get_monotonic_time() + 180_000
+            self.window.set_focus(self.editor)
+            self.editor.grab_focus()
+            self._settle_editor_focus()
+
+    def closing(self, *_):
+        # Closing the big window returns Hermes to the launcher; any running reply carries on.
+        if self.app_mode:
+            self.set_app_mode(False, closing=True)
+        return False
+
+    def get_window_setting(self, name, default):
+        try:
+            return self.config.get_boolean("window", name)
+        except GLib.Error:
+            return default
+
+    def app_size(self):
+        try:
+            width = self.config.get_integer("window", "width")
+            height = self.config.get_integer("window", "height")
+        except GLib.Error:
+            width, height = SIZE
+        return min(max(width, 640), self.screen_width - 48), min(max(height, 480), self.room)
+
+    def save_app_size(self):
+        maximized = self.window.is_maximized()
+        if not maximized and not self.window.is_fullscreen() and self.window.get_width() > self.launcher_width:
+            self.config.set_integer("window", "width", self.window.get_width())
+            self.config.set_integer("window", "height", self.window.get_height())
+        self.config.set_boolean("window", "maximized", maximized)
+        self.config.set_boolean("settings", "context-panel", self.inner.get_show_sidebar())
+        try:
+            self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config.save_to_file(str(self.preferences_path))
+        except (OSError, GLib.Error):
+            pass
+
+    # Recent chats
+
+    def draw_chats(self):
+        if not self.app_mode:
+            return
+        if self.sessions is None:
+            clear_rows(self.chat_list)
+            self._chat_row_ids = ()
+            self.chats_status.set_label("Loading conversations…")
+            return
+        query = self.chat_search.get_text().strip().casefold()
+        sessions = ranked(self.sessions, query, lambda s: (
+            s.get("title") or s["sessionId"], driver_name(s["instance"]), s["instance"],
+            Path(s.get("cwd") or "").name))
+        truncated = len(sessions) > 80 or getattr(self.backend, "list_truncated", False)
+        self.chat_count.set_visible(truncated)
+        if len(sessions) > 80:
+            self.chat_count.set_label(f"Showing 80 of {len(sessions)} chats · Search to filter")
+        elif getattr(self.backend, "list_truncated", False):
+            self.chat_count.set_label("Showing the latest 500 chats from this agent")
+        self.chats_status.set_label("No matching chats." if self.sessions else "No conversations yet.")
+        today = datetime.date.today()
+        visible = sessions[:80]
+        # Name the agent only when the list mixes agents; otherwise the time is enough.
+        mixed = len({s["instance"] for s in self.sessions}) > 1
+        target_ids = tuple(identity(s) for s in visible)
+        active = (self.backend.instance_id, self.backend.session)
+        if target_ids == getattr(self, "_chat_row_ids", ()):
+            # Update labels and selection in-place so scroll position and focus stay stable.
+            for idx, session in enumerate(visible):
+                row = self.chat_list.get_row_at_index(idx)
+                if row is None:
+                    break
+                row.session = session
+                title = session.get("title") or "Untitled chat"
+                row.set_tooltip_text(title)
+                new_day = day(session.get("updatedAt"), today)
+                if row.day_label != new_day:
+                    row.day_label = new_day
+                    self.chat_list.invalidate_headers()
+                detail = chat_detail(session, mixed)
+                box = row.get_child()
+                box.get_first_child().set_label(title)
+                box.get_last_child().set_label(detail)
+                if identity(session) == active:
+                    self.chat_list.select_row(row)
+            return
+        vadj = self.chat_scroll.get_vadjustment() if hasattr(self, "chat_scroll") else None
+        saved_scroll = vadj.get_value() if vadj else 0
+        clear_rows(self.chat_list)
+        self._chat_row_ids = target_ids
+        for session in visible:
+            title = session.get("title") or "Untitled chat"
+            row = Gtk.ListBoxRow(tooltip_text=title)
+            row.session = session
+            row.day_label = day(session.get("updatedAt"), today)
+            box = Gtk.Box(orientation=VERTICAL, spacing=1, css_classes=["chat-row"])
+            box.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+            box.append(Gtk.Label(label=chat_detail(session, mixed), xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                                 css_classes=["caption", "dim-label"]))
+            row.set_child(box)
+            self.chat_list.append(row)
+            if identity(session) == active:
+                self.chat_list.select_row(row)
+        if vadj and saved_scroll > 0:
+            vadj.set_value(min(saved_scroll, max(0, vadj.get_upper() - vadj.get_page_size())))
+
+    def chat_header(self, row, before):
+        label = row.day_label
+        if before is not None and before.day_label == label:
+            row.set_header(None)
+        elif not isinstance(row.get_header(), Gtk.Label) or row.get_header().get_label() != label:
+            row.set_header(Gtk.Label(label=label, xalign=0, css_classes=["caption-heading", "dim-label", "chat-day"]))
+
+    def open_chat(self, _, row):
+        session = row.session
+        if identity(session) == (self.backend.instance_id, self.backend.session):
+            self.focus_editor()
+            return
+        if self.navigation_blocked("switching chats"):
+            self.draw_chats()
+            return
+        if self.saved_draft is None:
+            # Keep the draft; restoring a chat starts from a reset.
+            bound = self.buffer.get_iter_at_mark(self.buffer.get_selection_bound()).get_offset()
+            self.saved_draft = (self.input(), self.buffer.props.cursor_position, bound)
+        self.restore(session)
+        self.focus_editor()
+
+    def new_chat(self):
+        """New Chat from the sidebar, the palette or Ctrl+N, in either layout."""
+        if not self.start_new_chat():
+            return
+        if self.app_mode:
+            self.chat_list.unselect_all()
+        self.focus_editor()
+
+    def touch_session(self):
+        if self.backend.session:
+            self.update_index(self.backend.instance_id, [{
+                "sessionId": self.backend.session, "title": getattr(self.backend, "title", None),
+                "cwd": self.backend.cwd, "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()
+            }])
+        self.refresh_chats()
+
+    def refresh_chats(self):
+        if self.app_mode and self.backend.instance_id not in self.imported:
+            self.load_sessions()
+
+    # Attachments and files in the conversation
+
+    def draw_context(self):
+        if not getattr(self, "app_mode", False):
+            return
+        clear(self.context_box)
+        files = {}
+        child = self.thread.get_first_child()
+        while child:
+            if isinstance(child, AnswerView):
+                files.update(dict.fromkeys(child.files))
+            child = child.get_next_sibling()
+        groups = [("In draft", self.items), ("Sent", self.chat_items)]
+        if not (self.items or self.chat_items or files):
+            empty = Adw.StatusPage(icon_name="mail-attachment-symbolic", title="Nothing attached yet",
+                                   description="Selections, screenshots and files you share appear here, "
+                                               "with files the agent mentions.",
+                                   css_classes=["compact"], vexpand=True)
+            self.context_box.append(empty)
+            return
+        for title, items in groups:
+            if not items:
+                continue
+            self.context_box.append(header(title))
+            rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            for name, block in items:
+                row = Adw.ActionRow(title=name, subtitle=summary(block), use_markup=False,
+                                    title_lines=1, subtitle_lines=3)
+                row.add_prefix(Gtk.Image(icon_name=chip_icon(name, block)))
+                self.attachment_row_actions(row, name, block, items is self.items)
+                rows.append(row)
+            self.context_box.append(rows)
+        if files:
+            self.context_box.append(header("Mentioned in replies"))
+            rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            for path in files:
+                row = Adw.ActionRow(title=path.name, subtitle=home(path.parent), use_markup=False,
+                                    title_lines=1, subtitle_lines=1)
+                row.add_prefix(Gtk.Image(icon_name="text-x-generic-symbolic"))
+                button = Gtk.Button(label="Open", valign=Gtk.Align.CENTER, tooltip_text=str(path))
+                button.connect("clicked", self.open_mentioned, path)
+                row.add_suffix(button)
+                self.add_folder_action(row, path.parent)
+                rows.append(row)
+            self.context_box.append(rows)
+
+    def open_mentioned(self, button, path):
+        if export_file(str(path)) != path:
+            self.notice(f"File moved or unavailable: {path.name}")
+            return
+        try:
+            Gio.AppInfo.launch_default_for_uri(path.as_uri(), button.get_display().get_app_launch_context())
+        except GLib.Error as exc:
+            self.notice(exc.message)

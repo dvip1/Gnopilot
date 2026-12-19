@@ -1,10 +1,10 @@
-# Hermes Launcher
+# Gnopilot
 
-A compact GTK4 and Libadwaita prompt for GNOME 51. It runs `hermes acp` in your home directory, with your regular Hermes profile, model and credentials. The Copilot key toggles the window. Hold Ctrl or Alt while pressing it to attach context directly. There is no GitHub sign-in. Hermes manages tools, session storage, model capabilities and permissions.
+A compact GTK4 and Libadwaita desktop launcher for AI agents over ACP (Hermes, Antigravity, or local actions without an agent). The Copilot key toggles the window. Hold Ctrl or Alt while pressing it to attach context directly. Credentials stay with each agent’s CLI; agents manage tools, session storage, model capabilities and permissions.
 
-## Upgrade
+## Install & Upgrade
 
-Open the old launcher and press **Ctrl+Q** to exit it. Pressing Escape only hides it. For an existing installation, run `./setup` in this directory and press Copilot. This updates the app and its keyboard shortcuts. It preserves autostart, the Shell extension, and the voice environment. To update the optional extension for steadier window positioning during search, use `./setup --extension` and sign out and back in.
+Open any previously running launcher and press **Ctrl+Q** to exit it (pressing Escape only hides it). Run `./setup` in this directory and press Copilot. This stages a verified release under `~/.local/share/gnopilot/releases/`, migrates any existing `hermes-launcher` shortcuts, settings, voice environment, and card receipts automatically, and keeps the previous release recoverable via `./setup --rollback`. Run `./setup --doctor` (or `--doctor --export report.json`) for offline diagnostics without importing GTK. See [docs/RECOVERY.md](docs/RECOVERY.md) for compatibility details and recovery steps.
 
 If the shortcut stopped responding after an upgrade, run `./setup && ./launcher.py --show` here. This shows the running window without toggling it off. Save any draft and let active tasks finish. Press **Ctrl+Q** in the launcher and then tap **Copilot** to start the updated version. Reinstalling files alone leaves the old process in memory.
 
@@ -17,37 +17,63 @@ For a first install with all optional features, run
 
 The installer preserves your existing custom shortcut. You can omit any optional flags. For just the desktop app and keyboard shortcut, use `./setup`. If a voice dependency fails to install, the launcher and extension files are already installed.
 
-- **Autostart** preloads the hidden window on login. Hermes starts on demand.
-- **Extension** installs the local GNOME Shell 51 extension. Sign out and back in, then run `gnome-extensions enable hermes-launcher@local`. This enables recentering as the window grows, always-on-top pinning, previous-window context and confirmed paste. Disable with `gnome-extensions disable hermes-launcher@local`. A new login also reloads extension upgrades.
+- **Autostart** preloads the hidden window on login. Agents start on demand.
+- **Extension** installs the local GNOME Shell 51 extension. Sign out and back in, then run `gnome-extensions enable gnopilot@local`. This enables recentering as the window grows, always-on-top pinning, previous-window context and confirmed paste. Disable with `gnome-extensions disable gnopilot@local`. A new login also reloads extension upgrades.
 - **Voice** uses uv to install Python 3.13 and faster-whisper in an isolated environment and cache the English base model. Installation may download dependencies and model weights. Dictation runs locally on the CPU using PipeWire and a temporary recording, limited to 60 seconds. You can instead set `HERMES_WHISPER_PYTHON` to a Python executable with faster-whisper and a cached base.en model, or provide whisper-cli on PATH and set `WHISPER_MODEL` to its model file.
 
-The desktop needs system Python with PyGObject, GTK4, Libadwaita and a working `hermes acp --check`. Developed against Fedora 45, GTK 4.24, Libadwaita 1.10 and Hermes 0.19. For a different Copilot key mapping, open **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → Hermes Launcher** and record your key. The installer also accepts `--key '<Super><Shift>h'` or `--no-key`.
+The desktop needs system Python with PyGObject, GTK4, Libadwaita and an installed ACP agent (`hermes acp` or `agy acp`), or you can use local actions only. Developed against Fedora 45, GTK 4.24, Libadwaita 1.10, Hermes 1.0.4 and Antigravity ACP 1.6.1. For a different Copilot key mapping, open **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → Gnopilot** and record your key. The installer also accepts `--key '<Super><Shift>h'` or `--no-key`.
 
 ## Copilot shortcuts
 
 | From any app | With the launcher focused | Action |
 | --- | --- | --- |
-| Copilot | Copilot | Show or hide Hermes |
+| Copilot | Copilot | Show or hide Gnopilot |
 | Ctrl+Copilot | Alt+S | Attach the selected text |
 | Alt+Copilot | Alt+A | Open the screenshot chooser and attach a capture |
 
 Hold the modifier, then tap the physical Copilot key. The two capture actions preserve your draft. Nothing is sent until you press Enter. Some apps don't expose a primary selection on Wayland. In those apps, copy the text, tap Copilot and press Alt+V.
 
-The installer adds the two capture shortcuts when the toggle uses the Shift+Super+F23 or Shift+Super+XF86TouchpadOff mapping. It skips combinations already assigned to other GNOME custom shortcuts. If your keyboard sends a different combination, edit the Hermes Launcher bindings in **Settings → Keyboard → Custom Shortcuts**. The capture commands are `launcher.py --selection` and `launcher.py --screen` using the same Python and script paths as the toggle.
+The installer adds the two capture shortcuts when the toggle uses the Shift+Super+F23 or Shift+Super+XF86TouchpadOff mapping. It skips combinations already assigned to other GNOME custom shortcuts. If your keyboard sends a different combination, edit the Gnopilot bindings in **Settings → Keyboard → Custom Shortcuts**. The capture commands are `launcher.py --selection` and `launcher.py --screen` using the same Python and script paths as the toggle.
 
 ## Everyday use
 
-Click the star or type `/` to see the available actions. Type a few letters in order, such as `sshot` for screenshot. Actions you use often or recently move up the list. Ranking remembers only the last 40 action names until you quit. Use Up and Down to select a result. The footer shows what Enter will do.
+**Fullscreen** works from either the launcher or the app window. Press **F11** to enter fullscreen. Switch chats with **Ctrl+H** or start a new one with **Ctrl+N** without changing the window mode. Press **F11** again to return to the window, or **Ctrl+E** to collapse to the launcher.
 
-With a draft in progress, click the star or press Ctrl+H to search. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
+**Top bar** shows Pip when the GNOME extension is enabled. Click Pip to bring Hermes forward. To attach files, hold them over Pip briefly, then move into the Hermes window and release. Keep holding until you reach the window. Releasing on the top bar cancels the drag. You can also open files with `./launcher.py "/path/to/file"`. Files join your draft and wait for you to press Enter.
+
+When a reply mentions an existing local document or media file, click **Open** below the reply to use its default desktop app. The folder icon opens its containing directory. Paths with spaces work inside backticks or Markdown links. Files open only when clicked.
+
+The launcher is one composer card: type on the top line and press Enter. The quiet row underneath attaches files (Ctrl+O), clipboard text (Alt+V) or a screenshot (Alt+A) and opens recent chats (Ctrl+H); hover an icon to see its shortcuts, including global ones. Click the microphone to dictate, or hold Ctrl+Space. Click the pin beside Send or press Ctrl+P to keep Hermes open while you work elsewhere.
+
+**Agent, model and thinking.** The pill beside the microphone shows the current model and thinking level, such as `<model> · High`. Click it to switch agent (Hermes, Antigravity or local actions), model, thinking level and mode without leaving the launcher. A change applies to the open chat at once and is remembered for new chats. The launcher remembers the choices each agent advertised in `$XDG_STATE_HOME/gnopilot/agent-catalog.json` (names only, readable only by you), so they show immediately after a restart. Before an agent's first chat, **Load models** asks it for its list by opening and closing one empty session; opening the launcher never does this. **Account & setup…** at the bottom of the menu handles sign-in, the working folder and dependencies. When an agent prints a sign-in link, choose **Open sign-in link** or **Copy link** to paste it into the browser profile you use for that account. Drag the small handle at the top to move the window. The optional Shell extension keeps pinned windows above other apps and skips recentering them.
+
+**Visual replies** are enabled by default. Try “Compare 3, 6 and 9 hours in a bar chart.” The launcher appends formatting guidance to ordinary prompts. Hermes may store that guidance in session history and other clients may show it. Turn off **Request visual replies** in Preferences to stop adding it. Slash commands pass through unchanged.
+
+The launcher renders fenced `hermes-html` blocks as native GTK tables, bar charts or numbered steps. It accepts a single plain table with a header row, a two-column table with `data-view="bars"` and nonnegative values, or an ordered list. Use plain text in cells and items. The renderer allows up to 20 rows and 6 columns. It never runs JavaScript or fetches resources. Unsupported blocks appear as source code. Use the copy button on a visual for plain text.
+
+**Interactive illustrations** are optional. Install with `./setup --interactive`, then quit the running launcher with Ctrl+Q and reopen it. The installer adds [generative-ui](skills/generative-ui/SKILL.md) to the current Hermes profile and updates previously installed launcher files only if their contents are unchanged. Local skill edits are preserved. This requires Linux, WebKitGTK 6.0 with PyGObject bindings, bubblewrap and a working WebKit process sandbox. The launcher checks support in a temporary process when starting up. To keep native visual replies alone, turn off **Allow interactive illustrations** in Preferences.
+
+Ask “Explain bubble sort with an interactive illustration and editable numbers” or “Show how frequency changes a sine wave with a slider.” Click **Run** to start the generated HTML and JavaScript locally. Use **Expand** for a larger view, **Restart** to reset or **View source** to inspect and copy the document. Running another illustration, hiding the launcher or switching chats discards the current interactive state. Avoid entering private information into model-generated forms.
+
+For [merge sort](docs/images/merge-sort.png), follow the colored branches down to individual values, then watch the [two sorted lists merge](docs/images/merge-step.png) into a separate output row. Merge and bubble sort use built-in players. Edit the input, scrub to a step or change playback speed. Other illustrations such as the [sine wave](docs/images/sine-wave.png) can use custom SVG, Canvas and HTML. The shared styles and player are supplied by the launcher, so copied source that refers to them needs [studio.js](gnopilot/assets/studio.js) and [studio.css](gnopilot/assets/studio.css) to work elsewhere. Old saved replies retain their original layout. Ask again for a fresh illustration.
+
+The launcher accepts one closed `hermes-ui` document up to 128 KiB after a successful reply. It uses an ephemeral WebKit session, a sandboxed frame, restrictive content policy and no Hermes tool bridge. It keeps a completion marker keyed by the session and document digest under `$XDG_STATE_HOME/gnopilot/completed-cards` (normally `~/.local/state/gnopilot/completed-cards`). Reopened cards require that marker and another click. Source stays in Hermes history. Incomplete, unsupported or unverified replies remain readable as code. Uninstalling the launcher leaves the skill, markers and Hermes history in place.
+
+Pip is the small winged character beside the prompt. Pip stays still while you draft, reacts to microphone volume during dictation, and briefly holds a card when you attach a selection, clipboard text or screenshot. A fluttering wing means Hermes is working. An exclamation mark means a permission request is waiting. A lowered wing with a cross indicates a failed tool, failed turn or stopped request. A sleeping Pip means Hermes is unavailable. When a reply finishes in the background, the notification uses a check mark and reopening the launcher clears it.
+
+Click Pip or type `/` to see the available actions. Type a few letters in order, such as `sshot` for screenshot. Actions you use often or recently move up the list. Ranking remembers only the last 40 action names until you quit. Use Up and Down to select a result. The footer shows what Enter will do.
+
+Click the recent chats icon in the composer or press Ctrl+H to search and resume a conversation. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
 
 Click an attachment to preview it and use × to remove it. Text selections and images offer suggestions when the input is empty. A suggestion fills the editor for review. Press Enter to send.
 
-While Hermes works, the send button becomes a red stop button. Consecutive completed tools fold into an expandable group. Active and failed actions stay visible. Expand a tool to read its output. The button beside the conversation title gives long answers more room. Scroll up to pause automatic scrolling and use the down arrow to jump to the latest reply.
+While Hermes works, the send button becomes a red stop button. Consecutive completed tools fold into an expandable group. Active and failed actions stay visible. Expand a tool to read its output. Scroll up to pause automatic scrolling and use the down arrow to jump to the latest reply.
+
+**App window.** Click the expand button beside the pin, or press **Ctrl+E**, to turn the launcher into a normal, resizable window. The same chat, draft and attachments move with it. Recent chats sit in a sidebar, and the **In this chat** panel lists your draft and sent attachments plus files Hermes mentioned, each with **Open**. In the app window, Copilot brings Hermes to the front, or minimizes it if it's already in front. Escape never hides it and clicking elsewhere doesn't dismiss it. Press Ctrl+E or the collapse button to return to the launcher. Closing the window does the same and hides Hermes. A running reply carries on, and the next Copilot press opens the launcher on that chat. The window remembers its size and whether the panel was open. Narrow or tiled windows fold the sidebars over the conversation. With the extension, the window is centered once when it opens and then left where you put it. Run `./setup --extension` and sign in again to get that.
 
 Use **Copy code** for a single fenced block or **Copy** for the full answer. With the extension, **Paste…** offers a preview and destination confirmation. **Edit prompt** restores the latest prompt and attachments. **Retry** sends them again as a new turn and asks for confirmation if the previous turn used tools. Neither action overwrites a different draft.
 
-The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. This turns off all launcher motion, including the opening transition, message entrances and the thinking indicator.
+The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. This turns off all launcher motion, including the opening transition, message entrances and Pip’s wing motion.
 
 | Shortcut or action | What happens |
 | --- | --- |
@@ -59,6 +85,8 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 | Alt+V, `/clipboard` | Attach copied text |
 | Alt+W, `/window` | Attach the previous app and window title with the extension |
 | Hold Ctrl+Space | Dictate into the draft. Watch the microphone level as you speak. Release to transcribe or press Escape to discard. Review before sending. |
+| F11 | Enter or leave fullscreen |
+| Ctrl+E | Open the app window, or collapse it back to the launcher |
 | Ctrl+P | Keep the launcher visible on focus loss. The extension also keeps it above other windows. |
 | Ctrl+, | Preferences for appearance, motion, dismissal, notifications and shortcut settings |
 | Ctrl+Q | Quit the launcher and close the session |
@@ -76,13 +104,40 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 - Hidden requests continue. Notifications contain a status only. Hermes may time out a pending permission prompt. Only actions that Hermes submits for approval show a prompt. It appears as a highlighted card above the input with the tool name and details. Choose **Allow once** or **Deny**. Stopping cannot undo completed work.
 - Search lists up to 500 recent ACP sessions, with 40 matching results shown at once. Restoring one reuses the saved working directory and session context. The launcher has no separate conversation database.
 
+## Project layout
+
+- [launcher.py](launcher.py) — Executable entry point (`./launcher.py` or `python3 -m gnopilot`)
+- [setup](setup) — Per-user staged installer, `--doctor`, `--recover`, `--rollback`, `--uninstall`
+- [gnopilot/](gnopilot/) — Application package (GTK4/Libadwaita UI, ACP client, desktop integration, sandboxed WebKit cards, installer, diagnostics) and [gnopilot/assets/](gnopilot/assets/) (`studio.css`, `studio.js`)
+- [tests/](tests/) — Headless unit/contract tests and GTK GUI regression tests
+- [trials/](trials/) — Full isolated Wayland test runner (`trials/check`), WebKit sandbox isolation, benchmarks, soak test, screenshot harness, and release archive builder (`trials/release.py`)
+- [extension/](extension/) — Optional GNOME Shell 51 extension (`gnopilot@local`)
+- [icons/](icons/) — Hicolor SVG app and Pip status icons
+- [skills/](skills/) — Optional Hermes [generative-ui](skills/generative-ui/SKILL.md) skill
+- [plugins/web-chain/](plugins/web-chain/) — Optional Hermes web-search chain plugin
+- [docs/](docs/) — [Compatibility & recovery guide](docs/RECOVERY.md), screenshots ([docs/images/](docs/images/)), and architecture/roadmap plans ([docs/plans/](docs/plans/))
+
 ## Checks and removal
 
 ```sh
-/usr/bin/python3 tests.py
-/usr/bin/python3 tests.py --gui
+./trials/check
 ```
 
-The second test needs a desktop and opens a separate test window. It checks compact height, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
+Or run the main launcher suite directly:
 
-To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and Hermes data intact.
+```sh
+/usr/bin/python3 tests/test_launcher.py
+/usr/bin/python3 tests/test_launcher.py --gui
+```
+
+The GUI tests need a desktop (or headless `mutter` via `./trials/check`) and open a separate test window. They check the composer, recent chats, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key. To build and clean-room verify a release archive, run `/usr/bin/python3 trials/release.py --verify`.
+
+To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and agent data intact.
+
+## License and third-party notices
+
+Gnopilot is licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)).
+
+- Gnopilot is an independent, unofficial open-source desktop client speaking the Agent Client Protocol (ACP). It is not affiliated with or endorsed by Nous Research, Google, Anthropic, OpenAI, or the GNOME Project.
+- Users install and authenticate their own official agent CLIs (`hermes`, `agy`) directly under each vendor’s terms. Gnopilot ships no vendor binaries and never collects, stores, or relays credentials or OAuth tokens.
+- Architecture and ACP driver patterns were informed by [T3 Code](https://github.com/pingdotgg/t3code) (MIT License). All product names and trademarks belong to their respective owners.

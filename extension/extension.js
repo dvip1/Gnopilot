@@ -5,21 +5,23 @@ import Meta from 'gi://Meta';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
-const APP = 'io.github.HermesLauncher';
-const XML = `<node><interface name="io.github.HermesLauncher.Bridge">
+const APP = 'io.github.Gnopilot';
+const XML = `<node><interface name="io.github.Gnopilot.Bridge">
 <method name="Context"><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
 <method name="Pin"><arg type="b" direction="in"/></method>
 <method name="Paste"><arg type="s" direction="in"/><arg type="s" direction="in"/>
 <arg type="b" direction="out"/></method>
 </interface></node>`;
 
-export default class HermesBridge extends Extension {
+export default class GnopilotBridge extends Extension {
     enable() {
         this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, APP, Gio.BusNameWatcherFlags.NONE,
             (_c, _name, owner) => this._owner = owner, () => this._owner = null);
         this._service = Gio.DBusExportedObject.wrapJSObject(XML, this);
-        this._service.export(Gio.DBus.session, '/io/github/HermesLauncher/Bridge');
+        this._service.export(Gio.DBus.session, '/io/github/Gnopilot/Bridge');
         this._map = global.window_manager.connect('map', (_manager, actor) => {
             const win = actor.meta_window;
             if (win?.get_gtk_application_id() !== APP || win.get_transient_for())
@@ -29,16 +31,97 @@ export default class HermesBridge extends Extension {
                 this._window = win;
                 this._resize = win.connect('size-changed', () => this._center(win));
                 this._closed = win.connect('unmanaged', () => this._untrack());
+                this._appCentered = false;
             }
             this._bottom = null;
             this._center(win);
         });
         this._focus = global.display.connect('notify::focus-window', () => this._track());
         this._track();
+        this._addIndicator();
+    }
+
+    _addIndicator() {
+        const button = new PanelMenu.Button(0, 'Open Gnopilot', true);
+        this._button = button;
+        button.add_child(new St.Icon({
+            gicon: new Gio.FileIcon({file: this.dir.get_child('pip-symbolic.svg')}),
+            style_class: 'system-status-icon',
+        }));
+        const click = new Clutter.ClickGesture();
+        click.connect('recognize', () => this._show());
+        button.add_action(click);
+        const keys = new Clutter.KeyController();
+        keys.connect('key-press', () => {
+            const [, key] = keys.get_key();
+            if (![Clutter.KEY_Return, Clutter.KEY_KP_Enter, Clutter.KEY_space].includes(key))
+                return Clutter.EVENT_PROPAGATE;
+            this._show();
+            return Clutter.EVENT_STOP;
+        });
+        button.add_action(keys);
+        Main.panel.addToStatusArea(this.uuid, button);
+
+        // Shell reports external drag motion. GTK receives the files on release.
+        this._monitor = {dragMotion: ({source, targetActor}) => {
+            if (source === Main.xdndHandler) {
+                if (targetActor && (targetActor === button || button.contains(targetActor)))
+                    this._hover();
+                else
+                    this._cancelHover();
+            }
+            return DND.DragMotionResult.CONTINUE;
+        }};
+        DND.addDragMonitor(this._monitor);
+        this._dragEnd = Main.xdndHandler.connect('drag-end', () => {
+            this._cancelHover();
+            this._revealed = false;
+        });
+    }
+
+    _hover() {
+        if (this._hoverTimer || this._revealed)
+            return;
+        this._button.add_style_pseudo_class('active');
+        this._hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+            this._hoverTimer = 0;
+            this._revealed = true;
+            this._show();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelHover() {
+        if (!this._hoverTimer)
+            return;
+        GLib.Source.remove(this._hoverTimer);
+        this._hoverTimer = 0;
+        this._button.remove_style_pseudo_class('active');
+    }
+
+    _show() {
+        if (Main.sessionMode.isLocked)
+            return;
+        Main.overview.hide();
+        if (this._valid(this._window)) {
+            Main.activateWindow(this._window);
+            return;
+        }
+        const script = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnopilot', 'launcher.py']);
+        try {
+            Gio.Subprocess.new(['/usr/bin/python3', script, '--show'], Gio.SubprocessFlags.NONE);
+        } catch (error) {
+            Main.notifyError('Could not open Gnopilot', error.message);
+        }
     }
 
     _untrack() {
         if (this._window) {
+            // Raising the app window from a shortcut remaps it as a new window. Remember where
+            // the user put it so it comes back there instead of jumping to the centre.
+            const win = this._window;
+            const maximized = win.is_maximized?.() ?? win.get_maximized?.();
+            this._appFrame = win.allows_resize() && !maximized ? win.get_frame_rect() : null;
             this._window.disconnect(this._resize);
             this._window.disconnect(this._closed);
             this._window = null;
@@ -48,12 +131,26 @@ export default class HermesBridge extends Extension {
     _center(win) {
         if (win.is_above() || win.is_fullscreen())
             return;
+        // The expanded app window is a normal resizable window: center it once when it grows,
+        // then leave moving, resizing and tiling to the user.
+        const app = win.allows_resize();
+        if (app && (this._appCentered || (win.is_maximized?.() ?? win.get_maximized?.())))
+            return;
+        const saved = app ? this._appFrame : null;
+        this._appCentered = app;
+        this._appFrame = null;
         const area = win.get_work_area_current_monitor();
         const frame = win.get_frame_rect();
+        if (saved && saved.width === frame.width) {
+            const x = Math.min(Math.max(area.x, saved.x), Math.max(area.x, area.x + area.width - frame.width));
+            const y = Math.min(Math.max(area.y, saved.y), Math.max(area.y, area.y + area.height - frame.height));
+            win.move_frame(false, x, y);
+            return;
+        }
         // Grow search results above the editor. Keep the original anchor when
         // a tall list hits the top edge and a shorter query brings it back.
         const centered = area.y + Math.max(0, Math.round((area.height - frame.height) / 2));
-        if (this._bottom == null || win.get_title() !== 'Quick actions — Hermes Launcher')
+        if (this._bottom == null || win.get_title() !== 'Quick actions — Gnopilot')
             this._bottom = centered + frame.height;
         const bottom = Math.min(area.y + area.height, this._bottom);
         win.move_frame(false, area.x + Math.max(0, Math.round((area.width - frame.width) / 2)),
@@ -88,6 +185,11 @@ export default class HermesBridge extends Extension {
         return win && global.get_window_actors().some(a => a.meta_window === win);
     }
 
+    _pasteBlocked(win) {
+        return /terminal|ptyxis|console|kgx|konsole|kitty|alacritty|wezterm|ghostty|xterm|tilix|terminator|urxvt|foot|warp|tabby|password|1password|keepass|bitwarden|vaultwarden|enpass|authy|world\.secrets/i.test(
+            [win.get_wm_class(), win.get_gtk_application_id()].join(' '));
+    }
+
     ContextAsync(_args, invocation) {
         if (!this._launcher(invocation))
             return;
@@ -97,8 +199,10 @@ export default class HermesBridge extends Extension {
             invocation.return_value(new GLib.Variant('(ss)', ['', '']));
             return;
         }
-        const token = GLib.uuid_string_random();
-        this._grant = {win, token, expiry: GLib.get_monotonic_time() + 30000000};
+        // Preserve title capture while declining to grant synthetic paste.
+        const token = this._pasteBlocked(win) ? 'blocked' : GLib.uuid_string_random();
+        if (token !== 'blocked')
+            this._grant = {win, token, expiry: GLib.get_monotonic_time() + 30000000};
         invocation.return_value(new GLib.Variant('(ss)', [token,
             [win.get_wm_class(), win.get_title()].filter(Boolean).join(' — ')]));
     }
@@ -129,18 +233,19 @@ export default class HermesBridge extends Extension {
         }
         const target = grant.win;
         // Never send synthetic input to a terminal or a password manager.
-        if (/terminal|ptyxis|console|kgx|konsole|kitty|alacritty|wezterm|ghostty|xterm|tilix|password|keepass|bitwarden/i.test(
-            [target.get_wm_class(), target.get_gtk_application_id()].join(' '))) {
+        if (this._pasteBlocked(target)) {
             done(false);
             return;
         }
         target.activate(global.get_current_time());
         const deadline = GLib.get_monotonic_time() + 1500000;
+        this._pasteDone = done;
         this._pasteTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 45, () => {
             const focused = global.display.get_focus_window();
             if (focused === launcher && GLib.get_monotonic_time() < deadline)
                 return GLib.SOURCE_CONTINUE;
             this._pasteTimer = 0;
+            this._pasteDone = null;
             if (focused !== target || Main.sessionMode.isLocked) {
                 done(false);
                 return GLib.SOURCE_REMOVE;
@@ -151,7 +256,7 @@ export default class HermesBridge extends Extension {
                     Clutter.ModifierType.SUPER_MASK);
                 if (held || !this._service || !text || GLib.get_monotonic_time() > deadline ||
                     Main.sessionMode.isLocked || Main.overview.visible || Main.modalCount > 0 ||
-                    global.display.get_focus_window() !== target ||
+                    global.display.get_focus_window() !== target || this._pasteBlocked(target) ||
                     GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text, -1) !== digest) {
                     done(false);
                     return;
@@ -170,6 +275,12 @@ export default class HermesBridge extends Extension {
     }
 
     disable() {
+        DND.removeDragMonitor(this._monitor);
+        Main.xdndHandler.disconnect(this._dragEnd);
+        this._cancelHover();
+        this._button.destroy();
+        this._button = this._monitor = null;
+        this._revealed = false;
         this._untrack();
         global.window_manager.disconnect(this._map);
         Gio.bus_unwatch_name(this._watch);
@@ -177,6 +288,10 @@ export default class HermesBridge extends Extension {
         if (this._pasteTimer)
             GLib.Source.remove(this._pasteTimer);
         this._pasteTimer = 0;
+        if (this._pasteDone) {
+            this._pasteDone(false);
+            this._pasteDone = null;
+        }
         if (this._valid(this._pinned))
             this._pinned.unmake_above();
         this._keyboard?.run_dispose();

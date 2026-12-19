@@ -1,12 +1,16 @@
 """Keyboard-first local actions, results and history."""
 from collections import Counter, deque
+import os
 from pathlib import Path
+import time
 
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
-from actions import calculate, files, skills
-from desktop import background
-from backend import Hermes
-from shortcuts import LOCAL, local_action
+from .actions import calculate, files, skills
+from .agents import driver_name
+from .desktop import background
+from .history import History, local_time
+import sqlite3
+from .shortcuts import LOCAL, local_action
 
 ACTIONS = {
     'selection': 'Attach selected text', 'clipboard': 'Attach copied text',
@@ -16,7 +20,8 @@ ACTIONS = {
     'calc': 'Calculate locally', 'skill': 'Choose a Hermes skill', 'copy': 'Copy last answer',
     'replace': 'Paste answer into previous window…', 'preferences': 'Preferences',
     'context': 'Show Hermes context', 'tools': 'List Hermes tools',
-    'compress': 'Compress this conversation', 'help': 'Hermes commands'
+    'compress': 'Compress this conversation', 'help': 'Hermes commands',
+    'expand': 'Open in a window or collapse',
 }
 ICONS = {
     'selection': 'edit-select-all-symbolic', 'clipboard': 'edit-paste-symbolic',
@@ -27,7 +32,7 @@ ICONS = {
     'skill': 'emoji-objects-symbolic', 'copy': 'edit-copy-symbolic', 'replace': 'edit-paste-symbolic',
     'preferences': 'preferences-system-symbolic', 'context': 'dialog-information-symbolic',
     'tools': 'applications-utilities-symbolic', 'compress': 'package-x-generic-symbolic',
-    'help': 'help-browser-symbolic',
+    'help': 'help-browser-symbolic', 'expand': 'focus-windows-symbolic',
 }
 HERMES_COMMANDS = {'context', 'tools', 'compress', 'help'}
 SEARCH = {'find', 'open', 'calc', 'history', 'skill'}
@@ -35,7 +40,7 @@ VERBS = {
     'selection': 'Attach', 'clipboard': 'Attach', 'attach': 'Choose files',
     'screen': 'Capture', 'window': 'Attach', 'new': 'New chat', 'pin': 'Toggle pin',
     'copy': 'Copy', 'replace': 'Review paste', 'preferences': 'Open',
-    'calc': 'Calculate', 'skill': 'Choose skill',
+    'calc': 'Calculate', 'skill': 'Choose skill', 'expand': 'Switch',
 }
 
 
@@ -78,11 +83,18 @@ class Palette:
         self.setup_desktop()
         self.items = []
         self.last_answer = ''
-        self.index = Hermes(self.index_event)
+        self.index = History(Path(GLib.get_user_state_dir()) / 'gnopilot')
+        self.imported = set()
         self.sessions = None
-        self.skill_names = skills()
+        self.skill_names = None
+        self._skills_at = 0.0
+        self._apps = None
+        self._app_monitor = Gio.AppInfoMonitor.get()
+        self._app_monitor.connect('changed', lambda *_: setattr(self, '_apps', None))
         self.search_id = 0
         self.rows = []
+        self.paths = ()
+        self.notice_timer = None
         self.saved_draft = None
         self.recent_actions = deque(maxlen=40)
         self.note = Gtk.Label(wrap=True, xalign=0, visible=False, margin_start=20,
@@ -123,6 +135,9 @@ class Palette:
         self.window.add_controller(drop)
 
     def notice(self, text):
+        if self.notice_timer:
+            GLib.source_remove(self.notice_timer)
+            self.notice_timer = None
         if text and text != self.note.get_label():
             self.note.remove_css_class('arrive')
             GLib.idle_add(lambda: self.note.add_css_class('arrive') and False)
@@ -130,12 +145,14 @@ class Palette:
         self.note.set_visible(bool(text))
         self.resize_thread()
         if text and self.capture is None:
-            GLib.timeout_add_seconds(6, self.expire, text)
+            self.notice_timer = GLib.timeout_add_seconds(6, self.expire, text)
 
     def expire(self, text):
+        self.notice_timer = None
         if self.note.get_label() == text:
             self.note.hide()
             self.resize_thread()
+        return False
 
     def input(self):
         return self.buffer.get_text(*self.buffer.get_bounds(), True)
@@ -177,16 +194,34 @@ class Palette:
         for i, name in enumerate(self.recent_actions, 1):
             weights[name] += 1 / i
         names = sorted(ACTIONS, key=lambda n: -weights[n])
+        if self.local_only or self.backend.driver.id != 'hermes':
+            names = [n for n in names if n not in HERMES_COMMANDS and n != 'skill']
         matches = ranked(names, query, lambda n: (n, ACTIONS[n]))
-        if not matches and self.saved_draft is None:
-            self.show_rows([('Send to Hermes', 'No local match', self.submit_prompt, 'go-up-symbolic')], 'Send')
+        remote = [] if self.local_only else [
+            ('/' + name, self.backend.driver.name, lambda n=name: self.agent_command(n), 'go-up-symbolic', None)
+            for name in self.backend.status.commands
+            if name not in ACTIONS and query in name.casefold() and name.replace('-', '').replace('_', '').isalnum()]
+        if not matches and not remote and not (self.saved_draft and self.saved_draft[0]):
+            self.show_rows([('Send to agent', 'No local match', self.submit_prompt, 'go-up-symbolic')], 'Send')
             return
         self.show_rows([(ACTIONS[name], '/' + name, lambda n=name: self.run_action(n), ICONS[name],
                           LOCAL[name][0] if name in LOCAL else None)
-                        for name in matches],
+                        for name in matches] + remote,
                        empty='No matching actions. Try a shorter name.')
 
+    def agent_command(self, name):
+        if self.items or (self.saved_draft and self.saved_draft[0]):
+            self.notice("Keep the current draft or clear it before sending an agent command.")
+            return
+        self.leave_search()
+        self.fill('/' + name)
+        self.submit_prompt()
+
     def run_action(self, name):
+        if (name in HERMES_COMMANDS or name == 'skill') and (
+                self.local_only or self.backend.driver.id != 'hermes'):
+            self.notice("This action belongs to a different agent.")
+            return
         if self.busy:
             return
         if name in HERMES_COMMANDS and (self.items or (self.saved_draft and self.saved_draft[0])):
@@ -201,12 +236,13 @@ class Palette:
             self.fill('/' + name)
             self.submit_prompt()
         elif name == 'new':
-            self.reset()
+            self.new_chat()
         else:
             {'attach': self.choose_files, 'selection': self.selection,
              'clipboard': lambda: self.selection(True), 'screen': self.screenshot,
              'window': self.context, 'pin': self.pin, 'preferences': self.preferences,
-             'copy': self.copy_answer, 'replace': self.replace}[name]()
+             'copy': self.copy_answer, 'replace': self.replace,
+             'expand': lambda: self.set_app_mode(not self.app_mode)}[name]()
 
     def palette_button(self):
         if self.busy or not self.reveal.get_reveal_child():
@@ -239,7 +275,7 @@ class Palette:
         clear(self.results)
         for i, (title, sub, _, *extra) in enumerate(rows):
             icon, keys = (list(extra) + [None, None])[:2]
-            box = Gtk.Box(spacing=12, margin_top=7, margin_bottom=7, margin_start=10, margin_end=10)
+            box = Gtk.Box(spacing=12, margin_top=9, margin_bottom=9, margin_start=12, margin_end=12)
             if opening and i < 6:
                 box.add_css_class('stagger')
                 if i:
@@ -247,7 +283,7 @@ class Palette:
             box.append(Gtk.Image(icon_name=icon or self.default_icon(), pixel_size=16,
                                  css_classes=['row-icon']))
             box.append(Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END, xalign=0,
-                                 max_width_chars=40))
+                                 max_width_chars=40, css_classes=['row-title']))
             box.append(Gtk.Label(label=sub, ellipsize=Pango.EllipsizeMode.START, xalign=1, hexpand=True,
                                  max_width_chars=32, css_classes=['dim-label', 'row-sub']))
             if keys:
@@ -283,8 +319,9 @@ class Palette:
             row = self.results.get_row_at_index((i + (1 if key == Gdk.KEY_Down else -1)) % len(self.rows))
             self.results.select_row(row)
             adj = self.panel.get_vadjustment()
-            area = row.get_allocation()
-            adj.clamp_page(area.y, area.y + area.height)
+            ok, rect = row.compute_bounds(self.results)
+            if ok:
+                adj.clamp_page(rect.get_y(), rect.get_y() + rect.get_height())
 
     def refresh(self):
         self.search_id += 1
@@ -309,9 +346,10 @@ class Palette:
         elif name not in SEARCH or ' ' not in text:
             self.commands(text[1:].strip().casefold())
         elif name == 'open':
-            apps = sorted((a for a in Gio.AppInfo.get_all() if a.should_show()),
-                          key=lambda a: a.get_display_name().casefold())
-            apps = ranked(apps, query, lambda a: (a.get_display_name(),))[:12]
+            if self._apps is None:
+                self._apps = sorted((a for a in Gio.AppInfo.get_all() if a.should_show()),
+                                    key=lambda a: a.get_display_name().casefold())
+            apps = ranked(self._apps, query, lambda a: (a.get_display_name(),))[:12]
             self.show_rows([(a.get_display_name(), 'Open', lambda app=a: self.launch(app))
                             for a in apps], 'Open', 'No matching apps. Try a shorter name.')
             for i, app in enumerate(apps):
@@ -326,15 +364,24 @@ class Palette:
         elif name == 'history':
             if self.sessions is None:
                 self.show_rows([], empty='Loading conversations…')
-                if not self.index.pending:
-                    self.index.browse()
+                self.load_sessions()
             else:
-                sessions = ranked(self.sessions, query, lambda s: (s.get('title') or s['sessionId'],))
-                rows = [(s.get('title') or s['sessionId'], str(s.get('updatedAt') or '')[:10],
+                sessions = ranked(self.sessions, query, lambda s: (
+                    s.get('title') or s['sessionId'], driver_name(s['instance'])))
+                rows = [(s.get('title') or s['sessionId'],
+                         driver_name(s['instance']) + (stamp.strftime(' · %x') if (stamp := local_time(s.get('updatedAt'))) else ''),
                          lambda item=s: self.restore(item)) for s in sessions[:40]]
                 self.show_rows(rows, 'Resume', 'No matching conversations. Try another title.'
                                if self.sessions else 'No conversations yet. Press Esc to start a chat.')
+                if len(sessions) > 40:
+                    self.notice(f'Showing 40 of {len(sessions)} chats. Type to filter.')
+        elif name == 'skill' and (self.local_only or self.backend.driver.id != 'hermes'):
+            self.show_rows([], empty='No local skills for this agent.')
         elif name == 'skill':
+            now = time.monotonic()
+            if self.skill_names is None or now - self._skills_at > 5:
+                self.skill_names = skills()
+                self._skills_at = now
             matches = ranked(self.skill_names, query, lambda skill: (skill,))
             self.show_rows([(skill, 'Use skill', lambda s=skill: self.use_skill(s))
                             for skill in matches[:30]], 'Insert',
@@ -356,7 +403,8 @@ class Palette:
             app.launch([], self.window.get_display().get_app_launch_context())
             self.recent_actions.appendleft('open')
             self.leave_search()
-            self.window.hide()
+            if not self.app_mode:
+                self.window.hide()
         except GLib.Error as exc:
             self.notice(exc.message)
 
@@ -375,23 +423,64 @@ class Palette:
         background(lambda: files(query), found, failed)
 
     def open_path(self, path):
+        executable = path.is_file() and os.access(path, os.X_OK)
+        target = path.parent if executable else path
         try:
-            Gio.AppInfo.launch_default_for_uri(path.as_uri(), self.window.get_display().get_app_launch_context())
+            Gio.AppInfo.launch_default_for_uri(target.as_uri(), self.window.get_display().get_app_launch_context())
             self.recent_actions.appendleft('find')
             self.leave_search()
-            self.window.hide()
+            if executable:
+                self.notice(f'Opened folder for executable: {path.name}')
+            elif not self.app_mode:
+                self.window.hide()
         except GLib.Error as exc:
             self.notice(exc.message)
 
-    def index_event(self, kind, value):
-        if kind == 'sessions':
-            self.sessions = value
-            if self.input().startswith('/history '):
-                self.refresh()
-        elif self.input().startswith('/history '):
-            self.show_rows([], empty=value + ' Edit the query to retry.')
+    def update_index(self, instance, rows):
+        try:
+            if rows:
+                self.index.merge(instance, rows)
+            self.sessions = self.index.recent()
+        except (OSError, sqlite3.Error):
+            self.sessions = self.sessions or []
+            self.notice("Recent chats unavailable. Your agent still keeps its conversations.")
+        if self.input().startswith('/history '):
+            self.refresh()
+        self.draw_chats()
+
+    def load_sessions(self, force=False):
+        backend = self.backend
+        instance = backend.instance_id
+        self.update_index(instance, [])
+        if self.local_only:
+            if force:
+                self.notice("Local-only mode is active. Choose an agent in Setup to refresh chats.")
+            return
+        if not force and instance in self.imported:
+            return
+
+        def listed(kind, rows):
+            if backend is not self.backend:
+                return
+            if kind == 'sessions':
+                self.imported.add(instance)
+                self.update_index(instance, rows)
+                if force:
+                    self.notice("Showing the latest 500 chats from this agent."
+                                if backend.list_truncated else "Conversations refreshed.")
+            elif force:
+                self.notice(rows)
+
+        if force or backend.process:
+            if not backend.list_sessions(listed) and force:
+                self.notice("Already refreshing conversations…")
 
     def restore(self, item):
+        if self.navigation_blocked("switching chats"):
+            return
+        if item['instance'] != self.backend.instance_id or self.local_only:
+            if not self.select_agent(item['instance'], restoring=True):
+                return
         self.recent_actions.appendleft('history')
         draft, items = self.saved_draft, self.items[:]
         self.reset()
@@ -407,6 +496,7 @@ class Palette:
         self.update_divider()
         self.hint.set_label('Ask a follow-up…')
         self.changed()
+        self.prepare_bridge()
         self.backend.browse(item['sessionId'], item.get('cwd'))
 
     def quick_key(self, key, mods):
@@ -428,16 +518,19 @@ class Palette:
             self.navigate(key)
         elif action == 'voice':
             self.voice_start()
+        elif action == 'fullscreen':
+            self.toggle_fullscreen()
+        elif action == 'history' and self.app_mode:
+            self.focus_chats()
         elif action == 'history':
             self.run_action('history')
         elif action == 'new':
-            if not self.busy:
-                self.reset()
+            self.new_chat()
         elif action:
             callbacks = {'stop': self.stop, 'quit': self.quit, 'preferences': self.preferences,
                          'pin': self.pin, 'attach': self.choose_files, 'selection': self.selection,
                          'clipboard': lambda: self.selection(True), 'screen': self.screenshot,
-                         'window': self.context}
+                         'window': self.context, 'expand': lambda: self.set_app_mode(not self.app_mode)}
             callbacks[action]()
         else:
             return False
