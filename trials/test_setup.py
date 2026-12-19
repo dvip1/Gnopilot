@@ -24,6 +24,13 @@ def clipboard_text(app, into):
     app.window.get_clipboard().read_text_async(None, lambda c, r: into.append(c.read_text_finish(r)))
 
 
+def pill_text(app):
+    parts = [app.agent_label.get_label()]
+    if app.agent_thinking_label.get_visible() and app.agent_thinking_label.get_label():
+        parts.append(app.agent_thinking_label.get_label())
+    return " ".join(parts)
+
+
 def run():
     app = Launcher()
     app.set_application_id("io.github.Gnopilot.SetupTest")
@@ -42,6 +49,7 @@ def run():
         while app.agent_dialog:
             yield
         assert app.local_only and app.input() == "Synthetic draft"
+        assert app.agent_label.get_label() == "Local", app.agent_label.get_label()
         app.config = GLib.KeyFile()
         app.config.load_from_file(str(app.preferences_path), GLib.KeyFileFlags.NONE)
         app.local_only = False
@@ -96,32 +104,48 @@ def run():
         while app.agent_dialog:
             yield
         # The composer's agent menu, before any chat: no cached models yet, so it offers Load models.
-        # Opening it never starts a session.
+        # Opening it never starts a session and never dismisses an unpinned compact launcher.
+        app.set_app_mode(False)
+        yield
+        app.was_active = True
+        app.pinned = False
         assert app.agent_label.get_label() == "Antigravity", app.agent_label.get_label()
         app.agent_button.popup()
         yield
+        app.focus_changed(app.window)
+        assert app.window.get_visible(), "opening agent picker must not dismiss unpinned compact launcher"
         assert app.agent_popover.get_visible() and "load" in app.popover_rows and "model" not in app.popover_rows
         assert app.popover_rows["agent"].current == "agy"
         assert not app.backend.session and not app.backend.pending
+        app.popover_rows["load"].grab_focus()
         app.popover_rows["load"].emit("clicked")
         while "model" not in app.popover_rows:
             yield
+        yield
+        focus = app.window.get_focus()
+        assert focus and (focus is app.popover_rows["model"] or focus.is_ancestor(app.popover_rows["model"])), focus
+        model_scroll = app.popover_rows["model"].get_ancestor(app.entry_scroll.__class__)
+        assert model_scroll and model_scroll.get_max_content_height() == 170, model_scroll.get_max_content_height()
         assert not app.backend.session and not app.backend.used and not app.backend.status.models
         cache = catalog_path()
         assert cache.stat().st_mode & 0o777 == 0o600, oct(cache.stat().st_mode)
         assert load_catalogs(cache)["agy"]["models"] == {"a": "First", "b": "Second"}
-        assert app.agent_label.get_label() == "First · High", app.agent_label.get_label()
+        assert pill_text(app) == "First · High", pill_text(app)
+        assert app.agent_thinking_label.get_visible() and app.agent_thinking_label.get_label() == "· High"
         # Choosing before a chat saves the choice for new chats and updates the pill at once.
         rows = list(app.popover_rows["model"])
         app.popover_rows["model"].emit("row-activated", rows[1])
-        assert app.backend.preferred_config["model"] == "b" and app.agent_label.get_label() == "Second · High"
+        assert app.backend.preferred_config["model"] == "b" and pill_text(app) == "Second · High"
         assert app.config.get_string("agent:agy", "model") == "b"
         app.popover_rows["mode"].buttons["plan"].set_active(True)
         assert app.backend.preferred_config["mode"] == "plan" and "Mode: Plan" in app.agent_button.get_tooltip_text()
         app.popover_rows["mode"].buttons["default"].set_active(True)
         app.popover_rows["model"].emit("row-activated", rows[0])
-        assert app.agent_label.get_label() == "First · High"
+        assert pill_text(app) == "First · High"
         app.agent_popover.popdown()
+        yield
+        focus = app.window.get_focus()
+        assert focus is app.editor or (focus and focus.is_ancestor(app.editor)), focus
         assert not app.backend.session
         app.action()
         assert app.input() == "Synthetic draft" and app.items and not app.busy
@@ -155,7 +179,7 @@ def run():
         app.popover_rows["thought_level"].buttons["low"].set_active(True)
         while app.backend.pending:
             yield
-        assert app.backend.status.thought_level == "low" and app.agent_label.get_label() == "First · Low"
+        assert app.backend.status.thought_level == "low" and pill_text(app) == "First · Low"
         assert app.config.get_string("agent:agy", "thought_level") == "low"
         app.popover_rows["thought_level"].buttons["high"].set_active(True)
         while app.backend.pending:
@@ -175,7 +199,7 @@ def run():
         app.catalogs = load_catalogs(catalog_path())
         app.new_chat()
         assert not app.backend.session and not app.backend.status.models
-        assert app.agent_label.get_label() == "First · High", app.agent_label.get_label()
+        assert pill_text(app) == "First · High", pill_text(app)
         # A sign-in link printed by the agent becomes a one-click offer, with Copy link for any browser.
         copied = []
         app.event("auth_url", "https://example.com/auth")
@@ -187,17 +211,30 @@ def run():
         while not copied:
             yield
         assert copied == ["https://example.com/auth"], copied
-        # In Setup, the signing-in row offers Copy link beside Open link.
+        # In Setup, the signing-in row offers Copy link beside Open link, Cancel clears the toast,
+        # and choosing a working folder reveals Reset immediately.
         app.show_setup()
+        assert not app._cwd_reset_button.get_visible()
+        fake_folder = Mock(get_path=lambda: str(Path.home()))
+        fake_dialog = Mock(select_folder_finish=lambda r: fake_folder)
+        def fake_select(_win, _cancellable, cb):
+            cb(fake_dialog, None)
+        with patch("onboarding.Gtk.FileDialog", return_value=Mock(select_folder=fake_select)):
+            app.choose_working_dir(app._cwd_row, app._cwd_reset_button)
+        assert app._cwd_reset_button.get_visible() and app._cwd_row.get_subtitle() == str(Path.home())
+        app._cwd_reset_button.emit("clicked")
+        assert not app._cwd_reset_button.get_visible() and "Scratch space" in app._cwd_row.get_subtitle()
         app.show_auth_link("https://example.com/auth?step=2")
         assert app._auth_row.get_visible() and app._auth_copy_button.get_visible()
-        assert app._auth_link_button.get_visible()
+        assert app._auth_link_button.get_visible() and app._auth_toast is not None
         app._auth_copy_button.emit("clicked")
         assert app._auth_copy_button.get_label() == "Copied"
         clipboard_text(app, copied)
         while not copied:
             yield
         assert copied == ["https://example.com/auth?step=2"], copied
+        app._auth_cancel_button.emit("clicked")
+        assert app._auth_toast is None and app.auth_link is None
         app.agent_dialog.close()
         while app.agent_dialog:
             yield

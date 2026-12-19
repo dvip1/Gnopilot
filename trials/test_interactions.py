@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import tests  # noqa: E402  (fake agent command and GTK setup)
-from launcher import CSS, PHASES, PHASE_TEXT, Launcher, Hermes, GLib, Gtk, Gdk  # noqa: E402
+from launcher import CSS, PHASES, PHASE_TEXT, Launcher, Hermes, Adw, GLib, Gtk, Gdk  # noqa: E402
 import companion  # noqa: E402
 import desktop  # noqa: E402
 from shortcuts import LOCAL, KEYS, action_tip, binding_label  # noqa: E402
@@ -148,13 +148,21 @@ def gui():
                 while app.capture is not None:
                     yield
             app.notice("")
-            # No overlapping hints while recording.
+            # No overlapping hints while recording; idle empty composer shows "/ actions".
+            assert app.slash.get_visible() and app.hint.get_visible()
             app.recording = True
             app.update_welcome()
             assert not app.hint.get_visible() and not app.slash.get_visible()
             app.recording = False
             app.update_welcome()
-            assert app.hint.get_visible()
+            assert app.hint.get_visible() and app.slash.get_visible()
+            # Two-line Shift+Enter draft expands the composer cleanly without clipping line 1.
+            app.fill("First line\nSecond line")
+            for _ in range(3):
+                yield
+            adj = app.entry_scroll.get_vadjustment()
+            assert app.entry_scroll.get_min_content_height() >= 44, app.entry_scroll.get_min_content_height()
+            assert adj.get_value() == 0, adj.get_value()
             # Long drafts scroll inside the composer.
             app.fill("\n".join(f"Line {i}" for i in range(40)))
             for _ in range(3):
@@ -266,13 +274,36 @@ def gui():
             assert app.status_phase[0] == "approval", "writing must not hide a pending approval"
             app.jump.emit("clicked")
             assert not app.unseen and app.jump.has_css_class("circular")
-            # Keyboard denial with Alt+D, focus stays in the editor.
+            # Keyboard denial with Alt+D, focus stays in the editor and clears stale Esc warning.
             assert press(Gdk.KEY_d, alt)
             assert not app.approvals and not app.permissions.get_visible() and focused(app.editor)
             assert app.escape_timer is None
+            assert "Esc again" not in app.note.get_label(), app.note.get_label()
             while app.busy:
                 yield
             assert app.last_answer.endswith("no"), app.last_answer
+            # Permission card omits redundant detail frame when details duplicate the title,
+            # and tall 12-line details stay within compact_room without overflowing off-screen.
+            app.approvals["dup"] = {"title": "Run tool", "rawInput": {}}
+            app.show_permission()
+            frames = []
+            child = app.permissions.get_first_child()
+            while child:
+                if isinstance(child, Gtk.Frame):
+                    frames.append(child)
+                child = child.get_next_sibling()
+            assert not frames, "redundant permission detail frame rendered"
+            app.approvals.clear()
+            app.approvals["tall"] = {"title": "Run shell command",
+                                     "rawInput": {"command": "\n".join(f"echo line {i}" for i in range(12))}}
+            app.show_permission()
+            # Shrinking history for an approval must apply immediately (no transient overflow animation).
+            assert app.resize_animation is None or app.resize_animation.get_state() != Adw.AnimationState.PLAYING
+            for _ in range(3):
+                yield
+            assert app.window.get_height() <= app.compact_room + 16, (app.window.get_height(), app.compact_room)
+            app.approvals.clear()
+            app.show_permission()
             # Motion off: a still icon instead of a spinner.
             app.root.remove_css_class("motion")
             app.fill("stop")
@@ -302,12 +333,44 @@ def gui():
             app.remove_item(None, app.items[0])
             app.fill("")
 
-            # 1.4 App mode: Escape clears search, then closes a narrow sidebar, never the window.
+            # 1.4 App mode: expands without unmapping (no focus leak), editor focused, empty context panel closed,
+            # search empty placeholder intact, overlays mutually exclusive, Escape never hides window.
+            hidden_during_expand = []
+            hide_id = app.window.connect("hide", lambda *_: hidden_during_expand.append(True))
             app.set_app_mode(True)
+            app.window.disconnect(hide_id)
+            assert not hidden_during_expand, "set_app_mode must not unmap/hide the window"
+            # Immediate typing while GTK settles focus or unmapped reparented editor lands in the editor.
+            app.window.set_focus(None)
+            assert press(Gdk.KEY_a, plain) and app.input() == "a", app.input()
+            app.window.set_focus(app.editor)
+            with patch.object(app.editor, "has_focus", return_value=True), \
+                    patch.object(app.editor, "get_mapped", return_value=False):
+                assert press(Gdk.KEY_b, plain) and app.input() == "ab", app.input()
+            app.window.set_focus(None)
+            assert press(Gdk.KEY_BackSpace, plain) and press(Gdk.KEY_BackSpace, plain) and app.input() == "", app.input()
+            for _ in range(3):
+                yield
+            assert focused(app.editor), "App Mode expansion dropped editor focus"
+            assert not app.inner.get_show_sidebar(), "empty context panel should stay closed by default"
             app.app_layout.set_collapsed(True)
+            app.inner.set_collapsed(True)
+            app.app_layout.set_show_sidebar(True)
+            app.inner.set_show_sidebar(True)
+            assert not app.app_layout.get_show_sidebar() and app.inner.get_show_sidebar()
+            press(Gdk.KEY_Escape)
+            assert not app.inner.get_show_sidebar()
+            for _ in range(4):
+                yield
+            assert focused(app.editor), "closing narrow context overlay must return focus to editor"
+            app.sessions = [{"instance": "hermes", "sessionId": "s0", "title": "Alpha",
+                             "updatedAt": "2026-12-19T10:00:00Z"}]
+            app.draw_chats()
             app.app_layout.set_show_sidebar(True)
             app.chat_search.grab_focus()
             app.chat_search.set_text("zz")
+            assert app.chats_status.get_parent() is app.chat_list
+            assert app.chats_status.get_label() == "No matching chats.", app.chats_status.get_label()
             press(Gdk.KEY_Escape)
             assert app.chat_search.get_text() == "" and app.app_layout.get_show_sidebar()
             press(Gdk.KEY_Escape)
@@ -317,6 +380,8 @@ def gui():
             f = app.window.get_focus()
             assert focused(app.editor), (f.get_tooltip_text(), f.get_icon_name(), f.get_label())
             assert app.window.get_visible() and app.app_mode
+            app.app_layout.set_collapsed(False)
+            app.inner.set_collapsed(False)
             # 2.4 Stable sidebar rows across draw_chats and truncation caption over 80 chats.
             app.sessions = [{"instance": "hermes", "sessionId": f"s{i}", "title": f"Chat {i}",
                              "updatedAt": f"2026-12-19T10:{i % 60:02d}:00Z"} for i in range(85)]

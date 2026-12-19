@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import os
 import sys
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--doctor"]:
@@ -218,6 +219,7 @@ PHASES = {
 }
 PHASE_TEXT = {text: phase for phase, (text, _) in PHASES.items() if "{}" not in text}
 ESCAPE_SECONDS = 4
+ESCAPE_NOTICE = "Permission request waiting — press Esc again to hide."
 OOPS_SECONDS = 5
 WELCOME_MS = 240
 
@@ -458,8 +460,13 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         width = min([730] + [m.width - 48 for m in sizes])
         self.launcher_width = width
         self.screen_width = min([m.width for m in sizes] or [width + 48])
-        self.limit = min([480] + [int(m.height * .5) for m in sizes])
-        self.room = min([1080] + [m.height for m in sizes]) - 96
+        screen_height = min([m.height for m in sizes] or [900])
+        self.room = min(1080, screen_height) - 96
+        # On compositors without the GNOME Shell recentering extension (e.g. Niri), the compact
+        # window starts vertically centered and expands downward, so cap its height safely on-screen.
+        gnome = "gnome" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+        self.compact_room = self.room if gnome else max(260, screen_height // 2 + 24)
+        self.limit = min(480, int(screen_height * .5), max(160, self.compact_room - 180))
         self.resize_animation = None
         self.window = companion.LauncherWindow(application=self, title="Gnopilot",
             default_width=width, resizable=False, hide_on_close=True,
@@ -546,6 +553,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.buffer.connect("changed", self.changed)
         self.buffer.connect("changed", self.perk_pip)
         self.buffer.connect("changed", self.draft_edited)
+        self._editor_height_idle = None
+        self.buffer.connect("changed", self._schedule_editor_height)
         overlay = Gtk.Overlay(hexpand=True, valign=CENTER)
         # Long drafts scroll inside the composer, with a scrollbar, instead of growing the launcher.
         self.entry_scroll = scroll(self.editor, 110)
@@ -656,13 +665,34 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.resize_animation.set_easing(Adw.Easing.EASE_OUT_CUBIC)
         self.resize_animation.play()
 
+    def _schedule_editor_height(self, *_):
+        if self._editor_height_idle is None:
+            self._editor_height_idle = GLib.idle_add(self._sync_editor_height)
+
+    def _sync_editor_height(self):
+        self._editor_height_idle = None
+        if self.window is None:
+            return False
+        if self.buffer.get_char_count() == 0:
+            if self.entry_scroll.get_min_content_height() != -1:
+                self.entry_scroll.set_min_content_height(-1)
+            return False
+        width = self.entry_scroll.get_width() or max(200, self.launcher_width - 80)
+        _, natural, _, _ = self.editor.measure(VERTICAL, width)
+        target = min(110, natural) if natural > 38 else -1
+        if self.entry_scroll.get_min_content_height() != target:
+            self.entry_scroll.set_min_content_height(target)
+        if natural <= 110:
+            self.entry_scroll.get_vadjustment().set_value(0)
+        return False
+
     def update_welcome(self, *_):
         empty = not self.buffer.get_char_count()
         start = not (self.history.get_visible() or self.reveal.get_reveal_child()
                      or self.busy or self.recording or self.items)
-        # While dictating, the mic level and notice speak for themselves; no hints underneath.
-        show_slash = (not start and empty and not self.busy and not self.recording
-                      and not self.history.get_visible())
+        # Show the subtle "/ actions" hint whenever the composer is empty and idle, including on first open.
+        show_slash = (empty and not self.busy and not self.recording
+                      and not self.history.get_visible() and not self.reveal.get_reveal_child())
         if self.slash.get_visible() != show_slash:
             self.slash.set_visible(show_slash)
         show_hint = empty and not self.recording
@@ -686,7 +716,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         if window.is_active():
             self.was_active = True
             self.consume_selection()
-        elif self.was_active and not self.modal and not (self.card_host.active and self.card_host.active.dialog):
+        elif (self.was_active and not getattr(self, "raising", False) and not self.modal
+              and not window.get_visible_dialog()
+              and not (getattr(self, "agent_popover", None) and self.agent_popover.get_visible())
+              and not (getattr(self, "agent_button", None) and self.agent_button.get_active())
+              and not (self.card_host.active and self.card_host.active.dialog)):
             self.voice_end(True)
             if not self.pinned and not self.app_mode and self.get_setting("dismiss"):
                 window.hide()
@@ -708,6 +742,40 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             return True
         if self.quick_key(key, mods):
             return True
+        # While set_app_mode() reparents the composer, GTK can briefly focus None or a toolbar button.
+        # Forward immediate typing to the editor so Ctrl+E never drops early characters.
+        refocus_until = getattr(self, "_refocus_until", 0)
+        if refocus_until:
+            if GLib.get_monotonic_time() >= refocus_until:
+                self._refocus_until = 0
+            elif ((not self.editor.has_focus() or not self.editor.get_mapped())
+                  and (focus is self.editor or not isinstance(focus, (Gtk.TextView, Gtk.Editable)))):
+                if key in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Escape):
+                    self._refocus_until = 0
+                elif not (modifiers & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK
+                                       | Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.META_MASK)):
+                    codepoint = Gdk.keyval_to_unicode(key)
+                    if codepoint >= 32 and codepoint != 127:
+                        self.window.set_focus(self.editor)
+                        self.editor.grab_focus()
+                        self.buffer.delete_selection(True, True)
+                        self.buffer.insert_at_cursor(chr(codepoint))
+                        return True
+                    if key == Gdk.KEY_BackSpace:
+                        self.window.set_focus(self.editor)
+                        self.editor.grab_focus()
+                        if not self.buffer.delete_selection(True, True):
+                            self.buffer.backspace(self.buffer.get_iter_at_mark(self.buffer.get_insert()), True, True)
+                        return True
+                    if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                        self.window.set_focus(self.editor)
+                        self.editor.grab_focus()
+                        if mods & Gdk.ModifierType.SHIFT_MASK:
+                            self.buffer.delete_selection(True, True)
+                            self.buffer.insert_at_cursor("\n")
+                        elif not self.busy:
+                            self.action()
+                        return True
         if key == Gdk.KEY_Escape:
             self.escape(focus)
         elif (key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self.editor.has_focus()
@@ -738,16 +806,25 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             # The app window's thread simply fills the space above the composer.
             self.panel.set_max_content_height(min(320, self.room // 3))
             return
-        # Keep room for the composer, even with a permission or palette open.
+        # Measure all visible chrome so compact conversations and permission cards stay on-screen.
         width = self.root.get_width() or self.root.get_size_request()[0]
-        extras = sum(widget.measure(VERTICAL, width).natural for widget in
-                     (self.chips, self.note, self.suggestions, self.undo_bar) if widget.get_visible())
-        available = self.room - extras
-        target = min(self.limit, available - 170)
-        if self.approvals or self.reveal.get_reveal_child():
-            self.panel.set_max_content_height(max(80, min(270, available - 290)))
-            target = min(self.limit // 2, available - 480)
-        target = max(80, target)
+        history_parent = self.history.get_parent()
+        chrome = 0
+        child = self.root.get_first_child()
+        while child:
+            if child.get_visible() and child is not history_parent and child is not self.reveal:
+                chrome += child.measure(VERTICAL, width).natural
+            child = child.get_next_sibling()
+        available = getattr(self, "compact_room", self.room) - chrome - 16
+        if self.reveal.get_reveal_child():
+            panel_max = max(80, min(270, available - 80))
+            self.panel.set_max_content_height(panel_max)
+            target = min(self.limit // 2, available - panel_max)
+        elif self.approvals:
+            target = min(self.limit // 2, available)
+        else:
+            target = min(self.limit, available)
+        target = max(48 if self.approvals else 80, target)
         if self.resize_animation:
             if self.resize_animation.get_value_to() == target:
                 return
@@ -757,7 +834,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         current = self.history.get_max_content_height()
         if target == current:
             return
-        if not self.history.get_mapped() or not self.root.has_css_class("motion"):
+        if target < current or not self.history.get_mapped() or not self.root.has_css_class("motion"):
             self.history.set_max_content_height(target)
             return
         update = Adw.CallbackAnimationTarget.new(lambda value: self.history.set_max_content_height(round(value)))
@@ -1269,9 +1346,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         while child := self.permissions.get_first_child():
             self.permissions.remove(child)
         self.permissions.set_visible(bool(self.approvals))
-        self.resize_thread()
         self.update_divider()
         if not self.approvals:
+            self.resize_thread()
             return
         ident, call = next(iter(self.approvals.items()))
         head = Gtk.Box(spacing=10)
@@ -1289,9 +1366,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             head.append(Gtk.Label(label=f"1 of {len(self.approvals)}", hexpand=True, halign=END,
                                   css_classes=["caption", "dim-label"]))
         self.permissions.append(head)
-        details = tool_text(call) or call.get("title", "Tool request")
-        code = label(details, "monospace", "caption")
-        self.permissions.append(Gtk.Frame(child=scroll(code, 120), css_classes=["code", "flat"]))
+        details = (tool_text(call) or "").strip()
+        if details and details != (name or "").strip():
+            code = label(details, "monospace", "caption")
+            self.permissions.append(Gtk.Frame(child=scroll(code, 120 if self.app_mode else 88),
+                                              css_classes=["code", "flat"]))
         buttons = Gtk.Box(halign=END, spacing=8)
         # Never focus or default Allow: a user still typing must not approve with Space or Enter.
         for allow, text, style, tip in [(False, "_Deny", [], "Deny (Alt+D)"),
@@ -1301,6 +1380,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
             btn.connect("clicked", self.decide, ident, allow)
             buttons.append(btn)
         self.permissions.append(buttons)
+        self.resize_thread()
 
     def decide(self, button, ident, allow):
         self.backend.decide(ident, allow)
@@ -1344,7 +1424,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         if self.approvals and self.escape_timer is None:
             # A pending approval must not vanish on a stray Escape; the second press hides.
             self.escape_timer = GLib.timeout_add_seconds(ESCAPE_SECONDS, self.disarm_escape)
-            self.notice("Permission request waiting — press Esc again to hide.")
+            self.notice(ESCAPE_NOTICE)
             self.editor.grab_focus()
             return
         self.disarm_escape()
@@ -1354,6 +1434,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         if self.escape_timer is not None:
             GLib.source_remove(self.escape_timer)
             self.escape_timer = None
+        if getattr(self, "note", None) is not None and self.note.get_label() == ESCAPE_NOTICE:
+            self.notice("")
         return False
 
     # Draft safety, shared by New Chat from the sidebar, the palette and Ctrl+N.

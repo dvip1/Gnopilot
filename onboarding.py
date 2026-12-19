@@ -92,6 +92,10 @@ class Onboarding:
         self.visual_bridge = None
         self.auth_link = None
         self._auth_row = None
+        self._auth_cancel_button = None
+        self._auth_toast = None
+        self._cwd_row = None
+        self._cwd_reset_button = None
         self.catalogs = load_catalogs(catalog_path())
         self.local_only = self.get_setting("local-only", False)
         try:
@@ -163,6 +167,7 @@ class Onboarding:
         self.backend = backend
         self.local_only = local
         self.auth_link = None
+        self.dismiss_auth_toast()
         if not restoring:
             self.reset()
             text, cursor, bound, items = snapshot
@@ -230,11 +235,13 @@ class Onboarding:
 
     def build_agent_button(self):
         content = Gtk.Box(spacing=4)
-        self.agent_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=24)
+        self.agent_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=18)
+        self.agent_thinking_label = Gtk.Label(visible=False, css_classes=["dim-label"])
         content.append(self.agent_label)
+        content.append(self.agent_thinking_label)
         content.append(Gtk.Image(icon_name="pan-down-symbolic", pixel_size=12))
         self.agent_popover = Gtk.Popover(css_classes=["agent-popover"], position=Gtk.PositionType.TOP)
-        self.agent_popover.connect("closed", lambda *_: self.window.get_visible() and self.editor.grab_focus())
+        self.agent_popover.connect("closed", self._agent_popover_closed)
         self.agent_button = Gtk.MenuButton(child=content, popover=self.agent_popover, valign=Gtk.Align.CENTER,
                                            css_classes=["flat", "agent-pill"], focus_on_click=False)
         # Rebuilt each time it opens, so it always shows the current agent and choices.
@@ -242,11 +249,29 @@ class Onboarding:
         self.update_agent_button()
         return self.agent_button
 
+    def _agent_popover_closed(self, *_):
+        def restore():
+            if (self.window and self.window.get_visible()
+                    and not self.agent_popover.get_visible()
+                    and not self.agent_dialog and not self.modal):
+                self.editor.grab_focus()
+            return False
+        if (self.window and self.window.get_visible()
+                and not self.agent_dialog and not self.modal):
+            self.editor.grab_focus()
+            # MenuButton restores focus to itself after "closed"; reclaim it on idle.
+            GLib.idle_add(restore)
+
     def update_agent_button(self):
         backend = self.backend
         status = backend.status
         details = []
-        if self.local_only or backend.unavailable:
+        thinking = ""
+        model = ""
+        if self.local_only:
+            title = "Local"
+            details.append("Local actions only")
+        elif backend.unavailable:
             title = "Set up"
             details.append("Choose an agent")
         elif status.auth == "unauthenticated":
@@ -257,7 +282,7 @@ class Onboarding:
             choices = self.agent_choices()
             model = choices["models"].get(choices["model"], choices["model"]) if choices["model"] else ""
             thinking = choices["thought_levels"].get(choices["thought_level"], choices["thought_level"])
-            title = " · ".join(part for part in (model, thinking) if part) if model else backend.driver.name
+            title = model or backend.driver.name
             details.append(backend.driver.name)
             if model:
                 details.append(model)
@@ -266,13 +291,61 @@ class Onboarding:
             if choices["mode"]:
                 details.append("Mode: " + choices["modes"].get(choices["mode"], choices["mode"]))
         self.agent_label.set_label(title)
+        if model and thinking:
+            self.agent_thinking_label.set_label("· " + thinking)
+            self.agent_thinking_label.set_visible(True)
+        else:
+            self.agent_thinking_label.set_label("")
+            self.agent_thinking_label.set_visible(False)
         summary = " · ".join(details)
         self.agent_button.set_tooltip_text(f"{summary}\nAgent, model and thinking")
         self.agent_button.update_property([Gtk.AccessibleProperty.LABEL],
                                           [f"{summary}. Agent, model and thinking"])
 
-    def fill_agent_popover(self):
+    def _popover_focus_key(self):
+        if not self.window or not getattr(self, "popover_rows", None):
+            return None
+        focus = self.window.get_focus()
+        if focus is None:
+            return None
+        for key, widget in self.popover_rows.items():
+            if focus is widget or focus.is_ancestor(widget):
+                return key
+        return None
+
+    def _focus_popover_section(self, key, choices):
+        target = None
+        if key == "model" and "model" in self.popover_rows:
+            rows = self.popover_rows["model"]
+            current = choices.get("model") if choices else None
+            for row in rows:
+                if row.value == current:
+                    target = row
+                    break
+            if target is None:
+                target = rows.get_row_at_index(0)
+        elif key in ("thought_level", "mode", "agent") and key in self.popover_rows:
+            chips = self.popover_rows[key]
+            target = chips.buttons.get(chips.current) or next(iter(chips.buttons.values()), None)
+        elif key in self.popover_rows:
+            target = self.popover_rows[key]
+        if target is None or not target.get_sensitive():
+            return
+
+        def focus():
+            if self.agent_popover.get_visible() and target.get_mapped():
+                target.grab_focus()
+            return False
+
+        target.grab_focus()
+        GLib.idle_add(focus)
+
+    def fill_agent_popover(self, focus_key=None):
         popover = self.agent_popover
+        if focus_key is None and popover.get_visible():
+            focus_key = self._popover_focus_key()
+            if focus_key == "load":
+                focus_key = "model"
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, width_request=300)
         popover.set_child(box)
         self.popover_rows = {}
@@ -280,11 +353,14 @@ class Onboarding:
         def heading(text):
             box.append(Gtk.Label(label=text, xalign=0, css_classes=["caption-heading", "dim-label", "section"]))
 
-        heading("Agent")
-        current = "local" if self.local_only else self.backend.instance_id
-        box.append(self.choice_chips("agent", dict(AGENTS), current, self.pick_agent))
         backend = self.backend
         busy = self.busy or bool(backend.pending and not backend.warming)
+        heading("Agent")
+        current = "local" if self.local_only else self.backend.instance_id
+        agent_chips = self.choice_chips("agent", dict(AGENTS), current, self.pick_agent)
+        agent_chips.set_sensitive(not busy)
+        box.append(agent_chips)
+        choices = None
         if not self.local_only and not backend.unavailable:
             choices = self.agent_choices()
             if choices["models"]:
@@ -302,7 +378,8 @@ class Onboarding:
                     rows.append(row)
                 rows.connect("row-activated", lambda _, row: self.choose_setting("model", row.value))
                 self.popover_rows["model"] = rows
-                box.append(Gtk.ScrolledWindow(child=rows, propagate_natural_height=True, max_content_height=240,
+                box.append(Gtk.ScrolledWindow(child=rows, propagate_natural_height=True, max_content_height=170,
+                                              overlay_scrolling=len(choices["models"]) <= 5,
                                               hscrollbar_policy=Gtk.PolicyType.NEVER))
             for key, title in (("thought_level", "Thinking"), ("mode", "Mode")):
                 options = choices[PLURAL[key]]
@@ -329,6 +406,8 @@ class Onboarding:
         self.popover_rows["setup"] = setup
         footer.append(setup)
         box.append(footer)
+        if focus_key:
+            self._focus_popover_section(focus_key, choices)
 
     def choice_chips(self, key, options, current, choose):
         chips = Adw.WrapBox(child_spacing=4, line_spacing=4, css_classes=["choices"])
@@ -375,7 +454,7 @@ class Onboarding:
                 button.set_sensitive(True)
                 self.update_agent_button()
             elif self.agent_popover.get_visible():
-                self.fill_agent_popover()
+                self.fill_agent_popover(focus_key="model")
 
         def load(*_):
             if not self.backend.probe(loaded):
@@ -404,7 +483,7 @@ class Onboarding:
                 if kind == "error":
                     self.notice(detail or "The agent rejected this setting.")
                 if self.agent_popover.get_visible():
-                    self.fill_agent_popover()
+                    self.fill_agent_popover(focus_key=category)
             if self.busy or backend.pending:
                 self.notice("Wait for the agent to finish, then try again.")
                 return False
@@ -424,6 +503,11 @@ class Onboarding:
 
     # Sign-in links printed by the agent
 
+    def dismiss_auth_toast(self):
+        toast, self._auth_toast = self._auth_toast, None
+        if toast is not None:
+            toast.dismiss()
+
     def show_auth_link(self, url):
         self.auth_link = url
         if self.agent_dialog:
@@ -432,8 +516,11 @@ class Onboarding:
                 self._auth_row.set_subtitle("Open the link, or copy it into the browser you use for this account.")
                 self._auth_link_button.set_visible(True)
                 self._auth_copy_button.set_visible(True)
+            self.dismiss_auth_toast()
             toast = Adw.Toast(title="Sign-in link ready", button_label="Copy link", timeout=0)
             toast.connect("button-clicked", lambda *_: self.copy_link(url))
+            toast.connect("dismissed", lambda t: setattr(self, "_auth_toast", None) if self._auth_toast is t else None)
+            self._auth_toast = toast
             self.agent_dialog.add_toast(toast)
         else:
             self.offer_action("Finish signing in to the agent in your browser.", "Open sign-in link",
@@ -560,7 +647,9 @@ class Onboarding:
             self.agent_dialog.add_toast(Adw.Toast(title="Install started in Terminal. Choose Retry when finished."))
 
     def setup_closed(self, dialog):
-        self.agent_dialog = self._auth_row = None
+        self.dismiss_auth_toast()
+        self.agent_dialog = self._auth_row = self._auth_cancel_button = None
+        self._cwd_row = self._cwd_reset_button = None
         self.dialog_closed(dialog)
 
     def choose_agent(self, _, key):
@@ -578,6 +667,7 @@ class Onboarding:
         status = backend.status
 
         def completed(kind, detail):
+            self.dismiss_auth_toast()
             self.update_agent_button()
             update_auth_row()
             if kind == "error":
@@ -613,12 +703,19 @@ class Onboarding:
         cwd_row = Adw.ActionRow(title="Working folder", use_markup=False,
                                 subtitle=backend.selected_cwd or "Scratch space (default)")
         choose_dir = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER, sensitive=not backend.session)
-        choose_dir.connect("clicked", lambda *_: self.choose_working_dir(cwd_row))
+        reset_dir = Gtk.Button(label="Reset", valign=Gtk.Align.CENTER, css_classes=["flat"],
+                               visible=bool(backend.selected_cwd and not backend.session))
+
+        def reset_working_dir(*_):
+            backend.set_cwd(None)
+            cwd_row.set_subtitle("Scratch space (default)")
+            reset_dir.set_visible(False)
+
+        reset_dir.connect("clicked", reset_working_dir)
+        choose_dir.connect("clicked", lambda *_: self.choose_working_dir(cwd_row, reset_dir))
         cwd_row.add_suffix(choose_dir)
-        if backend.selected_cwd and not backend.session:
-            reset_dir = Gtk.Button(label="Reset", valign=Gtk.Align.CENTER, css_classes=["flat"])
-            reset_dir.connect("clicked", lambda *_: (backend.set_cwd(None), cwd_row.set_subtitle("Scratch space (default)")))
-            cwd_row.add_suffix(reset_dir)
+        cwd_row.add_suffix(reset_dir)
+        self._cwd_row, self._cwd_reset_button = cwd_row, reset_dir
         chat.add(cwd_row)
 
         # Account: the agent's CLI keeps every credential.
@@ -634,10 +731,18 @@ class Onboarding:
         auth_status_row.add_suffix(copy_btn)
         auth_status_row.add_suffix(link_btn)
         cancel_btn = Gtk.Button(label="Cancel", valign=Gtk.Align.CENTER, css_classes=["flat"])
-        cancel_btn.connect("clicked", lambda *_: (backend.cancel_auth(), update_auth_row()))
+
+        def cancel_auth(*_):
+            self.auth_link = None
+            self.dismiss_auth_toast()
+            backend.cancel_auth()
+            update_auth_row()
+
+        cancel_btn.connect("clicked", cancel_auth)
         auth_status_row.add_suffix(cancel_btn)
         account.add(auth_status_row)
         self._auth_row, self._auth_link_button, self._auth_copy_button = auth_status_row, link_btn, copy_btn
+        self._auth_cancel_button = cancel_btn
 
         def update_auth_row():
             signing_in = backend.pending == "authenticate"
@@ -647,6 +752,7 @@ class Onboarding:
 
         def auth(method):
             self.auth_link = None
+            self.dismiss_auth_toast()
             if not backend.authenticate(method, completed):
                 completed("error", "Sign-in unavailable. Retry when the agent is ready.")
             else:
@@ -749,8 +855,9 @@ class Onboarding:
         if self.agent_dialog:
             self.agent_dialog.close()
 
-    def choose_working_dir(self, row):
+    def choose_working_dir(self, row, reset_btn=None):
         dialog = Gtk.FileDialog(title="Choose working folder")
+
         def picked(dlg, result):
             try:
                 folder = dlg.select_folder_finish(result)
@@ -758,6 +865,8 @@ class Onboarding:
                 if path:
                     self.backend.set_cwd(path)
                     row.set_subtitle(self.backend.selected_cwd)
+                    if reset_btn is not None:
+                        reset_btn.set_visible(bool(self.backend.selected_cwd and not self.backend.session))
             except GLib.Error:
                 pass
         dialog.select_folder(self.window, None, picked)

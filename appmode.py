@@ -4,7 +4,10 @@ The launcher's own widgets move into this layout and back, so the conversation, 
 attachments and Hermes session are never copied between two windows.
 """
 import datetime
+import json
+import os
 from pathlib import Path
+import socket
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
@@ -65,6 +68,51 @@ def chat_detail(session, mixed):
 
 def header(title):
     return Gtk.Label(label=title, xalign=0, css_classes=["heading", "dim-label", "side-heading"])
+
+
+def clear_rows(listbox):
+    """Remove only rows from a Gtk.ListBox; remove_all() also unparents the placeholder."""
+    while row := listbox.get_row_at_index(0):
+        listbox.remove(row)
+
+
+def _niri_ipc(sock_path, payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        sock.connect(sock_path)
+        sock.sendall((json.dumps(payload) + "\n").encode())
+        chunks = []
+        while chunk := sock.recv(65536):
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        return json.loads(b"".join(chunks).decode().splitlines()[0])
+
+
+def recenter_niri(width, height):
+    """Center our own floating window on Niri without unmapping or dropping keyboard focus."""
+    sock_path = os.environ.get("NIRI_SOCKET")
+    if not sock_path:
+        return False
+    try:
+        windows = _niri_ipc(sock_path, "Windows").get("Ok", {}).get("Windows", [])
+        pid = os.getpid()
+        ours = next((w for w in windows if w.get("pid") == pid and w.get("is_floating")), None)
+        if not ours:
+            return False
+        logical = _niri_ipc(sock_path, "FocusedOutput").get("Ok", {}).get("FocusedOutput", {}).get("logical") or {}
+        out_w = int(logical.get("width") or 0)
+        out_h = int(logical.get("height") or 0)
+        if out_w <= 0 or out_h <= 0:
+            return False
+        x = max(16, (out_w - int(width)) // 2)
+        y = max(16, (out_h - 40 - int(height)) // 2)
+        _niri_ipc(sock_path, {"Action": {"MoveFloatingWindow": {
+            "id": ours["id"], "x": {"SetFixed": float(x)}, "y": {"SetFixed": float(y)},
+        }}})
+        return True
+    except (OSError, ValueError, KeyError, IndexError):
+        return False
 
 
 class AppMode:
@@ -146,8 +194,15 @@ class AppMode:
         self.app_layout.bind_property("collapsed", chats_button, "visible", GObject.BindingFlags.SYNC_CREATE)
         self.app_layout.bind_property("show-sidebar", chats_button, "active",
                                       GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
-        # The panel keeps the user's choice when the window narrows; the chat list folds away.
+        # Pin prevents uncollapsing from auto-opening an empty context panel, while collapsing folds it away.
         self.inner.set_pin_sidebar(True)
+        self.inner.connect("notify::collapsed", lambda split, _: split.get_collapsed() and split.set_show_sidebar(False))
+        # Keep collapsed overlay sidebars mutually exclusive so narrow windows never trap focus.
+        def sync_overlays(opened, other):
+            if opened.get_collapsed() and opened.get_show_sidebar() and other.get_collapsed() and other.get_show_sidebar():
+                other.set_show_sidebar(False)
+        self.app_layout.connect("notify::show-sidebar", lambda *_: sync_overlays(self.app_layout, self.inner))
+        self.inner.connect("notify::show-sidebar", lambda *_: sync_overlays(self.inner, self.app_layout))
         # Narrow or tiled windows fold the side panes over the conversation instead of squeezing it.
         # This also covers the first frames of expanding, before the window has its new size.
         for width, splits in ((1100, (self.inner,)), (820, (self.inner, self.app_layout))):
@@ -176,11 +231,16 @@ class AppMode:
         self.chat_search.grab_focus()
 
     def focus_editor(self):
-        if self.app_layout.get_collapsed() and self.app_layout.get_show_sidebar():
-            # A folding sidebar that still holds focus hands it to the next pane, and the
-            # conversation can't take focus while the sidebar covers it. Drop focus, then fold.
-            self.window.set_focus(None)
-            self.app_layout.set_show_sidebar(False)
+        folded = False
+        for split in (self.app_layout, self.inner):
+            if split.get_collapsed() and split.get_show_sidebar():
+                if not folded:
+                    # A folding overlay that still holds focus hands it to the next pane, and the
+                    # conversation can't take focus while an overlay covers it. Drop focus first.
+                    self.window.set_focus(None)
+                    folded = True
+                split.set_show_sidebar(False)
+        if folded:
             if not self.editor.grab_focus():
                 # The conversation accepts focus once the fold animation ends.
                 deadline = GLib.get_monotonic_time() + 1_000_000
@@ -193,26 +253,43 @@ class AppMode:
             return
         self.editor.grab_focus()
 
-    def set_app_mode(self, on):
+    def _settle_editor_focus(self):
+        """Re-assert editor focus after reparenting/layout ticks if GTK handed it to a button."""
+        def restore():
+            if (self.window and self.window.get_visible() and not self.modal
+                    and not self.window.get_visible_dialog()
+                    and not (self.agent_popover and self.agent_popover.get_visible())):
+                focus = self.window.get_focus()
+                if focus is None or not isinstance(focus, (Gtk.TextView, Gtk.Editable)):
+                    self.window.set_focus(self.editor)
+                    self.editor.grab_focus()
+            return False
+        GLib.idle_add(restore)
+        GLib.timeout_add(60, restore)
+
+    def set_app_mode(self, on, *, closing=False):
         if on == self.app_mode or self.window is None:
             return
         if on and self.pinned:
             # Unpin while the launcher still has focus, so the extension accepts the request.
             self.pin_icon.set_active(False)
+        was_visible = self.window.get_visible()
         self.app_mode = on
         if self.resize_animation:
             self.resize_animation.skip()
         self.window.set_content(None)
+        target_w, target_h = self.launcher_width, 120
         if on:
             self.root.set_size_request(-1, -1)
             self.clamp.set_child(self.root)
             self.root.add_css_class("app")
             self.window.set_content(self.app_layout)
-            width, height = self.app_size()
+            target_w, target_h = self.app_size()
             self.window.set_size_request(640, 480)
             self.window.set_resizable(True)
-            self.window.set_default_size(width, height)
-            self.inner.set_show_sidebar(self.get_setting("context-panel", True))
+            self.window.set_default_size(target_w, target_h)
+            has_context = bool(self.items or self.chat_items)
+            self.inner.set_show_sidebar(self.get_setting("context-panel", has_context))
             if self.get_window_setting("maximized", False):
                 self.window.maximize()
             self.history.set_max_content_height(self.room)
@@ -238,12 +315,29 @@ class AppMode:
         self.resize_thread()
         self.draw_chats()
         self.draw_context()
-        self.editor.grab_focus()
+        if was_visible and not closing and not self.window.is_fullscreen() and not self.window.is_maximized():
+            def center():
+                if self.window and self.window.get_visible() and self.app_mode == on:
+                    if not on and self.window.get_height() > self.compact_room:
+                        return False
+                    w = target_w if on else self.launcher_width
+                    h = target_h if on else max(120, self.window.get_height())
+                    recenter_niri(w, h)
+                return False
+            if on:
+                recenter_niri(target_w, target_h)
+            GLib.idle_add(center)
+            GLib.timeout_add(40, center)
+        if not closing:
+            self._refocus_until = GLib.get_monotonic_time() + 180_000
+            self.window.set_focus(self.editor)
+            self.editor.grab_focus()
+            self._settle_editor_focus()
 
     def closing(self, *_):
         # Closing the big window returns Hermes to the launcher; any running reply carries on.
         if self.app_mode:
-            self.set_app_mode(False)
+            self.set_app_mode(False, closing=True)
         return False
 
     def get_window_setting(self, name, default):
@@ -279,7 +373,7 @@ class AppMode:
         if not self.app_mode:
             return
         if self.sessions is None:
-            clear(self.chat_list)
+            clear_rows(self.chat_list)
             self._chat_row_ids = ()
             self.chats_status.set_label("Loading conversations…")
             return
@@ -322,7 +416,7 @@ class AppMode:
             return
         vadj = self.chat_scroll.get_vadjustment() if hasattr(self, "chat_scroll") else None
         saved_scroll = vadj.get_value() if vadj else 0
-        clear(self.chat_list)
+        clear_rows(self.chat_list)
         self._chat_row_ids = target_ids
         for session in visible:
             title = session.get("title") or "Untitled chat"
