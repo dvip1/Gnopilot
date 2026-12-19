@@ -11,6 +11,8 @@ class Driver:
     name: str
     command: tuple[str, ...]
     login: tuple[str, ...] = ()
+    install: tuple[str, ...] = ()
+    install_hint: str = ""
     timeout: int = 60
 
     def resolve(self):
@@ -22,10 +24,17 @@ class Driver:
 
 
 DRIVERS = {
-    "hermes": Driver("hermes", "Hermes", ("hermes", "acp"), ("--setup",)),
-    "agy": Driver("agy", "Antigravity", ("agy", "acp"), ("--login",)),
+    "hermes": Driver("hermes", "Hermes", ("hermes", "acp"), ("--setup",),
+                     install_hint="Install the Hermes CLI using its official instructions, then verify `hermes acp --check`."),
+    "agy": Driver("agy", "Antigravity", ("agy", "acp"), ("--login",),
+                  install_hint="Install the Antigravity CLI using its official instructions, then retry."),
     "fake": Driver("fake", "Test agent", (), timeout=5),  # explicit test command required
 }
+
+
+def driver_name(instance_id):
+    driver = DRIVERS.get(instance_id)
+    return driver.name if driver else str(instance_id)
 
 
 def environment():

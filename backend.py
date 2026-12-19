@@ -1,79 +1,127 @@
-"""Hermes ACP stdio client. Reuses a warm process across sessions; state lives on the GTK thread."""
+"""ACP stdio transport. Mutable session and RPC state lives on the GTK thread."""
 from collections import deque
 import json
 import os
 from pathlib import Path
 import queue
-import shutil
 import signal
 import subprocess
 import threading
 
 from gi.repository import GLib
 
+from agents import DRIVERS, Status, environment, mapping, records
+from doctor import VERSION
+
+
+# Bound both byte count and message count. An outgoing prompt can contain eight
+# 4 MiB images encoded as base64. Incoming replies should be streamed in chunks.
+MAX_LINE = 8 << 20
+MAX_BUFFER = 16 << 20
+MAX_MESSAGES = 2048
+MAX_OUTGOING = 64
+
 
 class Hermes:
-    def __init__(self, event, command=None):
+    def __init__(self, event, command=None, *, driver="hermes", instance_id=None, terminal=False):
         self.event = event
         self.command = command
-        self.hermes = shutil.which("hermes") or str(Path.home() / ".local/bin/hermes")
-        self.unavailable = not (command or os.access(self.hermes, os.X_OK))
-        self.process = self.session = self.pending = self.loading = self.outgoing = None
-        self.listing = self.warming = self.queued = self.initialized = self.used = False
-        self.model = ""
-        self._started_command = None
-        self._after_warm = None
-        self._list_callback = None
-        self.serial = 0
-        self.turn_complete = False
+        self.driver = DRIVERS[driver] if isinstance(driver, str) else driver
+        self.instance_id = instance_id or self.driver.id
+        self.terminal = terminal
+        self.status = Status(installed=bool(command or self.driver.resolve()))
+        self.unavailable = not self.status.installed
+        self.process = self.session = self.loading = self.outgoing = None
+        self.pending = self._list_callback = self._control = None
+        self.warming = self.queued = self.initialized = self.used = False
+        self.turn_complete = self.outcome_unknown = self.stopping = False
+        self._started_command = self._cancel_timer = None
+        self.serial = self.turn_id = 0
+        self._requests = {}
         self.permissions = {}
-        self.stopping = False
+        self._scratch = str(Path(GLib.get_user_data_dir()) / "hermes-launcher" / "scratch")
+        self.selected_cwd = None
+        self.cwd = self._scratch
+        self.list_truncated = False
+        self.mcp_servers = []
+        self.title = ""
+        self._early_updates = []
+
+    def set_cwd(self, path=None):
+        """Choose a working directory for new chats, or None to use scratch space."""
+        self.selected_cwd = str(Path(path).resolve()) if path else None
+        if not self.session and not self.loading:
+            self.cwd = self.selected_cwd or self._scratch
+
+    @property
+    def model(self):
+        return self.status.model
+
+    def _command(self):
+        return tuple(self.command or self.driver.resolve())
 
     def start(self):
-        env = os.environ.copy()
-        for key in ("HERMES_YOLO", "G_APPLICATION_ID", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN"):
-            env.pop(key, None)
+        command = self._command()
+        prev_auth = self.status.auth
         self.unavailable = True
-        self.initialized = False
-        self._started_command = self.command
+        self.status = Status()
+        if prev_auth == "unauthenticated":
+            self.status.auth = "unauthenticated"
+        if not command:
+            raise FileNotFoundError(self.driver.name)
+        Path(self._scratch).mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._started_command = command
         self.process = subprocess.Popen(
-            self.command or [self.hermes, "acp"], cwd=Path.home(), env=env, stdin=subprocess.PIPE,
+            command, cwd=self._scratch, env=environment(), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True
         )
         self.unavailable = False
-        outgoing = self.outgoing = queue.SimpleQueue()
+        self.status.installed = True
+        outgoing = self.outgoing = queue.Queue(MAX_OUTGOING)
         proc = self.process
         incoming = deque()
         lock = threading.Lock()
-        scheduled = [False]
+        scheduled = False
+        buffered = 0
 
-        def enqueue(item):
+        def enqueue(line):
+            nonlocal scheduled, buffered
             with lock:
-                incoming.append(item)
-                if not scheduled[0]:
-                    scheduled[0] = True
+                if proc is not self.process:
+                    return False
+                if len(incoming) >= MAX_MESSAGES or buffered + len(line) > MAX_BUFFER:
+                    line = b""  # terminal marker, never silently discard an update
+                incoming.append(line)
+                buffered += len(line)
+                if not scheduled:
+                    scheduled = True
                     GLib.idle_add(drain)
+                return bool(line)
 
         def drain():
-            count = 0
-            while count < 256:
+            nonlocal scheduled, buffered
+            for _ in range(256):
                 with lock:
-                    if not incoming:
-                        scheduled[0] = False
+                    if not incoming or proc is not self.process:
+                        scheduled = False
                         return False
-                    item = incoming.popleft()
-                if proc is not self.process:
-                    with lock:
-                        incoming.clear()
-                        scheduled[0] = False
-                    return False
-                if item is None:
+                    line = incoming.popleft()
+                    buffered -= len(line)
+                if not line:
                     self.disconnected(proc)
-                    with lock:
-                        scheduled[0] = False
                     return False
-                self.receive(proc, item)
-                count += 1
+                try:
+                    msg = json.loads(line)
+                    if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0"
+                            or type(msg.get("id")) not in (str, int, type(None))
+                            or sum(k in msg for k in ("method", "result", "error")) != 1
+                            or ("method" in msg and not isinstance(msg["method"], str))
+                            or ("method" not in msg and not isinstance(msg.get("id"), int))):
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    self.disconnected(proc, "Invalid agent response.")
+                    return False
+                self.receive(proc, msg)
             return True
 
         def write():
@@ -83,327 +131,404 @@ class Hermes:
                         proc.stdin.write(data)
                         proc.stdin.flush()
             except OSError:
-                enqueue(None)
+                enqueue(b"")
 
         def read():
             try:
                 with proc.stdout:
-                    for line in proc.stdout:
-                        try:
-                            msg = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(msg, dict):
-                            enqueue(msg)
+                    while line := proc.stdout.readline(MAX_LINE + 1):
+                        if len(line) > MAX_LINE or not line.endswith(b"\n") or not enqueue(line):
+                            break
+            except OSError:
+                pass
             finally:
-                enqueue(None)
+                enqueue(b"")
                 proc.wait()
 
         for target in (write, read):
             threading.Thread(target=target, daemon=True).start()
-        self.request("initialize", protocolVersion=1, clientCapabilities={},
-                     clientInfo={"name": "hermes-launcher", "version": "1"})
+        caps = {"auth": {"terminal": True}} if self.terminal else {}
+        self.request("initialize", protocolVersion=1, clientCapabilities=caps,
+                     clientInfo={"name": "hermes-launcher", "version": VERSION})
 
     def send(self, **message):
-        self.outgoing.put((json.dumps(dict(jsonrpc="2.0", **message)) + "\n").encode())
+        data = (json.dumps(dict(jsonrpc="2.0", **message)) + "\n").encode()
+        try:
+            self.outgoing.put_nowait(data)
+        except queue.Full:
+            self.disconnected(self.process, "Agent output queue full.")
 
     def request(self, method, **params):
         self.serial += 1
-        self.pending = method
+        if method != "session/list":
+            self.pending = method
+        timer = None
+        if method not in ("session/prompt", "authenticate"):
+            timer = GLib.timeout_add_seconds(self.driver.timeout, self.timeout, self.serial)
+        self._requests[self.serial] = (method, timer)
         self.send(id=self.serial, method=method, params=params)
-        if method != "session/prompt":
-            GLib.timeout_add_seconds(60, self.timeout, self.serial)
 
     def timeout(self, serial):
-        if self.pending and serial == self.serial:
-            self.fail("Stopped. Session closed." if self.stopping else "Hermes timed out. Try again.")
+        # IDs increase across restarts and close() drops the old generation.
+        entry = self._requests.pop(serial, None)
+        if entry:
+            if entry[0] == "session/list":
+                self._listed("error", "Listing conversations timed out.")
+            else:
+                self.fail("Agent timed out. Try again.")
 
-    def warm(self):
-        """Start Hermes and pre-create an unused session in the background."""
-        if self.unavailable and not self.command:
-            return
-        if self.process is not None and self.command != self._started_command:
-            self.close()
-        if self.session or self.pending or self.warming or self.stopping:
-            return
-        self.listing = False
-        self.loading = None
-        self.queued = False
-        self.warming = True
-        self.used = False
-        self._after_warm = None
-        if self.process is not None and self.initialized:
-            self.request("session/new", cwd=str(Path.home()), mcpServers=[])
-            return
-        try:
-            self.start()
-        except OSError:
-            self.warming = False
-            self.unavailable = True
-
-    def is_unused_warm(self):
-        return (self.process is not None and not self.used and not self.queued
-                and (self.warming or (self.session is not None and not self.pending)))
-
-    def new_session(self):
-        """Prepare a fresh conversation, reusing the warm Hermes process when idle."""
-        if (self.process is None or not self.initialized or self.stopping
-                or self.command != self._started_command
-                or (self.pending and not self.warming)):
-            self.close()
-            return
-        if self.warming:
-            self._after_warm = None
-            return
-        if self.session and not self.used:
-            return
-        self.session = None
-        self.permissions.clear()
-        self.turn_complete = False
-        self.queued = False
-        self.used = False
-        self.warm()
-
-    def list_sessions(self, callback):
-        """List recent sessions on an already-warm, idle process."""
-        if (self.process is None or not self.initialized or self.pending
-                or self.stopping or self.command != self._started_command):
-            return False
-        self._list_callback = callback
-        self.listing = True
-        self.rows = []
-        self.request("session/list")
-        return True
-
-    def browse(self, session=None, cwd=None):
-        target_cwd = cwd or str(Path.home())
-        if (session is not None and self.process is not None and not self.stopping
-                and self.command == self._started_command):
-            if self.initialized and not self.pending:
-                self.session = None
-                self.loading = session
-                self.cwd = target_cwd
-                self.listing = False
-                self.warming = False
-                self.queued = False
-                self.used = True
-                self.request("session/load", sessionId=self.loading, cwd=self.cwd, mcpServers=[])
-                return
-            if self.warming and self.pending == "initialize":
-                self.warming = False
-                self.loading = session
-                self.cwd = target_cwd
-                self.listing = False
-                self.used = True
-                return
-            if self.warming and self.pending == "session/new":
-                self._after_warm = ("load", session, target_cwd)
-                self.used = True
-                return
-        self.close()
-        self.loading = session
-        self.cwd = target_cwd
-        self.listing = session is None
-        self.used = session is not None
-        self.rows = []
-        try:
-            self.start()
-        except OSError:
-            self.fail("Could not start Hermes.")
-
-    def submit(self, text, attachments=()):
-        if self.process is not None and self.command != self._started_command:
-            self.close()
-        if self.pending and not self.warming and not (self.listing and self._list_callback):
-            return
-        self.attachments = list(attachments)
-        self.text = text
-        self.used = True
-        self._after_warm = None
-        if self.warming:
-            self.warming = False
-            self.queued = True
-            return
-        if self.listing and self._list_callback:
-            self.queued = True
-            return
-        self.listing = False
-        self.loading = None
-        if self.session:
-            self.prompt()
-        elif self.process is not None and self.initialized:
-            self.queued = True
-            self.request("session/new", cwd=str(Path.home()), mcpServers=[])
-        else:
-            self.queued = True
+    def _connect(self):
+        if self.process is None:
             try:
                 self.start()
             except OSError:
+                self.fail(f"Cannot start {self.driver.name}. Check agent setup.")
+        elif self.initialized:
+            self._dispatch()
+
+    def warm(self):
+        """Initialize only. Neither probes nor New Chat create agent sessions."""
+        if self.process is not None and self._command() != self._started_command:
+            self.close()
+        if not self.process:
+            self.warming = True
+            self._connect()
+
+    def is_unused_warm(self):
+        return bool(self.process and not self.used and not self.queued and not self._list_callback
+                    and (self.warming or (self.initialized and not self.pending)))
+
+    def new_session(self):
+        if self.process and (self._command() != self._started_command
+                             or self.pending and not self.warming):
+            self.close()
+        self.session = None
+        self.cwd = self.selected_cwd or self._scratch
+        self.title = ""
+        self._early_updates.clear()
+        self.status.clear_session()
+        self.permissions.clear()
+        self.turn_complete = self.queued = self.used = self.outcome_unknown = False
+
+    def list_sessions(self, callback):
+        """Metadata requests never replace an in-flight turn or its watchdog."""
+        if self._list_callback:
+            return False
+        self._list_callback = callback
+        self.rows = []
+        self._cursors = set()
+        if self.initialized:
+            self._list()
+        elif self.process is None:
+            self.warm()
+        return True
+
+    def _list(self):
+        if self.status.can_list:
+            self.request("session/list")
+        else:
+            self._listed("error", "This agent does not list conversations.")
+
+    def _listed(self, kind, data):
+        cb, self._list_callback = self._list_callback, None
+        if cb:
+            cb(kind, data)
+
+    def browse(self, session=None, cwd=None):
+        if session is None:
+            return self.list_sessions(self.event)
+        self.new_session()
+        self.loading = session
+        self.warming = False
+        self.cwd = str(cwd or self._scratch)
+        self.used = True
+        self._connect()
+
+    def submit(self, text, attachments=()):
+        if self.process and self._command() != self._started_command:
+            self.close()
+        if self._control:
+            self.event("error", "Wait for agent setup to finish before sending.")
+            return
+        if self.pending and not self.warming:
+            return
+        self.warming = False
+        self.turn_id += 1
+        self.turn_complete = self.outcome_unknown = False
+        self.attachments = list(attachments)
+        self.text = text
+        self.used = self.queued = True
+        self._connect()
+
+    def _dispatch(self):
+        self.warming = False
+        if self.loading:
+            if self.status.can_load:
+                method = "session/load"
+            elif self.status.can_resume:
+                method = "session/resume"
+            else:
+                self.loading = None
+                self.event("error", "Earlier messages unavailable. Start a new chat.")
+                return
+            self.request(method, sessionId=self.loading, cwd=self.cwd, mcpServers=self.mcp_servers)
+        elif self.queued:
+            if not self.status.image and any(b.get("type") == "image" for b in self.attachments):
                 self.queued = False
-                self.fail("Cannot start Hermes. Check hermes acp --check in Terminal.")
+                self.event("error", "This agent does not support images.")
+            elif self.session:
+                self.prompt()
+            else:
+                self.request("session/new", cwd=self.cwd, mcpServers=self.mcp_servers)
+        else:
+            self.event("ready", "")
 
     def prompt(self):
-        self.turn_complete = False
+        self.queued = False
         self.request("session/prompt", sessionId=self.session,
                      prompt=[{"type": "text", "text": self.text}, *self.attachments])
+
+    def authenticate(self, method_id, callback):
+        available = any(m["id"] == method_id and m.get("type", "agent") == "agent"
+                        for m in self.status.auth_methods)
+        if not available or self.pending or not self.initialized:
+            return False
+        self._control = callback
+        self.request("authenticate", methodId=method_id)
+        return True
+
+    def cancel_auth(self):
+        if self.pending != "authenticate":
+            return False
+        self.close("Sign-in cancelled.")
+        return True
+
+    def set_model(self, model_id, callback):
+        if (self.pending or not self.session or model_id not in self.status.models
+                or model_id == "Default"):
+            return False
+        self._control = callback
+        self._selected = model_id
+        if self.status.model_config:
+            self.request("session/set_config_option", sessionId=self.session,
+                         configId=self.status.model_config, value=model_id)
+        else:
+            self.request("session/set_model", sessionId=self.session, modelId=model_id)
+        return True
+
+    def _metadata(self, update):
+        if update.get("sessionUpdate") == "session_info_update":
+            if isinstance(update.get("title"), str):
+                self.title = update["title"]
+        else:
+            self.status.configure(update)
+
+    def _incoming(self, method, ident, params):
+        session = params.get("sessionId")
+        active = self.pending == "session/prompt" and not self.stopping and session == self.session
+        replay = self.pending == "session/load" and session == self.loading
+        if method == "session/update":
+            update = mapping(params.get("update"))
+            kind = update.get("sessionUpdate")
+            if session and kind in ("config_option_update", "available_commands_update",
+                                     "session_info_update"):
+                if session in (self.session, self.loading):
+                    self._metadata(update)
+                elif self.pending == "session/new" and len(self._early_updates) < 8:
+                    # Some agents advertise commands before returning the native ID.
+                    self._early_updates.append((session, update))
+            if kind in ("user_message_chunk", "agent_message_chunk"):
+                text = mapping(update.get("content")).get("text")
+                text = text if isinstance(text, str) else ""
+                if replay:
+                    self.event("replay", (kind, text))
+                elif active and kind == "agent_message_chunk":
+                    self.event("text", text)
+            elif active and kind in ("tool_call", "tool_call_update"):
+                self.event("tool", update)
+        elif method == "session/request_permission" and ident is not None:
+            options = {o["kind"]: o["optionId"] for o in records(params.get("options"))
+                       if isinstance(o.get("kind"), str) and isinstance(o.get("optionId"), str)}
+            key = (self.turn_id, ident)
+            if active and "allow_once" in options and isinstance(params.get("toolCall"), dict):
+                self.permissions[key] = options
+                self.event("approval", (key, params["toolCall"]))
+            else:
+                self.send(id=ident, result={"outcome": {"outcome": "cancelled"}})
+        elif ident is not None:
+            self.send(id=ident, error={"code": -32601, "message": "Unsupported method"})
 
     def receive(self, proc, msg):
         if proc is not self.process:
             return
-        method, ident = msg.get("method"), msg.get("id")
-        if method:
-            params = msg.get("params") or {}
-            active = (self.pending == "session/prompt" and not self.stopping
-                      and params.get("sessionId") == self.session)
-            if (method == "session/update" and self.pending == "session/load"
-                    and params.get("sessionId") == self.loading):
-                item = params.get("update") or {}
-                if item.get("sessionUpdate") in ("user_message_chunk", "agent_message_chunk"):
-                    content = item.get("content")
-                    text = content.get("text", "") if isinstance(content, dict) else ""
-                    self.event("replay", (item["sessionUpdate"], text))
-            elif method == "session/update" and active:
-                update = params.get("update") or {}
-                kind = update.get("sessionUpdate")
-                if kind == "agent_message_chunk":
-                    content = update.get("content")
-                    text = content.get("text", "") if isinstance(content, dict) else ""
-                    self.event("text", text)
-                elif kind in ("tool_call", "tool_call_update"):
-                    self.event("tool", update)
-            elif method == "session/request_permission" and ident is not None:
-                options = {o["kind"]: o["optionId"] for o in params.get("options", [])
-                           if isinstance(o, dict) and "kind" in o and "optionId" in o}
-                if active and "allow_once" in options and isinstance(params.get("toolCall"), dict):
-                    self.permissions[ident] = options
-                    self.event("approval", (ident, params["toolCall"]))
-                else:
-                    self.send(id=ident, result={"outcome": {"outcome": "cancelled"}})
-            elif ident is not None:
-                self.send(id=ident, error={"code": -32601, "message": "Unsupported method"})
+        ident = msg.get("id")
+        if "method" in msg:
+            self._incoming(msg["method"], ident, mapping(msg.get("params")))
             return
-        if ident != self.serial or not self.pending:
+        entry = self._requests.pop(ident, None)
+        if not entry:
             return
+        method, timer = entry
+        if timer:
+            GLib.source_remove(timer)
         if "error" in msg:
-            err = msg["error"]
-            detail = err.get("message", "Hermes error.") if isinstance(err, dict) else str(err)
-            self.fail("Stopped." if self.stopping else detail)
+            err = mapping(msg["error"])
+            detail = str(err.get("message") or "Agent error.")
+            if err.get("code") == -32000:
+                self.status.auth = "unauthenticated"
+                detail = "Sign in to continue."
+            if method == "session/list":
+                self._listed("error", detail)
+            else:
+                self.fail("Stopped." if self.stopping else detail)
             return
-        result = msg.get("result") or {}
-        if self.pending == "initialize":
+        if not isinstance(msg.get("result"), dict):
+            self.disconnected(proc, "Invalid agent response.")
+            return
+        result = msg["result"]
+        if method == "session/list":
+            self.rows.extend(row for row in records(result.get("sessions"))
+                             if isinstance(row.get("sessionId"), str))
+            cursor = result.get("nextCursor")
+            if (isinstance(cursor, str) and cursor and cursor not in self._cursors
+                    and len(self.rows) < 500 and len(self._cursors) < 100):
+                self._cursors.add(cursor)
+                self.request("session/list", cursor=cursor)
+            else:
+                self.list_truncated = bool(
+                    (isinstance(cursor, str) and cursor) or len(self.rows) > 500
+                )
+                self._listed("sessions", self.rows[:500])
+            return
+        if method == "session/prompt" and not isinstance(result.get("stopReason"), str):
+            self.disconnected(proc, "Missing stop reason.")
+            return
+        self.pending = None
+        if method == "initialize":
+            if result.get("protocolVersion") != 1:
+                self.fail("Unsupported ACP protocol.")
+                return
             self.initialized = True
-            if self.listing:
-                self.request("session/list")
-            elif self.loading:
-                self.request("session/load", sessionId=self.loading, cwd=self.cwd, mcpServers=[])
+            self.status.initialize(result)
+            if self._list_callback:
+                self._list()
+            if proc is self.process and not self.pending:
+                self._dispatch()
+        elif method in ("session/load", "session/resume", "session/new"):
+            session = self.loading or result.get("sessionId")
+            if not isinstance(session, str) or not session:
+                self.fail("Invalid agent session.")
+                return
+            self.session, self.loading = session, None
+            self.status.auth = "authenticated"
+            self.status.configure(result)
+            if method == "session/new":
+                for target, update in self._early_updates:
+                    if target == session:
+                        self._metadata(update)
+                self._early_updates.clear()
+                self.event("ready", self.model)
+                if self.queued and self.process is proc:
+                    self.prompt()
             else:
-                self.request("session/new", cwd=str(Path.home()), mcpServers=[])
-        elif self.pending == "session/list":
-            self.rows.extend(result.get("sessions", []))
-            if result.get("nextCursor") and len(self.rows) < 500:
-                self.request("session/list", cursor=result["nextCursor"])
-            elif self._list_callback:
-                cb, self._list_callback = self._list_callback, None
-                self.listing = False
-                self.pending = None
-                cb("sessions", self.rows)
-                if self.queued:
-                    if self.session:
-                        self.queued = False
-                        self.prompt()
-                    else:
-                        self.request("session/new", cwd=str(Path.home()), mcpServers=[])
-            else:
-                self.close()
-                self.event("sessions", self.rows)
-        elif self.pending == "session/load":
-            self.session = self.loading
-            self.pending = self.loading = None
-            self.event("done", "")
-        elif self.pending == "session/new":
-            model = (result.get("models") or {}).get("currentModelId", "")
-            self.session = result["sessionId"]
-            self.model = model
-            self.pending = None
-            was_warming = self.warming
-            self.warming = False
-            if self._after_warm:
-                action, self._after_warm = self._after_warm, None
-                if action[0] == "load":
-                    self.session = None
-                    self.loading, self.cwd = action[1], action[2]
-                    self.request("session/load", sessionId=self.loading, cwd=self.cwd, mcpServers=[])
-                    return
-            if self.queued:
-                self.queued = False
-                self.event("ready", model)
-                self.prompt()
-            elif was_warming:
-                self.event("ready", model)
-            else:
-                self.event("ready", model)
-                self.prompt()
-        else:
-            self.pending = None
+                if method == "session/resume":
+                    self.event("resumed", session)
+                self.event("done", "")
+        elif method == "session/prompt":
             self.permissions.clear()
             stopped = self.stopping or result.get("stopReason") == "cancelled"
             self.turn_complete = not stopped and result.get("stopReason") == "end_turn"
-            self.stopping = False
+            self._stop_watchdog()
             self.event("done", "Stopped." if stopped else "")
+        elif self._control:
+            cb, self._control = self._control, None
+            if method == "authenticate":
+                self.status.auth = "authenticated"
+            else:
+                self.status.model = self._selected
+                self.status.configure(result)
+            cb("done", "")
 
-    def decide(self, ident, allow):
-        options = self.permissions.pop(ident, None)
-        if options is None:
+    def decide(self, key, allow):
+        options = self.permissions.pop(key, None)
+        if options is None or key[0] != self.turn_id:
             return
         option = options.get("allow_once" if allow else "reject_once")
         outcome = ({"outcome": "selected", "optionId": option} if option is not None
                    else {"outcome": "cancelled"})
-        self.send(id=ident, result={"outcome": outcome})
+        self.send(id=key[1], result={"outcome": outcome})
+
+    def _stop_watchdog(self):
+        self.stopping = False
+        if self._cancel_timer:
+            GLib.source_remove(self._cancel_timer)
+            self._cancel_timer = None
+
+    def _cancel_timeout(self, proc, turn):
+        if self.process is proc and self.turn_id == turn and self.stopping:
+            self._cancel_timer = None
+            self.disconnected(proc)
 
     def cancel(self):
         if not self.pending or self.stopping:
             return
-        if not self.session:
+        if self.pending != "session/prompt":
             self.fail("Stopped.")
             return
         self.stopping = True
-        for ident in list(self.permissions):
-            self.decide(ident, False)
+        self._cancel_timer = GLib.timeout_add_seconds(5, self._cancel_timeout, self.process, self.turn_id)
+        for _, ident in list(self.permissions):
+            self.send(id=ident, result={"outcome": {"outcome": "cancelled"}})
+            if not self.process:
+                return
+        self.permissions.clear()
         self.send(method="session/cancel", params={"sessionId": self.session})
-        GLib.timeout_add_seconds(5, self.timeout, self.serial)
 
-    def disconnected(self, proc):
+    def disconnected(self, proc, message="Agent disconnected."):
         if proc is not self.process:
             return
         self.unavailable = True
-        if self.is_unused_warm():
-            self.close()
-            return
-        if not self.pending:
-            self.close()
-            self.event("offline", "Hermes disconnected. Your next message starts a new session.")
+        if self.pending == "session/prompt":
+            self.outcome_unknown = True
+            self.fail("Outcome unknown. Check for completed actions before trying again.")
+        elif self.pending or self._list_callback:
+            self.fail(message)
         else:
-            self.fail("Hermes disconnected. Check hermes acp --check and hermes model.")
+            used = self.used
+            self.close()
+            if used:
+                self.event("offline", "Agent disconnected. Your next message starts a new session.")
 
     def fail(self, message):
-        silent = self.warming and not self.queued and self._after_warm is None
-        cb, queued = self._list_callback, self.queued
-        self.close()
-        if cb:
-            cb("error", message)
-        if not silent and (not cb or queued):
+        silent = self._control or (not self.used and (self.warming or self._list_callback))
+        self.close(message)
+        if not silent:
             self.event("error", message)
 
-    def close(self):
+    def close(self, message="Agent closed."):
         proc, self.process = self.process, None
         self.pending = self.session = self.loading = None
-        self.listing = self.warming = self.queued = self.initialized = self.used = False
-        self._after_warm = self._list_callback = None
+        self.warming = self.queued = self.initialized = self.used = False
+        for _, timer in self._requests.values():
+            if timer:
+                GLib.source_remove(timer)
+        self._requests.clear()
+        self.outgoing, outgoing = None, self.outgoing
+        self.attachments = []
+        self.text = ""
         self.permissions.clear()
-        self.stopping = False
+        self._stop_watchdog()
+        self.title = ""
+        self._early_updates.clear()
+        self.status.clear_session()
+        callbacks = self._list_callback, self._control
+        self._list_callback = self._control = None
         if proc:
-            if self.outgoing is not None:
-                self.outgoing.put(None)
+            if outgoing is not None:
+                try:
+                    outgoing.put_nowait(None)
+                except queue.Full:
+                    pass
             def signal_group(sig):
                 try:
                     if proc.pid > 0:
@@ -426,3 +551,6 @@ class Hermes:
                     proc.wait()
 
             threading.Thread(target=reap, daemon=True).start()
+        for cb in callbacks:
+            if cb:
+                cb("error", message)

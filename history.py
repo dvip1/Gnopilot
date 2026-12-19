@@ -26,13 +26,15 @@ class History:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path.touch(mode=0o600, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=0.1)
-        if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, 1):
             db.close()
             raise sqlite3.DatabaseError("Incompatible history schema")
-        db.execute("""CREATE TABLE IF NOT EXISTS chats (
-            instance TEXT, sessionId TEXT, title TEXT, cwd TEXT, updatedAt TEXT,
-            PRIMARY KEY(instance,sessionId))""")
-        db.execute("PRAGMA user_version=1")
+        if version == 0:
+            db.execute("""CREATE TABLE IF NOT EXISTS chats (
+                instance TEXT, sessionId TEXT, title TEXT, cwd TEXT, updatedAt TEXT,
+                PRIMARY KEY(instance,sessionId))""")
+            db.execute("PRAGMA user_version=1")
         db.row_factory = sqlite3.Row
         return db
 

@@ -148,6 +148,8 @@ class Pip(Gtk.Overlay):
         self.update_property([Gtk.AccessibleProperty.LABEL], [LABELS[state]])
         self.set_tooltip_text(LABELS[state])
         self.perk_timer = None
+        # Pip is replaced on every state change; never leave a timer behind on a dead widget.
+        self.connect("unmap", lambda *_: self.settle())
         self.wing = layer("wing", "wing", size)
         pebble = Gtk.Overlay(child=self.wing, css_classes=["pebble"])
         body = "caught" if state == "caught-img" else state
@@ -168,9 +170,15 @@ class Pip(Gtk.Overlay):
         if self.perk_timer:
             GLib.source_remove(self.perk_timer)
         self.add_css_class("perk")
-        self.perk_timer = GLib.timeout_add(650, self.settle)
+        self.perk_timer = GLib.timeout_add(650, self.settled)
+
+    def settled(self):
+        self.perk_timer = None
+        return self.settle()
 
     def settle(self):
+        if self.perk_timer:
+            GLib.source_remove(self.perk_timer)
         self.perk_timer = None
         self.remove_css_class("perk")
         return False

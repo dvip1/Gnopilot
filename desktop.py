@@ -2,6 +2,8 @@
 from array import array
 import base64
 import mimetypes
+import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -12,12 +14,38 @@ import uuid
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from actions import attachment, transcribe
-from interactive import skill_file
-from shortcuts import LOCAL, CAPTURES, SCHEMA, KEY, capture_path, capture_label
+from answers import CopyButton, export_file
+from doctor import VERSION
+from shortcuts import LOCAL, CAPTURES, configured
 
 BRIDGE = 'io.github.HermesLauncher.Bridge'
 OBJECT = '/io/github/HermesLauncher/Bridge'
 PORTAL = 'org.freedesktop.portal.Desktop'
+
+
+# Advisory check for older Shell extensions which return only the WM class.
+BLOCKED_TARGET = re.compile(
+    r'terminal|ptyxis|console|kgx|konsole|kitty|alacritty|wezterm|ghostty|xterm|tilix|'
+    r'terminator|urxvt|foot|warp|tabby|password|keepass|bitwarden|vaultwarden|enpass|authy|world\.secrets',
+    re.I)
+
+
+def attachment_path(block):
+    if block['type'] == 'resource_link':
+        path = Gio.File.new_for_uri(block['uri']).get_path()
+    elif block.get('text', '').startswith(('Attached folder path: ', 'Attached file path: ')):
+        path = block['text'].partition(': ')[2]
+    else:
+        path = getattr(block, 'path', None)
+    return Path(path) if path else None
+
+
+def clipboard_formats(clip):
+    formats = clip.get_formats()
+    types = formats.get_mime_types()
+    has_text = formats.contain_gtype(str) or any(t.startswith('text/plain') for t in types)
+    has_image = formats.contain_gtype(Gdk.Texture) or any(t.startswith('image/') for t in types)
+    return has_text, has_image
 
 
 class ImageBlock(dict):
@@ -81,10 +109,7 @@ def image_preview(icon, box, block):
 
 
 def file_preview(box, block):
-    if block['type'] == 'resource_link':
-        path = Path(Gio.File.new_for_uri(block['uri']).get_path())
-    else:
-        path = Path(block['text'].partition(': ')[2])
+    path = attachment_path(block)
     box.append(preview_text(str(path), 'caption'))
     try:
         if path.is_dir():
@@ -134,6 +159,7 @@ class Desktop:
         self._modals = set()
         self.pinned = self.recording = False
         self.capture = None
+        self.mic_timer = self.record_timer = None
         self.preferences_path = Path(GLib.get_user_config_dir()) / 'hermes-launcher/settings.ini'
         self.config = GLib.KeyFile()
         if self.preferences_path.exists():
@@ -168,53 +194,122 @@ class Desktop:
             else Adw.ColorScheme.DEFAULT)
 
     def preferences(self):
-        prefs = Adw.PreferencesWindow(title='Hermes Launcher', transient_for=self.window,
-                                      modal=True, default_width=500, default_height=520)
+        prefs = Adw.PreferencesDialog(title='Preferences', content_width=500, content_height=520)
         page = Adw.PreferencesPage(title='Preferences', icon_name='preferences-system-symbolic')
         prefs.add(page)
         group = Adw.PreferencesGroup(title='Launcher')
         page.add(group)
+        switches = {}
+        checking = None
+        open_setup = False
+
+        def setup(_):
+            nonlocal open_setup
+            open_setup = True
+            prefs.close()
+
+        def closed(dialog):
+            nonlocal checking
+            if checking is not None:
+                GLib.source_remove(checking)
+                checking = None
+            self.dialog_closed(dialog)
+            if open_setup:
+                self.show_setup()
+
+        agents = Adw.ActionRow(title='Agents and models', activatable=True,
+                               subtitle='Configure agents and choose a default model')
+        agents.add_suffix(Gtk.Image(icon_name='go-next-symbolic'))
+        agents.connect('activated', setup)
+        group.add(agents)
+
+        def refresh():
+            nonlocal checking
+            host = self.card_host
+            interactive = switches['interactive']
+            visuals = switches['visuals'].get_active()
+            interactive.set_sensitive(visuals)
+            if not visuals:
+                subtitle = 'Requires Request visual replies'
+            elif not interactive.get_active():
+                subtitle = 'Run illustrations only when you choose'
+            elif host.checking:
+                subtitle = 'Checking interactive sandbox…'
+                if checking is None:
+                    checking = GLib.timeout_add(300, poll)
+            elif not host.ready:
+                subtitle = 'Unavailable until the WebKit sandbox passes its checks'
+            elif host.advertised():
+                subtitle = 'Run sandboxed illustrations only when you choose'
+            else:
+                subtitle = 'Sandbox ready. This agent cannot supply new illustrations.'
+            interactive.set_subtitle(subtitle)
+
+        def poll():
+            nonlocal checking
+            checking = None
+            refresh()
+            return False
 
         def switch(row, _, field):
             self.config.set_boolean('settings', field, row.get_active())
-            self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
-            self.config.save_to_file(str(self.preferences_path))
+            try:
+                self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
+                self.config.save_to_file(str(self.preferences_path))
+            except (OSError, GLib.Error):
+                prefs.add_toast(Adw.Toast(title='Could not save preferences. Changes apply this session only.'))
             self.style()
             if field in ('visuals', 'interactive'):
                 if not self.card_host.enabled():
                     self.card_host.stop()
-                elif not self.card_host.ready and skill_file().is_file():
+                elif not self.card_host.ready:
                     self.card_host.probe()
+                refresh()
             self.update_motion()
 
-        for field, title, default in [('notify', 'Notify when hidden', True),
-                                      ('dismiss', 'Hide on focus loss', True),
-                                      ('dark', 'Always use dark appearance', False),
-                                      ('visuals', 'Request visual replies', True),
-                                      ('interactive', 'Allow interactive illustrations', True),
-                                      ('animate', 'Launcher animations', True)]:
-            row = Adw.SwitchRow(title=title, active=self.get_setting(field, default))
+        motion = Gtk.Settings.get_default().get_property('gtk-enable-animations')
+        for field, title, subtitle in [
+                ('notify', 'Notify when hidden', 'Show a notification when a reply finishes while hidden'),
+                ('dismiss', 'Hide on focus loss', 'Hide the compact launcher unless it is pinned'),
+                ('dark', 'Always use dark appearance', 'Override the GNOME appearance setting'),
+                ('visuals', 'Request visual replies', 'Ask for native tables, bar charts and steps'),
+                ('interactive', 'Allow interactive illustrations', ''),
+                ('animate', 'Launcher animations', 'Opening transitions, message motion and Pip'
+                 if motion else 'Disabled in GNOME Accessibility settings')]:
+            row = Adw.SwitchRow(title=title, subtitle=subtitle,
+                                active=self.get_setting(field, field != 'dark'))
             row.connect('notify::active', switch, field)
+            switches[field] = row
             group.add(row)
+        refresh()
+
+        def keyboard(_):
+            try:
+                subprocess.Popen(['gnome-control-center', 'keyboard'])
+            except OSError:
+                prefs.add_toast(Adw.Toast(title='Could not open GNOME Keyboard settings.'))
+
+        def shortcut(title, key):
+            row = Adw.ActionRow(title=title, use_markup=False)
+            row.add_suffix(Gtk.Label(label=key, css_classes=['keycap'], valign=Gtk.Align.CENTER))
+            return row
+
         shortcuts = Adw.PreferencesGroup(title='Keyboard')
         page.add(shortcuts)
-        row = Adw.ActionRow(title='Global shortcut', subtitle='GNOME Settings → Custom Shortcuts',
+        row = Adw.ActionRow(title='Global shortcuts', subtitle='GNOME Settings → Custom Shortcuts',
                             activatable=True)
         row.add_suffix(Gtk.Image(icon_name='go-next-symbolic'))
-        row.connect('activated', lambda *_: subprocess.Popen(['gnome-control-center', 'keyboard']))
+        row.connect('activated', keyboard)
         shortcuts.add(row)
-        paths = Gio.Settings.new(SCHEMA).get_strv(KEY)
-        for name, title, modifier in CAPTURES:
-            location = capture_path(name)
-            if location in paths:
-                binding = Gio.Settings.new_with_path(SCHEMA + '.custom-keybinding', location)
-                accel = binding.get_string('binding')
-                if accel:
-                    shortcuts.add(Adw.ActionRow(title=title + ' from any app', subtitle=capture_label(accel, modifier),
-                                                use_markup=False))
+        bindings = configured()
+        if 'toggle' in bindings:
+            shortcuts.add(shortcut('Show launcher', bindings['toggle']))
+        for name, title, _ in CAPTURES:
+            if name in bindings:
+                shortcuts.add(shortcut(title + ' from any app', bindings[name]))
         local = Adw.PreferencesGroup(title='While the launcher is focused')
         page.add(local)
-        local.add(Adw.ActionRow(title='Quick actions', subtitle='/'))
+        local.add(shortcut('Quick actions', '/'))
         for name, title in [('selection', 'Attach selection'), ('screen', 'Capture screen'),
                             ('window', 'Attach window title'), ('clipboard', 'Attach clipboard'),
                             ('attach', 'Choose files'), ('voice', 'Dictate while held'),
@@ -222,10 +317,13 @@ class Desktop:
                             ('pin', 'Pin window'), ('expand', 'Open in a window or collapse'),
                             ('fullscreen', 'Toggle fullscreen'), ('stop', 'Stop response'),
                             ('preferences', 'Preferences'), ('quit', 'Quit')]:
-            local.add(Adw.ActionRow(title=title, subtitle=LOCAL[name][0]))
+            local.add(shortcut(title, LOCAL[name][0]))
+        about = Adw.PreferencesGroup(title='About')
+        about.add(Adw.ActionRow(title='Launcher version', subtitle=VERSION, use_markup=False))
+        page.add(about)
         self.open_modal(prefs)
-        prefs.connect('close-request', lambda *_: self.dialog_closed(prefs))
-        prefs.present()
+        prefs.connect('closed', closed)
+        prefs.present(self.window)
 
     def dialog_closed(self, token=None):
         self.close_modal(token)
@@ -252,7 +350,37 @@ class Desktop:
         self.draw_chips(added=True)
         return True
 
+    def offer_action(self, message, label, action):
+        self.notice(message)
+        if getattr(self, 'notice_timer', None) is not None:
+            GLib.source_remove(self.notice_timer)
+            self.notice_timer = None
+        generation = self.generation
+        def run(_):
+            self.notice('')
+            if generation == self.generation:
+                action()
+        self.dismiss_offer()
+        self.offer_button.set_label(label)
+        self.offer_handler = self.offer_button.connect('clicked', run)
+        self.offer_button.set_visible(True)
+        if hasattr(self.offer_button, 'announce'):
+            self.offer_button.announce(f'{message} {label}', Gtk.AccessibleAnnouncementPriority.MEDIUM)
+        self.resize_thread()
+
+    def dismiss_offer(self, *_):
+        if self.offer_handler is not None:
+            self.offer_button.disconnect(self.offer_handler)
+            self.offer_handler = None
+            self.offer_button.set_visible(False)
+
     def init_attachment_tools(self, root):
+        self.offer_button = Gtk.Button(visible=False, halign=Gtk.Align.START,
+                                       css_classes=['flat'], margin_start=12)
+        self.offer_handler = None
+        root.insert_child_after(self.offer_button, self.note)
+        self.note.connect('notify::label', self.dismiss_offer)
+        self.note.connect('notify::visible', self.dismiss_offer)
         self.suggestions = Adw.WrapBox(visible=False, child_spacing=4, margin_top=4,
                                        margin_start=12, margin_end=12)
         root.append(self.suggestions)
@@ -280,6 +408,12 @@ class Desktop:
                        ('Explain', 'Explain the attached text in simple terms.'),
                        ('Summarize', 'Summarize the attached text.'),
                        ('Translate', 'Translate the attached text into ')]
+        elif any(block.get('text', '').startswith('Attached folder path: ') for _, block in self.items):
+            choices = [('Summarize folder', 'Summarize the contents of the attached folder.')]
+        elif any(attachment_path(block) for _, block in self.items):
+            choices = [('Summarize', 'Summarize the attached files.'),
+                       ('Explain', 'Explain the attached files.'),
+                       ('Review', 'Review the attached files.')]
         else:
             choices = []
         for title, prompt in choices:
@@ -294,10 +428,13 @@ class Desktop:
         icon = Gtk.Image(icon_name=chip_icon(name, block), pixel_size=14)
         content.append(icon)
         content.append(Gtk.Label(label=name, max_width_chars=22, ellipsize=Pango.EllipsizeMode.END))
+        if block['type'] == 'image':
+            chip.image_warning = Gtk.Label(label='Unsupported', visible=False,
+                css_classes=['warning', 'caption'], tooltip_text='Remove the image or choose an agent that supports images.')
+            content.append(chip.image_warning)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        preview = Gtk.Popover(child=Gtk.ScrolledWindow(child=box, propagate_natural_height=True,
-            propagate_natural_width=True, max_content_width=410, max_content_height=330,
-            hscrollbar_policy=Gtk.PolicyType.NEVER))
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        preview = Gtk.Popover(child=outer)
         # Focus a button on open so selectable labels don't replace the primary selection.
         header = Gtk.Box(spacing=6)
         heading = Gtk.Label(label=name, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
@@ -307,22 +444,35 @@ class Desktop:
                              valign=Gtk.Align.CENTER, tooltip_text='Close preview')
         dismiss.connect('clicked', lambda btn: btn.get_ancestor(Gtk.Popover).popdown())
         header.append(dismiss)
-        box.append(header)
+        outer.append(header)
+        outer.append(Gtk.ScrolledWindow(child=box, propagate_natural_height=True,
+            propagate_natural_width=True, max_content_width=410, max_content_height=330,
+            hscrollbar_policy=Gtk.PolicyType.NEVER))
+        footer = Gtk.Box(spacing=6)
+        outer.append(footer)
         # Some compositors briefly deactivate the launcher when mapping a popup.
-        preview.connect('show', lambda *_: self.open_modal(preview))
-        preview.connect('hide', lambda *_: self.dialog_closed(preview))
-        preview.connect('destroy', lambda *_: self.close_modal(preview))
+        preview.connect('show', self.open_modal)
+        preview.connect('hide', self.dialog_closed)
+        preview.connect('destroy', self.close_modal)
         if block['type'] == 'image':
             image_preview(icon, box, block)
-        elif block['type'] == 'resource_link' or block.get('text', '').startswith(
-                ('Attached folder path: ', 'Attached file path: ')):
+        elif attachment_path(block):
             def inspect(*_):
-                while box.get_last_child() != box.get_first_child():
-                    box.remove(box.get_last_child())
+                while child := box.get_last_child():
+                    box.remove(child)
                 file_preview(box, block)
             preview.connect('show', inspect)
         else:
             box.append(preview_text(block.get('text', '')))
+            text = block.get('text', '')
+            if text.startswith(('Selection:', 'Clipboard:')):
+                text = text.partition(':')[2].removeprefix('\n')
+            footer.append(CopyButton('Copy text', lambda t=text: t))
+        if path := attachment_path(block):
+            self.file_actions(footer.append, path)
+        remove = Gtk.Button(label='Remove')
+        remove.connect('clicked', self.remove_item, (name, block))
+        footer.append(remove)
         chip.append(Gtk.MenuButton(child=content, popover=preview, has_frame=False,
                                    tooltip_text='Preview ' + name))
         close = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat', 'chip-close'],
@@ -330,6 +480,47 @@ class Desktop:
         close.connect('clicked', self.remove_item, (name, block))
         chip.append(close)
         return chip
+
+    def attachment_row_actions(self, row, name, block, draft):
+        if draft:
+            button = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat'],
+                                valign=Gtk.Align.CENTER, tooltip_text='Remove ' + name)
+            button.connect('clicked', self.remove_item, (name, block))
+            row.add_suffix(button)
+        elif path := attachment_path(block):
+            self.file_actions(row.add_suffix, path)
+
+    def file_actions(self, append, path):
+        if export_file(str(path)) == path:
+            button = Gtk.Button(label='Open', valign=Gtk.Align.CENTER)
+            button.connect('clicked', self.open_mentioned, path)
+            append(button)
+        folder = path if path.is_dir() else path.parent
+        if folder.is_dir():
+            append(self.folder_button(folder))
+
+    def folder_button(self, folder):
+        button = Gtk.Button(icon_name='folder-open-symbolic', tooltip_text='Open folder',
+                            valign=Gtk.Align.CENTER)
+        def open_folder(btn):
+            if not folder.is_dir():
+                self.notice('Folder unavailable.')
+                return
+            try:
+                Gio.AppInfo.launch_default_for_uri(folder.as_uri(),
+                                                   btn.get_display().get_app_launch_context())
+            except GLib.Error as exc:
+                self.notice(exc.message)
+        button.connect('clicked', open_folder)
+        return button
+
+    def add_folder_action(self, row, folder):
+        row.add_suffix(self.folder_button(folder))
+
+    def refresh_attachment_support(self):
+        for chip in self.chips:
+            if hasattr(chip, 'image_warning'):
+                chip.image_warning.set_visible(self.backend.initialized and not self.backend.status.image)
 
     def draw_chips(self, added=False):
         if added:
@@ -345,6 +536,7 @@ class Desktop:
                 self.chips.remove(child)
             for item in self.items:
                 self.chips.append(self.attachment_chip(*item))
+        self.refresh_attachment_support()
         self.chips.set_visible(bool(self.items))
         self.draw_suggestions()
         self.draw_context()
@@ -403,6 +595,75 @@ class Desktop:
                 self.dialog_closed(token)
         Gtk.FileDialog(title='Attach files').open_multiple(self.window, None, chosen)
 
+    def paste_clipboard(self, editor):
+        clip = self.window.get_display().get_clipboard()
+        text, image = clipboard_formats(clip)
+        if image and not text:
+            editor.stop_emission_by_name('paste-clipboard')
+            self.read_image(clip)
+
+    def read_image(self, clip):
+        generation = self.generation
+        def read(source, result):
+            if generation != self.generation:
+                return
+            try:
+                texture = source.read_texture_finish(result)
+                if texture:
+                    self.attach_texture(texture)
+                else:
+                    self.notice('Clipboard image is unavailable.')
+            except GLib.Error as exc:
+                self.notice(exc.message)
+        clip.read_texture_async(None, read)
+
+    def attach_texture(self, texture):
+        png = texture.save_to_png_bytes()
+        if png.get_size() > 4 * 1024 * 1024:
+            self.notice('Choose an image up to 4 MiB')
+            return
+        block = ImageBlock({'type': 'image', 'mimeType': 'image/png',
+                            'data': base64.b64encode(png.get_data()).decode('ascii')}, None)
+        if self.attach('Clipboard image', block):
+            self.catch_context('caught-img')
+
+    def save_selection(self, text):
+        generation = self.generation
+        dialog = Gtk.FileDialog(title='Save and attach text', initial_name='selection.txt')
+        self.open_modal(dialog)
+
+        def selected(dialog, result):
+            try:
+                if generation != self.generation:
+                    return
+                file = dialog.save_finish(result)
+                path = file.get_path()
+                if not path or not path.lower().endswith('.txt'):
+                    self.notice('Choose a new local .txt file.')
+                    return
+                def save():
+                    try:
+                        with open(path, 'x', encoding='utf-8',
+                                  opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+                            stream.write(text)
+                    except FileExistsError:
+                        raise OSError('Choose a new file name that does not already exist.') from None
+                    return file
+                def saved(file):
+                    if generation == self.generation and self.add_file(file):
+                        self.catch_context('caught')
+                def failed(reason):
+                    if generation == self.generation:
+                        self.notice(reason)
+                background(save, saved, failed)
+            except GLib.Error as exc:
+                if not exc.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                    self.notice(exc.message)
+            finally:
+                self.dialog_closed(dialog)
+
+        dialog.save(self.window, None, selected)
+
     def selection(self, clipboard=False):
         screen = self.window.get_display()
         clip = screen.get_clipboard() if clipboard else screen.get_primary_clipboard()
@@ -412,17 +673,24 @@ class Desktop:
                 return
             try:
                 text = source.read_text_finish(result)
-                if not text:
-                    self.notice('No selection available. Copy text and use /clipboard.')
-                elif len(text) > 64000:
-                    self.notice('Select fewer than 64,000 characters.')
+            except GLib.Error:
+                text = None
+            if not text:
+                if not clipboard:
+                    self.offer_action('No selection available.', 'Attach clipboard',
+                                      lambda: self.selection(True))
+                elif clipboard_formats(source)[1]:
+                    self.read_image(source)
                 else:
-                    name = 'Clipboard' if clipboard else 'Selection'
-                    block = {'type': 'text', 'text': name + ':\n' + text}
-                    if self.attach(f'{name} · {len(text)}', block):
-                        self.catch_context('caught')
-            except GLib.Error as exc:
-                self.notice(exc.message)
+                    self.notice('Clipboard has no text or image.')
+            elif len(text) > 64000:
+                self.offer_action('Over 64,000 characters. Save a local copy to attach.',
+                                  'Save and attach file…', lambda: self.save_selection(text))
+            else:
+                name = 'Clipboard' if clipboard else 'Selection'
+                block = {'type': 'text', 'text': name + ':\n' + text}
+                if self.attach(f'{name} · {len(text)}', block):
+                    self.catch_context('caught')
         clip.read_text_async(None, read)
 
     def screenshot(self):
@@ -445,7 +713,7 @@ class Desktop:
             if status == 0 and 'uri' in data:
                 if self.add_file(Gio.File.new_for_uri(data['uri'])):
                     self.catch_context('caught-img')
-                    self.notice('Screenshot attached. Image understanding depends on your Hermes model.')
+                    self.notice('Screenshot attached. Image support depends on the selected agent.')
             elif status != 1:
                 self.notice('Screenshot unavailable')
 
@@ -485,11 +753,17 @@ class Desktop:
         self.mic.set_value(0)
         self.mic.show()
         self.mic_timer = GLib.timeout_add(100, self.voice_level)
-        self.record_timer = GLib.timeout_add_seconds(60, self.voice_end)
+        self.record_timer = GLib.timeout_add_seconds(60, self.voice_timeout)
+
+    def voice_timeout(self):
+        self.record_timer = None
+        self.voice_end()
+        return False
 
     def voice_level(self):
         proc, _, wav, _ = self.capture
         if proc.poll() is not None:
+            self.mic_timer = None
             self.voice_end(discard=True)
             self.notice('Recording stopped. Check your microphone and PipeWire settings.')
             return False
@@ -504,8 +778,12 @@ class Desktop:
             return
         self.recording = False
         self.update_pip()
-        GLib.source_remove(self.record_timer)
-        GLib.source_remove(self.mic_timer)
+        if self.record_timer is not None:
+            GLib.source_remove(self.record_timer)
+            self.record_timer = None
+        if self.mic_timer is not None:
+            GLib.source_remove(self.mic_timer)
+            self.mic_timer = None
         self.mic.hide()
         proc, tmp, wav, generation = self.capture
         proc.send_signal(signal.SIGINT)
@@ -610,7 +888,14 @@ class Desktop:
             if not target:
                 self.notice('Switch to the destination, select text and reopen Hermes.')
                 return
+            if target == 'blocked' or (' — ' in title and BLOCKED_TARGET.search(title.partition(' — ')[0])):
+                def copy():
+                    self.window.get_clipboard().set(text)
+                    self.notice('Copied answer')
+                self.offer_action('Direct paste is disabled for this app.', 'Copy answer', copy)
+                return
             dialog = Adw.AlertDialog(heading='Paste into ' + title + '?', body=(
+                f'{len(text):,} characters · {len(text.splitlines()):,} lines\n'
                 'The clipboard will be replaced. This pastes into the focused field, '
                 'replacing its current selection.'),
                 body_use_markup=False, heading_use_markup=False)
@@ -627,7 +912,7 @@ class Desktop:
                 if ok:
                     self.window.hide()
                 else:
-                    self.notice('Paste cancelled. Answer copied for manual paste.')
+                    self.notice('Could not paste automatically. The answer is on your clipboard.')
 
             def paste_when_focused(deadline):
                 if generation != self.generation or not self.window.get_visible():

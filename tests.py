@@ -5,7 +5,7 @@ import tempfile
 from actions import calculate, files, attachment, skills, hermes_home
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import subprocess
 import os
 from pathlib import Path
@@ -28,7 +28,9 @@ def fake():
         msg = json.loads(line)
         method, ident = msg.get("method"), msg.get("id")
         if method == "initialize":
-            emit(id=ident, result=dict(protocolVersion=1))
+            emit(id=ident, result=dict(protocolVersion=1, agentCapabilities={
+                "loadSession": True, "sessionCapabilities": {"list": {}},
+                "promptCapabilities": {"image": True}}))
         elif method == "session/new":
             session = "test"
             emit(id=ident, result=dict(sessionId=session, models=dict(currentModelId=sys.argv[2])))
@@ -36,12 +38,17 @@ def fake():
             emit(id=ident, result={"sessions": [{"sessionId": "old", "title": "Old chat"}]})
         elif method == "session/load":
             session = msg["params"]["sessionId"]
+            if session == "broken":
+                emit(id=ident, error=dict(code=-32002, message="Session unavailable."))
+                continue
+            update("user_message_chunk", content=dict(type="text", text="First question"))
+            chunk("Old reply 1")
             update("user_message_chunk", content=dict(type="text", text="Question"))
             chunk("Old reply")
             emit(id=ident, result={})
         elif method == "session/prompt":
             prompt_id = ident
-            text = msg["params"]["prompt"][0]["text"].partition("\n\n[Hermes GUI formatting preference")[0]
+            text = msg["params"]["prompt"][0]["text"].partition("\n\n[Launcher GUI formatting preference")[0]
             if text == "visual example":
                 assert "hermes-html" in msg["params"]["prompt"][0]["text"]
                 chunk("```hermes-html\n<table data-view=\"bars\"><tr><th>Name</th><th>Hours</th></tr>")
@@ -73,8 +80,8 @@ if __name__ == "__main__" and sys.argv[1:2] == ["fake"]:
     fake()
     sys.exit()
 
-from launcher import companion, Launcher, Hermes, GLib, Gtk, CSS, markup, tool_text, Pango, Gdk, Gio
-from answers import reply_files, blocks, visual_data, Visual, CodeBlock, PENDING
+from launcher import companion, Launcher, Hermes, GLib, Gtk, CSS, tool_text, Pango, Gdk, Gio
+from answers import reply_files, blocks, markup, visual_data, Visual, CodeBlock, PENDING
 from interactive import document_title, CardHost
 from desktop import recording_level
 from palette import ranked
@@ -233,6 +240,9 @@ assert '%U' not in installed['startup'].read_text()
 assert (installed['extension'] / 'pip-symbolic.svg').is_file()
 icon = dest.parent / installed['app_icon']
 assert icon.is_file() and (dest / 'companion.py').is_file()
+assert (dest / 'current').is_symlink()
+for mod in ('agents.py', 'doctor.py', 'history.py', 'installer.py', 'mcp_bridge.py', 'onboarding.py'):
+    assert (dest / mod).is_symlink() and (dest / 'current' / mod).is_file()
 assert (dest / 'icons/hicolor/scalable/status/hermes-pip-working-symbolic.svg').is_file()
 assert len(settings.get_strv(KEY)) == 4
 assert read(TOGGLE).get_string('binding') == '<Shift><Super>F23'
@@ -246,7 +256,7 @@ try:
 except SystemExit:
     pass
 assert settings.get_strv(KEY) == [other]
-assert not icon.exists() and not list(dest.rglob("*.svg"))
+assert not icon.exists() and not list(dest.rglob("*.svg")) and not (dest / 'current').exists()
 read(other).set_string('binding','<Ctrl><Shift><Super>F23')
 sys.argv = ['setup','--key','<Shift><Super>F23']
 runpy.run_path('setup')
@@ -406,7 +416,9 @@ class Tests(unittest.TestCase):
             self.assertIsNone(document_title(body))
 
     def test_card_replay(self):
+        from hashlib import sha256
         host = CardHost.__new__(CardHost)
+        host.ready = True
         host.app = Mock(backend=self.client)
         self.client.session = self.client.loading = "test"
         with tempfile.TemporaryDirectory() as folder:
@@ -416,6 +428,21 @@ class Tests(unittest.TestCase):
             self.assertTrue(host.eligible(body, False))
             self.assertTrue(host.eligible(body, True))
             self.assertFalse(host.eligible(body.replace("Example", "Other"), True))
+            # Identical session ID and card body on a different agent must not share receipts.
+            self.client.instance_id = "agy"
+            self.assertFalse(host.eligible(body, True))
+            self.assertTrue(host.eligible(body, False))
+            self.assertTrue(host.eligible(body, True))
+            # Legacy flat receipts apply only to the original Hermes instance.
+            legacy_body = "<html>Legacy</html>"
+            (host.receipts / sha256(("test\0" + legacy_body).encode()).hexdigest()).touch()
+            self.assertFalse(host.eligible(legacy_body, True))
+            self.client.instance_id = "hermes"
+            self.assertTrue(host.eligible(legacy_body, True))
+            # Replay stays eligible even when the Hermes skill file is absent.
+            with patch("interactive.skill_file", return_value=Path(folder) / "missing.md"):
+                self.assertFalse(host.advertised())
+                self.assertTrue(host.eligible(body, True))
             self.client.loading = "other"
             self.assertFalse(host.eligible(body, True))
             host.app.get_setting.return_value = False
@@ -492,16 +519,18 @@ class Tests(unittest.TestCase):
         proc = Mock(pid=-1)
         client.process = proc
         client.session = "s1"
-        client.pending = "session/prompt"
-        client.serial = 7
+        import queue
+        client.outgoing = queue.Queue()
+        client.request("session/prompt")
         client.receive(proc, {"method": "session/update", "params": {
             "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": None}}})
         self.assertEqual(events, [("text", "")])
-        client.receive(proc, {"id": 7, "error": {"code": -1}})
-        self.assertEqual(events[-1], ("error", "Hermes error."))
+        client.receive(proc, {"id": client.serial, "error": {"code": -1}})
+        self.assertEqual(events[-1], ("error", "Agent error."))
 
     def test_replay_coalescing(self):
         app = Mock()
+        app.last_answer = ""
         app._replay_role = None
         app._replay_chunks = []
         app._answer_chunks = []
@@ -521,9 +550,14 @@ class Tests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in app.add.call_args_list],
                          [("user", "Hello"), ("agent", "World", True)])
         self.assertEqual(app.last_answer, "World")
+        Launcher.event(app, "replay", ("user_message_chunk", "Again"))
+        Launcher.event(app, "replay", ("agent_message_chunk", "Second"))
+        app._flush_replay()
+        app.copy_bar.assert_called_once_with("World")
+        self.assertEqual(app.last_answer, "Second")
 
     def test_warm_and_reuse_process(self):
-        # 1. Pre-warm creates a ready session before any prompt is submitted.
+        # 1. Warm-up initializes the process without creating a chat.
         self.events.clear()
         self.client.warm()
         timer = GLib.timeout_add_seconds(4, self.loop.quit)
@@ -536,7 +570,7 @@ class Tests(unittest.TestCase):
         self.loop.run()
         GLib.source_remove(timer)
         self.client.event = old_event
-        self.assertEqual(self.client.session, "test")
+        self.assertIsNone(self.client.session)
         self.assertTrue(self.client.is_unused_warm())
         pid = self.client.process.pid
 
@@ -552,10 +586,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(listed[0][0], "sessions")
         self.assertEqual(self.client.process.pid, pid)
 
-        # 3. Submitting uses the pre-warmed session directly (same PID, no second ready).
+        # 3. First Send creates a session on the warm process.
         events = self.turn("hello", allow=True)
         self.assertEqual(self.client.process.pid, pid)
-        self.assertNotIn("ready", dict(events))
+        self.assertIn("ready", dict(events))
         self.assertFalse(self.client.is_unused_warm())
 
         # 4. new_session reuses the same warm PID instead of respawning.
@@ -687,7 +721,6 @@ def gui():
             while app.catch_timer:
                 yield
             assert app.window.pip_state == "idle"
-            app.index.command = command()
             ctrl = Gdk.ModifierType.CONTROL_MASK
             plain = Gdk.ModifierType(0)
             app.fill("My draft")
@@ -742,7 +775,7 @@ def gui():
             app.event("tool", dict(toolCallId="10", status="failed"))
             assert card.get_parent() is run and len(run.groups[0][1]) == 2
             assert app.window.pip_state == "attention"
-            app.decide(None, "ask", False)
+            app.decide(None, next(iter(app.approvals)), False)
             assert app.window.pip_state == "working"
             while app.busy:
                 yield
@@ -797,12 +830,17 @@ def gui():
                 yield
             app.fill("Draft for old chat")
             app.attach("Note", {"type": "text", "text": "Selection: Example"})
-            while app.chat_list.get_row_at_index(0) is None:
+            while not any(row.session["sessionId"] == "old" for row in app.chat_list):
                 yield
-            app.chat_list.emit("row-activated", app.chat_list.get_row_at_index(0))
+            old = next(row for row in app.chat_list if row.session["sessionId"] == "old")
+            app.chat_list.emit("row-activated", old)
             while app.busy:
                 yield
             assert app.last_answer == "Old reply"
+            action_bars = [w for w in app.thread if w.has_css_class("answer-actions")]
+            assert len(action_bars) == 2, len(action_bars)
+            assert action_bars[0].get_first_child().get_tooltip_text() == "Copy earlier answer"
+            assert action_bars[1].get_first_child().get_tooltip_text() == "Copy answer"
             assert app.app_mode and app.window.get_content() is app.app_layout
             assert app.input() == "Draft for old chat" and len(app.items) == 1
             assert app.window.is_fullscreen()
@@ -850,7 +888,7 @@ def gui():
             assert not app.welcome_shown(app.shortcuts)
             while not app.rows:
                 yield
-            app.execute(0)
+            app.execute(next(i for i, row in enumerate(app.rows) if row[0] == "Old chat"))
             while app.busy:
                 yield
             assert app.last_answer == "Old reply"

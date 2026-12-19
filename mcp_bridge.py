@@ -14,6 +14,11 @@ import sys
 import tempfile
 import threading
 
+try:
+    from doctor import VERSION
+except ImportError:
+    VERSION = os.environ.get('LAUNCHER_VERSION', '1')
+
 LIMIT = 65536
 HINT = ('\n\n[For one optional local visual use launcher_display with turn {turn}. '
         'If unavailable, answer normally. Do not repeat the turn code.]')
@@ -65,7 +70,10 @@ def visual(args):
 
 class Bridge:
     def __init__(self):
-        self._dir = tempfile.TemporaryDirectory(prefix='launcher-', dir='/tmp')
+        base = os.getenv('XDG_RUNTIME_DIR')
+        if not base or not os.path.isdir(base) or not os.access(base, os.W_OK | os.X_OK) or len(base) > 64:
+            base = '/tmp'
+        self._dir = tempfile.TemporaryDirectory(prefix='launcher-', dir=base)
         self.path = str(Path(self._dir.name) / 'display')
         self._socket = socket.socket(socket.AF_UNIX)
         self._lock = threading.Lock()
@@ -90,7 +98,8 @@ class Bridge:
             return {'name': 'launcher', 'command': sys.executable,
                     'args': ['-I', str(Path(__file__).resolve())],
                     'env': [{'name': 'LAUNCHER_ENDPOINT', 'value': self.path},
-                            {'name': 'LAUNCHER_SESSION', 'value': self._token}]}
+                            {'name': 'LAUNCHER_SESSION', 'value': self._token},
+                            {'name': 'LAUNCHER_VERSION', 'value': VERSION}]}
 
     def begin(self, instance_id, session):
         with self._lock:
@@ -197,7 +206,7 @@ def serve():
         if method == 'initialize':
             ready = True
             reply['result'] = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
-                               'serverInfo': {'name': 'launcher', 'version': '1'}}
+                               'serverInfo': {'name': 'launcher', 'version': VERSION}}
         elif method == 'ping':
             reply['result'] = {}
         elif ready and method == 'tools/list':

@@ -185,6 +185,11 @@ export default class HermesBridge extends Extension {
         return win && global.get_window_actors().some(a => a.meta_window === win);
     }
 
+    _pasteBlocked(win) {
+        return /terminal|ptyxis|console|kgx|konsole|kitty|alacritty|wezterm|ghostty|xterm|tilix|terminator|urxvt|foot|warp|tabby|password|1password|keepass|bitwarden|vaultwarden|enpass|authy|world\.secrets/i.test(
+            [win.get_wm_class(), win.get_gtk_application_id()].join(' '));
+    }
+
     ContextAsync(_args, invocation) {
         if (!this._launcher(invocation))
             return;
@@ -194,8 +199,10 @@ export default class HermesBridge extends Extension {
             invocation.return_value(new GLib.Variant('(ss)', ['', '']));
             return;
         }
-        const token = GLib.uuid_string_random();
-        this._grant = {win, token, expiry: GLib.get_monotonic_time() + 30000000};
+        // Preserve title capture while declining to grant synthetic paste.
+        const token = this._pasteBlocked(win) ? 'blocked' : GLib.uuid_string_random();
+        if (token !== 'blocked')
+            this._grant = {win, token, expiry: GLib.get_monotonic_time() + 30000000};
         invocation.return_value(new GLib.Variant('(ss)', [token,
             [win.get_wm_class(), win.get_title()].filter(Boolean).join(' — ')]));
     }
@@ -226,8 +233,7 @@ export default class HermesBridge extends Extension {
         }
         const target = grant.win;
         // Never send synthetic input to a terminal or a password manager.
-        if (/terminal|ptyxis|console|kgx|konsole|kitty|alacritty|wezterm|ghostty|xterm|tilix|terminator|urxvt|foot|warp|tabby|password|1password|keepass|bitwarden|vaultwarden|enpass|authy|world\.secrets/i.test(
-            [target.get_wm_class(), target.get_gtk_application_id()].join(' '))) {
+        if (this._pasteBlocked(target)) {
             done(false);
             return;
         }
@@ -250,7 +256,7 @@ export default class HermesBridge extends Extension {
                     Clutter.ModifierType.SUPER_MASK);
                 if (held || !this._service || !text || GLib.get_monotonic_time() > deadline ||
                     Main.sessionMode.isLocked || Main.overview.visible || Main.modalCount > 0 ||
-                    global.display.get_focus_window() !== target ||
+                    global.display.get_focus_window() !== target || this._pasteBlocked(target) ||
                     GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text, -1) !== digest) {
                     done(false);
                     return;

@@ -9,7 +9,7 @@ import sys
 import gi
 gi.require_version("WebKit", "6.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import WebKit, Gtk, GLib
+from gi.repository import WebKit, GLib
 
 POLICY = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
           "img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; "

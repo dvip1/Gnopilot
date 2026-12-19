@@ -1,0 +1,38 @@
+#!/bin/bash
+# All GTK fixtures get a private Wayland compositor, D-Bus and profile.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+run_fixture() (
+    set -eu
+    profile=$(mktemp -d)
+    cleanup() {
+        for m in doc gvfs; do
+            [[ -e "$profile/$m" ]] && fusermount3 -u -z "$profile/$m" 2>/dev/null || true
+        done
+        rm -rf -- "$profile" 2>/dev/null || true
+    }
+    trap cleanup EXIT
+    local bin=/usr/bin:/bin
+    if command -v node >/dev/null; then bin="$bin:$(dirname "$(command -v node)")"; fi
+    local -a command=(env -i PATH="$bin" LANG=C.UTF-8 HOME="$profile" XDG_RUNTIME_DIR="$profile"
+        XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state"
+        GSETTINGS_BACKEND=memory GIO_USE_VFS=local GTK_A11Y=none)
+    if [[ "$1" == gui ]]; then
+        shift
+        command+=(dbus-run-session -- mutter --headless --no-x11 --virtual-monitor 1280x800 --)
+    fi
+    "${command[@]}" /usr/bin/python3 "$@"
+    # Let private session services unmount their temporary runtime folders.
+    for i in {1..20}; do
+        [[ ! -e "$profile/doc" && ! -e "$profile/gvfs" ]] && break
+        sleep 0.1
+    done
+)
+run_fixture tests.py
+run_fixture -m unittest test_backend test_history test_bridge test_installer
+run_fixture trials/test_interactions.py
+run_fixture gui -m unittest test_answers test_desktop
+run_fixture gui tests.py --gui --seatless
+run_fixture gui trials/test_interactions.py --gui
+run_fixture gui trials/test_setup.py
+run_fixture gui trials/isolation.py

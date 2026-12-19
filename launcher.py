@@ -2,17 +2,23 @@
 import random
 import sys
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--doctor"]:
+    from doctor import main
+    sys.exit(main(sys.argv[2:]))
+
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 
-from answers import VISUAL_HINT, Answers, markup, tool_text
+from onboarding import Onboarding
+from mcp_bridge import Bridge, strip_hint
+from answers import Visual, VISUAL_HINT, Answers, tool_text
 from backend import Hermes
 from interactive import CARD_HINT, LEGACY_HINT, CardHost
 import companion
 from appmode import AppMode
-from shortcuts import CAPTURES
+from shortcuts import CAPTURES, LOCAL, configured, empty_hint
 from desktop import Desktop
 from palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS
 
@@ -28,8 +34,8 @@ CSS = """
 .handle:hover .grip { background: var(--accent-color); }
 .pin:checked { color: var(--accent-color); background: alpha(var(--accent-color), .14); }
 .starters { padding: 0 14px 14px; }
-.starters button { border-radius: 12px; padding: 12px; background: var(--raised); font-weight: 600;
-    transition: background-color 160ms ease-out, transform 160ms ease-out; }
+.starters button { border-radius: 12px; padding: 12px; background: var(--raised); font-weight: 600; }
+.motion .starters button { transition: background-color 160ms ease-out, transform 160ms ease-out; }
 .starters button:hover { background: var(--surface); }
 .starters button image { opacity: .75; }
 .motion .starters button:hover { transform: translateY(-1px); }
@@ -43,6 +49,7 @@ CSS = """
                     color: alpha(currentColor, .8); }
 .shortcuts button:hover, .shortcuts button:focus-visible { color: currentColor; background: var(--raised); }
 .shortcuts .keycap { margin-left: 2px; }
+.key-hint { padding: 0 16px 10px; font-size: 0.82em; }
 
 /* Composer */
 .composer { padding: 10px 14px; }
@@ -53,15 +60,15 @@ CSS = """
 .motion .composer textview, .motion .hint { transition: font-size 240ms ease-out; }
 .composer textview, .hint { font-size: 1.12em; }
 .hint .keycap { font-size: 0.78em; }
-.pip-button { min-width: 44px; min-height: 44px; padding: 0; border-radius: 22px; background: var(--raised);
-              transition: background-color 200ms ease-out; }
+.pip-button { min-width: 44px; min-height: 44px; padding: 0; border-radius: 22px; background: var(--raised); }
+.motion .pip-button { transition: background-color 200ms ease-out; }
 .pip-button:hover { background: var(--surface); }
 .pip-button.attention { background: alpha(var(--warning-color), .2); }
 .pip-button.listening { background: alpha(var(--accent-bg-color), .16); }
 .pip-button.oops { background: alpha(var(--error-color), .12); }
 .divider { background: var(--hairline); }
-.send { min-width: 40px; min-height: 40px; padding: 0;
-        transition: background-color 160ms ease-out, color 160ms ease-out; }
+.send { min-width: 40px; min-height: 40px; padding: 0; }
+.motion .send { transition: background-color 160ms ease-out, color 160ms ease-out; }
 .send:disabled { background: var(--raised); color: alpha(currentColor, .4); }
 .send.busy { background: alpha(var(--error-color), .14); color: var(--error-color); }
 .send.busy:hover { background: alpha(var(--error-color), .22); }
@@ -76,6 +83,11 @@ CSS = """
 .answer-actions button { min-height: 30px; min-width: 30px; padding: 0 10px; border-radius: 8px; font-size: 0.9em; }
 .answer-actions button.done { color: var(--success-color); }
 .status { font-size: 0.92em; }
+.progress image { opacity: .7; }
+.progress.approval image { color: var(--warning-color); opacity: 1; }
+.jump.pill { padding: 0 14px; min-height: 32px; }
+.undo { padding: 2px 14px 2px 20px; }
+.undo button { min-height: 28px; padding: 0 10px; border-radius: 8px; }
 .failure { color: var(--error-color); background: alpha(var(--error-color), .09);
            padding: 10px 14px; border-radius: 12px; }
 .tool { background: var(--raised); box-shadow: inset 0 0 0 1px var(--hairline); border-radius: 12px; padding: 0; }
@@ -102,7 +114,8 @@ CSS = """
 
 /* Palette */
 .palette list { background: transparent; }
-.palette row { border-radius: 10px; margin: 1px 8px; transition: background-color 110ms ease-out; }
+.palette row { border-radius: 10px; margin: 1px 8px; }
+.motion .palette row { transition: background-color 110ms ease-out; }
 .palette row:selected { background: alpha(var(--accent-bg-color), .14); }
 .palette row:selected .row-icon { color: var(--accent-color); opacity: 1; }
 .palette .row-icon { opacity: 0.75; }
@@ -116,9 +129,11 @@ CSS = """
 
 /* Attachments and suggestions */
 .chip { font-weight: normal; padding: 0 4px 0 10px; min-height: 30px; border-radius: 99px; font-size: 0.9em;
-        background: var(--surface); transition: background-color 130ms ease-out; }
+        background: var(--surface); }
+.motion .chip { transition: background-color 130ms ease-out; }
 .chip:hover { background: alpha(currentColor, .11); }
-.chip .chip-close { opacity: 0.55; transition: opacity 130ms ease-out, color 130ms ease-out; }
+.chip .chip-close { opacity: 0.55; }
+.motion .chip .chip-close { transition: opacity 130ms ease-out, color 130ms ease-out; }
 .chip button { padding: 0 4px; min-width: 22px; min-height: 26px; font-weight: normal; border-radius: 99px; }
 .chip .chip-close:hover { opacity: 1; color: var(--error-color); }
 .suggestion { border-radius: 8px; padding: 0 12px; min-height: 30px; background: var(--raised); font-weight: 500; }
@@ -184,7 +199,18 @@ GREETINGS = (
     "Hold Ctrl+Space and just say it…",
     "Curious about something? Ask away…",
 )
-WORKING = ("Thinking…", "Mulling it over…", "On it…", "Working on it…")
+# One status line, derived from what the agent is actually doing. (text, icon)
+PHASES = {
+    "connecting": ("Connecting to agent…", "network-transmit-receive-symbolic"),
+    "waiting": ("Waiting for agent…", "content-loading-symbolic"),
+    "writing": ("Writing…", "document-edit-symbolic"),
+    "tool": ("Running {}…", "applications-utilities-symbolic"),
+    "approval": ("Waiting for your approval · Alt+D denies, Alt+L allows once", "dialog-warning-symbolic"),
+    "stopping": ("Stopping…", "process-stop-symbolic"),
+    "restoring": ("Restoring conversation…", "document-open-recent-symbolic"),
+}
+PHASE_TEXT = {text: phase for phase, (text, _) in PHASES.items() if "{}" not in text}
+ESCAPE_SECONDS = 4
 OOPS_SECONDS = 5
 WELCOME_MS = 240
 
@@ -203,7 +229,7 @@ def keycap(text):
     return Gtk.Label(label=text, css_classes=["keycap", "dim-label"], valign=CENTER)
 
 
-class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
+class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
     def __init__(self):
         super().__init__(application_id="io.github.HermesLauncher", flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.initial_request = None
@@ -218,6 +244,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.pending_selection = False
         self.screenshot_pending = False
         self.window = None
+        self.local_only = False
         self.backend = Hermes(self.event)
 
     def install_launch_options(self):
@@ -368,13 +395,15 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         if self._idle_warm_timer is not None:
             GLib.source_remove(self._idle_warm_timer)
             self._idle_warm_timer = None
-        if not self.busy:
+        if not self.busy and not self.local_only:
             self.backend.warm()
         self.answer_ready = False
         if self.slumped and not self.oops_timer:
             self.slump(True)
         self.update_pip()
         self.withdraw_notification('hermes-turn')
+        if self.welcome_shown(self.key_hint):
+            self.key_hint.set_label(empty_hint(configured()))
         self.window.present()
         self.editor.grab_focus()
 
@@ -460,18 +489,28 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.heading.append(self.title_label)
         root.append(self.heading)
         overlay = Gtk.Overlay(child=self.history)
-        self.jump = Gtk.Button(icon_name="go-down-symbolic", tooltip_text="Jump to latest",
-                               css_classes=["circular", "osd"], visible=False, halign=CENTER,
+        jump = Gtk.Box(spacing=6, halign=CENTER)
+        jump.append(Gtk.Image(icon_name="go-down-symbolic"))
+        self.jump_label = Gtk.Label(label="New output", visible=False)
+        jump.append(self.jump_label)
+        self.jump = Gtk.Button(child=jump, tooltip_text="Jump to latest",
+                               css_classes=["circular", "osd", "jump"], visible=False, halign=CENTER,
                                valign=END, margin_bottom=10)
+        self.jump.update_property([Gtk.AccessibleProperty.LABEL], ["Jump to latest"])
+        self.unseen = False
         self.jump.connect("clicked", self.jump_latest)
         overlay.add_overlay(self.jump)
         root.append(overlay)
         self.permissions = Gtk.Box(orientation=VERTICAL, spacing=12, css_classes=["permission"])
         root.append(self.permissions)
         self.approvals = {}
+        self.escape_timer = None
         self.line = Gtk.Separator(css_classes=["divider"])
         root.append(self.line)
         self.init_palette(root)
+        self.init_agents()
+        self.build_undo()
+        root.insert_child_after(self.undo_bar, self.note)
         self.card_host = CardHost(self)
         self.reveal.connect("notify::reveal-child", self.search_title)
         self.reveal.connect("notify::child-revealed", self.search_title)
@@ -489,13 +528,19 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         bar.append(self.mark)
         self.editor = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
                                    top_margin=5, bottom_margin=5)
+        self.editor.update_property(
+            [Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
+            ["Message to agent", "Enter sends · Shift+Enter adds a line · / opens quick actions"])
+        self.editor.connect("paste-clipboard", self.paste_clipboard)
         self.buffer = self.editor.get_buffer()
         self.buffer.connect("changed", self.changed)
         self.buffer.connect("changed", self.perk_pip)
+        self.buffer.connect("changed", self.draft_edited)
         overlay = Gtk.Overlay(hexpand=True, valign=CENTER)
-        entry_scroll = scroll(self.editor, 110)
-        entry_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
-        overlay.set_child(entry_scroll)
+        # Long drafts scroll inside the composer, with a scrollbar, instead of growing the launcher.
+        self.entry_scroll = scroll(self.editor, 110)
+        self.entry_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        overlay.set_child(self.entry_scroll)
         self.hint = Gtk.Label(xalign=0, can_target=False, ellipsize=Pango.EllipsizeMode.END, css_classes=["hint", "dim-label"])
         overlay.add_overlay(self.hint)
         self.slash = Gtk.Box(spacing=6, halign=END, valign=CENTER, can_target=False,
@@ -509,11 +554,14 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.pin_icon = Gtk.ToggleButton(icon_name="view-pin-symbolic", valign=CENTER,
                                          css_classes=["flat", "circular", "pin"],
                                          tooltip_text="Pin window (Ctrl+P)")
+        self.pin_icon.update_property([Gtk.AccessibleProperty.LABEL], ["Pin window"])
         self.pin_icon.connect("toggled", lambda button: self.set_pinned(button.get_active()))
         # Always beside the pin, in the start view and during a chat, so it is easy to find.
         self.expand = Gtk.Button(icon_name="focus-windows-symbolic", valign=CENTER,
                                        tooltip_text="Open in a window (Ctrl+E)", css_classes=["flat", "circular"])
+        self.expand.update_property([Gtk.AccessibleProperty.LABEL], ["Open in a window"])
         self.expand.connect("clicked", lambda *_: self.set_app_mode(True))
+        bar.append(self.build_agent_button())
         bar.append(self.expand)
         bar.append(self.pin_icon)
         bar.append(self.button)
@@ -530,6 +578,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             button.connect("clicked", lambda _, draft=prompt: self.fill(draft))
             self.starters.append(button)
         root.append(self.welcome(self.starters))
+        # The empty state names the shortcuts that actually work on this desktop.
+        self.key_hint = Gtk.Label(label=empty_hint(configured()), xalign=0, wrap=True,
+                                  css_classes=["key-hint", "dim-label"])
+        root.append(self.welcome(self.key_hint))
         self.build_shortcuts()
         root.append(self.welcome(self.shortcuts))
         self.reveal.connect("notify::reveal-child", self.update_welcome)
@@ -570,7 +622,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             content = Gtk.Box(spacing=7)
             content.append(Gtk.Image(icon_name=ICONS[action]))
             content.append(Gtk.Label(label=title))
-            button = Gtk.Button(child=content, css_classes=["flat"], tooltip_text=ACTIONS[action])
+            keys = LOCAL[action][0] if action in LOCAL else None
+            if keys and action != "history":
+                content.append(keycap(keys.replace("+", " ")))
+            button = Gtk.Button(child=content, css_classes=["flat"],
+                                tooltip_text=f"{ACTIONS[action]} ({keys})" if keys else ACTIONS[action])
             button.connect("clicked", lambda *_: self.run_action(action))
             return button
 
@@ -593,13 +649,18 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         shortcuts_rev = self.shortcuts.get_parent()
         if shortcuts_rev.get_reveal_child() != start:
             shortcuts_rev.set_reveal_child(start)
-        starters_rev = self.starters.get_parent()
         show_starters = start and empty
-        if starters_rev.get_reveal_child() != show_starters:
-            starters_rev.set_reveal_child(show_starters)
-        show_slash = not start and empty and not self.busy and not self.history.get_visible()
+        for row in (self.starters.get_parent(), self.key_hint.get_parent()):
+            if row.get_reveal_child() != show_starters:
+                row.set_reveal_child(show_starters)
+        # While dictating, the mic level and notice speak for themselves; no hints underneath.
+        show_slash = (not start and empty and not self.busy and not self.recording
+                      and not self.history.get_visible())
         if self.slash.get_visible() != show_slash:
             self.slash.set_visible(show_slash)
+        show_hint = empty and not self.recording
+        if self.hint.get_visible() != show_hint:
+            self.hint.set_visible(show_hint)
         if start != self.root.has_css_class("starting"):
             (self.root.add_css_class if start else self.root.remove_css_class)("starting")
 
@@ -627,14 +688,21 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         focus = self.window.get_focus()
         if self.window.get_visible_dialog() or (focus and focus.get_ancestor(Gtk.Popover)):
             return False
+        modifiers = mods & Gtk.accelerator_get_default_mod_mask()
+        if self.approvals and modifiers == Gdk.ModifierType.ALT_MASK and Gdk.keyval_to_lower(key) in (
+                Gdk.KEY_d, Gdk.KEY_l):
+            # Mnemonics for the permission card, so a keyboard user never has to focus Allow.
+            self.decide(None, next(iter(self.approvals)), Gdk.keyval_to_lower(key) == Gdk.KEY_l)
+            return True
+        if (self.undo is not None and modifiers == Gdk.ModifierType.CONTROL_MASK
+                and Gdk.keyval_to_lower(key) == Gdk.KEY_z
+                and (focus is None or focus is self.editor or focus.is_ancestor(self.editor))):
+            self.undo_new_chat()
+            return True
         if self.quick_key(key, mods):
             return True
         if key == Gdk.KEY_Escape:
-            # Escape dismisses the launcher, but never closes the app window.
-            if self.app_mode:
-                self.editor.grab_focus()
-            else:
-                self.window.hide()
+            self.escape(focus)
         elif (key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self.editor.has_focus()
               and not mods & Gdk.ModifierType.SHIFT_MASK):
             if not self.busy:
@@ -666,7 +734,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         # Keep room for the composer, even with a permission or palette open.
         width = self.root.get_width() or self.root.get_size_request()[0]
         extras = sum(widget.measure(VERTICAL, width).natural for widget in
-                     (self.chips, self.note, self.suggestions) if widget.get_visible())
+                     (self.chips, self.note, self.suggestions, self.undo_bar) if widget.get_visible())
         available = self.room - extras
         target = min(self.limit, available - 170)
         if self.approvals or self.reveal.get_reveal_child():
@@ -691,6 +759,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.resize_animation.play()
 
     def reset(self):
+        self.expire_undo()
+        if self.visual_bridge:
+            self.visual_bridge.cancel()
         self.card_host.stop()
         if self.frame is not None:
             GLib.source_remove(self.frame)
@@ -711,12 +782,15 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.app_title.set_title("New chat")
         self.chat_items = []
         self.jump.hide()
+        self.mark_unseen(False)
+        self.disarm_escape()
         self.history.hide()
         self.generation += 1
         self.busy = False
         self.voice_end(True)
         self.show_rows([])
         self.backend.new_session()
+        self.update_agent_button()
         self.items.clear()
         self.draw_chips()
         self.last_answer = ""
@@ -741,14 +815,13 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.refresh()
         self.update_welcome()
         empty = self.buffer.get_char_count() == 0
-        if self.hint.get_visible() != empty:
-            self.hint.set_visible(empty)
         state = (self.busy, empty, self.reveal.get_reveal_child())
         if state != self._button_state:
             self._button_state = state
             self.button.set_sensitive(self.busy or not empty)
             self.button.set_icon_name("media-playback-stop-symbolic" if self.busy else "go-up-symbolic")
             self.button.set_tooltip_text("Stop (Ctrl+.)" if self.busy else "Send (Enter)")
+            self.button.update_property([Gtk.AccessibleProperty.LABEL], ["Stop" if self.busy else "Send"])
             if self.busy:
                 self.button.remove_css_class("suggested-action")
                 self.button.add_css_class("busy")
@@ -768,10 +841,23 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
 
     def track_scroll(self, adj):
         self.follow = adj.get_upper() - adj.get_page_size() - adj.get_value() < 24
+        if self.follow and self.unseen:
+            self.mark_unseen(False)
         self.jump.set_visible(not self.follow and self.history.get_visible())
+
+    def mark_unseen(self, unseen):
+        """Turn the jump button into a "New output" pill while replies arrive out of view."""
+        self.unseen = unseen
+        self.jump_label.set_visible(unseen)
+        (self.jump.remove_css_class if unseen else self.jump.add_css_class)("circular")
+        (self.jump.add_css_class if unseen else self.jump.remove_css_class)("pill")
+        text = "New output below · Jump to latest" if unseen else "Jump to latest"
+        self.jump.set_tooltip_text(text)
+        self.jump.update_property([Gtk.AccessibleProperty.LABEL], [text])
 
     def jump_latest(self, *_):
         self.follow = True
+        self.mark_unseen(False)
         self.jump.hide()
         self.scroll_end()
         self.editor.grab_focus()
@@ -783,9 +869,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
     def stop(self):
         if self.busy:
             self.failed = True
-            self.status.set_label("Stopping…")
+            self.set_status("stopping")
             self.approvals.clear()
             self.show_permission()
+            if self.visual_bridge:
+                self.visual_bridge.cancel()
             self.backend.cancel()
 
     def action(self):
@@ -816,10 +904,20 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         text = self.input().strip()
         if not text:
             return
+        if self.local_only or (self.backend.unavailable and not self.backend.command):
+            self.show_setup()
+            return
+        if self.backend.pending and not self.backend.warming:
+            self.notice("Wait for the agent to finish connecting.")
+            return
+        if any(block["type"] == "image" for _, block in self.items) and not self.backend.status.image:
+            self.notice("This agent cannot accept images. Remove the image or switch agents."
+                        if self.backend.initialized else "Checking image support. Try Send when connected.")
+            if not self.backend.initialized:
+                self.backend.warm()
+            return
+        self.expire_undo()
         self.generation += 1
-        if not self.backend.used:
-            self.sessions = None
-            self.index.close()
         self.show_rows([])
         self.notice("")
         self.last_answer = ""
@@ -840,17 +938,32 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         self.items.clear()
         self.draw_chips()
         self.thread.append(self.bubble(text, [name for name, _ in self.sent_items]))
-        self.start_progress("Thinking…" if self.backend.session else "Connecting to Hermes…")
+        self.start_progress("waiting" if self.backend.session else "connecting")
         self.update_divider()
         self.buffer.set_text("")
         self.hint.set_label("Ask a follow-up…")
         self.editor.grab_focus()
+        if not self.backend.session:
+            self.prepare_bridge()
         prompt = text
         if not text.startswith("/") and self.get_setting("visuals"):
             prompt += VISUAL_HINT
             if self.card_host.advertised():
                 prompt += CARD_HINT
+            if self.visual_bridge and self.backend.mcp_servers:
+                prompt += self.visual_bridge.begin(self.backend.instance_id, self.backend.session)
         self.backend.submit(prompt, [item for _, item in self.sent_items])
+
+    def prepare_bridge(self):
+        self.backend.mcp_servers = []
+        # This opt-in stays off for unverified live drivers during the fixture phase.
+        if self.get_setting("display-bridge", False) and self.get_setting("visuals"):
+            try:
+                if self.visual_bridge is None:
+                    self.visual_bridge = Bridge()
+                self.backend.mcp_servers = [self.visual_bridge.server()]
+            except OSError:
+                self.notice("Local visuals unavailable. Continuing with text.")
 
     def bubble(self, text, names=()):
         box = Gtk.Box(orientation=VERTICAL, spacing=3, halign=END, css_classes=["question", "arrive"])
@@ -865,14 +978,39 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         box.append(message)
         return box
 
-    def start_progress(self, text):
-        self.progress = Gtk.Box(spacing=10, css_classes=["arrive"])
+    def start_progress(self, phase):
+        self.progress = Gtk.Box(spacing=8, css_classes=["arrive", "progress"],
+                                accessible_role=Gtk.AccessibleRole.STATUS)
         self.failed = self.answer_ready = False
         self.slump(False)
         self.catch_context()
-        self.status = Gtk.Label(label=text, css_classes=["dim-label", "status"])
+        self.status_icon = None
+        self.status_phase = None
+        self.status = Gtk.Label(css_classes=["dim-label", "status"], xalign=0, wrap=True)
         self.progress.append(self.status)
         self.thread.append(self.progress)
+        self.set_status(PHASE_TEXT.get(phase, phase))
+
+    def set_status(self, phase, detail=None):
+        """Show one event-derived status. A phase outside PHASES is shown as plain text."""
+        text, icon = PHASES.get(phase, (phase, "content-loading-symbolic"))
+        if "{}" in text:
+            text = text.format(detail or "a tool")
+        motion = self.root.has_css_class("motion") and phase != "approval"
+        key = (phase, text, motion)
+        if getattr(self, "status_phase", None) == key and self.status.get_label() == text:
+            return
+        self.status_phase = key
+        self.status.set_label(text)
+        (self.progress.add_css_class if phase == "approval" else self.progress.remove_css_class)("approval")
+        # A spinner only while motion is on; otherwise a still icon that names the phase.
+        if self.status_icon is not None:
+            self.progress.remove(self.status_icon)
+        if motion:
+            self.status_icon = Adw.Spinner(width_request=14, height_request=14, valign=CENTER)
+        else:
+            self.status_icon = Gtk.Image(icon_name=icon, pixel_size=14, valign=CENTER)
+        self.progress.prepend(self.status_icon)
 
     def reuse_prompt(self, retry, confirmed=False):
         if self.busy or self.recording or self.reveal.get_reveal_child():
@@ -883,7 +1021,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             return
         if retry and self.tools and not confirmed:
             confirm = Adw.AlertDialog(heading="Send this prompt again?",
-                                      body="Hermes may repeat actions it already performed.")
+                                      body="The agent may repeat actions it already performed.")
             confirm.add_response("cancel", "Cancel")
             confirm.add_response("retry", "Retry")
             confirm.set_default_response("cancel")
@@ -911,6 +1049,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         if self.sent:
             for retry, title, tip in [(False, "Edit prompt", "Bring the last prompt back to the editor"),
                                       (True, "Retry", "Send the last prompt and attachments again")]:
+                if retry and self.backend.outcome_unknown:
+                    continue
                 btn = Gtk.Button(label=title, css_classes=["flat"], tooltip_text=tip, focus_on_click=False)
                 btn.connect("clicked", lambda _, repeat=retry: self.reuse_prompt(repeat))
                 self.latest_actions.append(btn)
@@ -918,8 +1058,14 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             bar.append(self.latest_actions)
             self.thread.append(bar)
 
-    def copy_button(self, text):
-        copy = Gtk.Button(css_classes=["flat"], tooltip_text="Copy answer", focus_on_click=False)
+    def copy_bar(self, text, accessible="Copy earlier answer"):
+        bar = Gtk.Box(spacing=4, halign=Gtk.Align.START, css_classes=["answer-actions"])
+        bar.append(self.copy_button(text, accessible))
+        return bar
+
+    def copy_button(self, text, accessible="Copy answer"):
+        copy = Gtk.Button(css_classes=["flat"], tooltip_text=accessible, focus_on_click=False)
+        copy.update_property([Gtk.AccessibleProperty.LABEL], [accessible])
         content = Gtk.Box(spacing=6)
         icon = Gtk.Image(icon_name="edit-copy-symbolic", pixel_size=14)
         caption = Gtk.Label(label="Copy")
@@ -945,6 +1091,12 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
                 GLib.source_remove(timer[0])
             timer[0] = GLib.timeout_add(1400, restore)
             self.editor.grab_focus()
+        def unmapped(*_):
+            if timer[0] is not None:
+                GLib.source_remove(timer[0])
+                restore()
+
+        copy.connect("unmap", unmapped)
         copy.connect("clicked", copied)
         return copy
 
@@ -968,7 +1120,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         if not text:
             return
         if role == "user_message_chunk":
-            message = self.bubble(text.removesuffix(CARD_HINT).removesuffix(LEGACY_HINT).removesuffix(VISUAL_HINT))
+            # The final reply gets the normal action bar when loading ends.
+            if self.last_answer:
+                self.add(self.copy_bar(self.last_answer))
+                self.last_answer = ""
+            message = self.bubble(strip_hint(text).removesuffix(CARD_HINT).removesuffix(LEGACY_HINT).removesuffix(VISUAL_HINT).removesuffix(VISUAL_HINT.replace("Launcher GUI", "Hermes GUI")))
         else:
             message = self.answer_view(text, replay=True)
             self.last_answer = text
@@ -1005,9 +1161,14 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             self.thread.append(label(value, "dim-label", "arrive"))
             self.hint.set_label("Start a new conversation…")
         elif kind == "ready":
-            if self.busy:
-                self.status.set_label(random.choice(WORKING))
-            self.hint.set_tooltip_text(value)
+            if self.busy and self.status_phase and self.status_phase[0] == "connecting":
+                self.set_status("waiting")
+            if self.visual_bridge:
+                self.visual_bridge.bind(self.backend.instance_id, self.backend.session)
+            self.update_agent_button()
+            self.refresh_attachment_support()
+        elif kind == "resumed":
+            self.add(label("Earlier messages are unavailable here. They remain with the agent.", "dim-label"))
         elif kind == "text" and value:
             if self.response is None:
                 self.response = self.answer_view()
@@ -1020,38 +1181,57 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
                 size = len(self.answer)
                 delay = 40 if size < 3000 else (80 if size < 12000 else 120)
                 self.frame = GLib.timeout_add(delay, self.render_answer)
-            if self.status.get_label() != "Writing…":
-                self.status.set_label("Writing…")
+            if not self.follow and self.history.get_visible() and not self.unseen:
+                self.mark_unseen(True)
+            if not self.approvals and (not self.status_phase or self.status_phase[0] != "stopping"):
+                self.set_status("writing")
         elif kind == "tool":
             if value.get("status") == "failed":
                 self.failed = True
                 self.update_pip()
             self.update_tool(value)
+            if not self.follow and self.history.get_visible() and not self.unseen:
+                self.mark_unseen(True)
+            if self.busy:
+                self.tool_status(value)
         elif kind == "approval":
             ident, call = value
             self.approvals[ident] = call
             self.show_permission()
-            self.inform("Hermes needs your approval", self.window.pip_state)
+            self.set_status("approval")
+            self.announce_approval(call)
+            self.inform("Agent needs your approval", self.window.pip_state)
         elif kind in ("done", "error"):
             if kind == "error" or value == "Stopped.":
                 self.failed = self.failed or not self.backend.unavailable
             self.answer_ready = kind == "done" and not self.failed and not self.window.get_visible()
             self.busy = False
             self.slumped = self.failed
+            self.disarm_escape()
             self.approvals.clear()
             self.show_permission()
             self.slump(self.failed)
-            title = "Hermes encountered an error" if kind == "error" else "Hermes finished"
+            title = "Agent encountered an error" if kind == "error" else "Agent finished"
             if self.failed and kind == "done":
-                title = "Hermes stopped" if value == "Stopped." else "A Hermes tool failed"
+                title = "Agent stopped" if value == "Stopped." else "An agent tool failed"
             self.inform(title, "oops" if self.failed else "asleep" if kind == "error" else "done")
+            self.update_agent_button()
+            self.refresh_attachment_support()
+            if self.visual_bridge:
+                if kind == "done" and not value and self.backend.turn_complete:
+                    for display, rows in self.visual_bridge.finish(self.backend.instance_id, self.backend.session):
+                        self.add(Visual(display, rows))
+                else:
+                    self.visual_bridge.cancel()
             self.thread.remove(self.progress)
             if value:
                 self.thread.append(label(value, "failure" if kind == "error" else "dim-label", "arrive"))
             if kind == "error":
                 self.hint.set_label("Start a new conversation…")
+                if self.backend.status.auth == "unauthenticated":
+                    self.offer_action(value or "Sign in to continue.", "Sign in", self.show_setup)
             self.answer_actions()
-            if kind == "error" and self.sent and not self.buffer.get_char_count() and not self.items:
+            if kind == "error" and self.sent and not self.backend.outcome_unknown and not self.buffer.get_char_count() and not self.items:
                 self.reuse_prompt(False)
             self.changed()
             self.draw_context()
@@ -1086,8 +1266,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
         code = label(details, "monospace", "caption")
         self.permissions.append(Gtk.Frame(child=scroll(code, 120), css_classes=["code", "flat"]))
         buttons = Gtk.Box(halign=END, spacing=8)
-        for allow, text, style in [(False, "Deny", []), (True, "Allow once", ["suggested-action"])]:
-            btn = Gtk.Button(label=text, css_classes=style)
+        # Never focus or default Allow: a user still typing must not approve with Space or Enter.
+        for allow, text, style, tip in [(False, "_Deny", [], "Deny (Alt+D)"),
+                                        (True, "A_llow once", ["suggested-action"], "Allow once (Alt+L)")]:
+            btn = Gtk.Button(label=text, use_underline=True, css_classes=style, tooltip_text=tip,
+                             focus_on_click=False)
             btn.connect("clicked", self.decide, ident, allow)
             buttons.append(btn)
         self.permissions.append(buttons)
@@ -1095,8 +1278,148 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
     def decide(self, button, ident, allow):
         self.backend.decide(ident, allow)
         self.approvals.pop(ident, None)
+        self.disarm_escape()
         self.show_permission()
+        if self.busy and not self.approvals:
+            self.set_status("waiting")
         self.editor.grab_focus()
+
+    def tool_status(self, call):
+        phase = self.status_phase[0] if self.status_phase else None
+        if self.approvals:
+            self.set_status("approval")
+        elif phase == "stopping":
+            self.set_status("stopping")
+        elif call.get("status") in ("completed", "failed"):
+            self.set_status("waiting")
+        else:
+            entry = self.tools.get(call.get("toolCallId"))
+            title = entry[1].title.get_label() if entry else ""
+            self.set_status("tool", title or call.get("title"))
+
+    def announce_approval(self, call):
+        """Tell assistive technology about the request without moving focus off the editor."""
+        name = call.get("title") or "a tool"
+        self.last_announcement = f"Agent needs your approval for {name}. Alt+D denies, Alt+L allows once."
+        self.permissions.announce(self.last_announcement, Gtk.AccessibleAnnouncementPriority.HIGH)
+
+    # Escape
+
+    def escape(self, focus):
+        """Escape backs out one step at a time and never closes the app window."""
+        if self.app_mode:
+            search = focus.get_ancestor(Gtk.SearchEntry) if focus else None
+            if search is self.chat_search and self.chat_search.get_text():
+                self.chat_search.set_text("")
+                return
+            self.focus_editor()
+            return
+        if self.approvals and self.escape_timer is None:
+            # A pending approval must not vanish on a stray Escape; the second press hides.
+            self.escape_timer = GLib.timeout_add_seconds(ESCAPE_SECONDS, self.disarm_escape)
+            self.notice("Permission request waiting — press Esc again to hide.")
+            self.editor.grab_focus()
+            return
+        self.disarm_escape()
+        self.window.hide()
+
+    def disarm_escape(self):
+        if self.escape_timer is not None:
+            GLib.source_remove(self.escape_timer)
+            self.escape_timer = None
+        return False
+
+    # Draft safety, shared by New Chat from the sidebar, the palette and Ctrl+N.
+
+    def build_undo(self):
+        self.undo = None
+        self._undoing = False
+        self.undo_bar = Gtk.Box(spacing=8, visible=False, css_classes=["undo", "caption"])
+        self.undo_bar.append(Gtk.Label(label="Draft cleared", xalign=0, hexpand=True,
+                                       css_classes=["dim-label"]))
+        content = Gtk.Box(spacing=6)
+        content.append(Gtk.Label(label="Undo"))
+        content.append(keycap("Ctrl Z"))
+        self.undo_button = Gtk.Button(child=content, css_classes=["flat"],
+                                      tooltip_text="Bring back the draft and attachments (Ctrl+Z)")
+        self.undo_button.connect("clicked", lambda *_: self.undo_new_chat())
+        self.undo_bar.append(self.undo_button)
+
+    def draft_snapshot(self):
+        """Text, cursor, selection bound and chips; the pre-palette draft while the palette is open."""
+        if self.saved_draft is not None:
+            text, cursor, bound = self.saved_draft
+        else:
+            text = self.input()
+            cursor = self.buffer.props.cursor_position
+            bound = self.buffer.get_iter_at_mark(self.buffer.get_selection_bound()).get_offset()
+        return text, cursor, bound, self.items[:]
+
+    def navigation_blocked(self, doing):
+        """Explain, and return True, when switching now could lose or misdirect input."""
+        if self.busy:
+            reason = "Finish the current request"
+        elif self.recording:
+            reason = "Finish dictating"
+        elif self.capture is not None:
+            reason = "Wait for transcription to finish"
+        elif self.screenshot_pending or self.pending_selection:
+            reason = "Wait for the capture to finish"
+        else:
+            return False
+        self.notice(f"{reason} before {doing}.")
+        return True
+
+    def start_new_chat(self):
+        """Start over at once, offering Undo when a draft or chips were cleared."""
+        if self.navigation_blocked("starting a new chat"):
+            return False
+        snapshot = self.draft_snapshot()
+        self.reset()
+        if snapshot[0] or snapshot[3]:
+            self.undo = snapshot
+            self.undo_bar.set_visible(True)
+            if hasattr(self.undo_bar, "announce"):
+                self.undo_bar.announce("Draft cleared. Press Ctrl+Z to undo.",
+                                       Gtk.AccessibleAnnouncementPriority.MEDIUM)
+            self.resize_thread()
+        return True
+
+    def undo_new_chat(self):
+        snapshot = self.undo
+        self.expire_undo()
+        if snapshot is None or self.busy:
+            return
+        text, cursor, bound, items = snapshot
+        self._undoing = True
+        try:
+            self.items[:] = items
+            self.draw_chips()
+            self.fill(text)
+            self.buffer.select_range(self.buffer.get_iter_at_offset(cursor),
+                                     self.buffer.get_iter_at_offset(bound))
+        finally:
+            self._undoing = False
+        self.editor.scroll_mark_onscreen(self.buffer.get_insert())
+        self.editor.grab_focus()
+
+    def expire_undo(self, *_):
+        if getattr(self, "undo", None) is None or self._undoing:
+            return
+        self.undo = None
+        self.undo_bar.set_visible(False)
+        self.resize_thread()
+
+    def draft_edited(self, *_):
+        self.expire_undo()
+
+    def draw_chips(self, added=False):
+        self.expire_undo()
+        Desktop.draw_chips(self, added)
+
+    def remove_item(self, button, item):
+        self.expire_undo()
+        Desktop.remove_item(self, button, item)
 
     def do_shutdown(self):
         if self._idle_warm_timer is not None:
@@ -1107,8 +1430,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode):
             self.voice_end(True, sync=True)
             if self.app_mode:
                 self.save_app_size()
-            self.index.close()
         self.backend.close()
+        if self.window and self.visual_bridge:
+            self.visual_bridge.close()
         Adw.Application.do_shutdown(self)
 
 

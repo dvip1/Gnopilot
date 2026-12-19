@@ -8,9 +8,11 @@ from pathlib import Path
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
+from agents import driver_name
 from answers import AnswerView, export_file
 from desktop import chip_icon
 from palette import clear, ranked
+from history import identity, local_time
 
 VERTICAL = Gtk.Orientation.VERTICAL
 SIZE = (1220, 810)
@@ -38,10 +40,10 @@ def summary(block):
 
 
 def day(stamp, today=None):
-    try:
-        date = datetime.date.fromisoformat(str(stamp)[:10])
-    except ValueError:
+    local = local_time(stamp)
+    if not local:
         return "Earlier"
+    date = local.date()
     today = today or datetime.date.today()
     delta = (today - date).days
     if delta <= 0:
@@ -61,6 +63,7 @@ class AppMode:
     def init_app_mode(self):
         self.app_mode = False
         self.chat_items = []
+        self._chat_row_ids = ()
 
         # Recent chats
         self.chat_list = Gtk.ListBox(css_classes=["navigation-sidebar"])
@@ -74,13 +77,21 @@ class AppMode:
         self.chat_search.connect("search-changed", lambda *_: self.draw_chats())
         self.chat_search.connect("stop-search", lambda *_: self.focus_editor())
         new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New chat (Ctrl+N)")
+        new.update_property([Gtk.AccessibleProperty.LABEL], ["New chat"])
         new.connect("clicked", lambda *_: self.new_chat())
+        self.new_button = new
         bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=Adw.WindowTitle(title="Hermes"))
         bar.pack_end(new)
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh from the selected agent")
+        refresh.connect("clicked", lambda *_: self.load_sessions(force=True))
+        bar.pack_start(refresh)
         chats = Gtk.Box(orientation=VERTICAL)
         chats.append(self.chat_search)
-        chats.append(Gtk.ScrolledWindow(child=self.chat_list, vexpand=True,
-                                        hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.chat_scroll = Gtk.ScrolledWindow(child=self.chat_list, vexpand=True,
+                                              hscrollbar_policy=Gtk.PolicyType.NEVER)
+        chats.append(self.chat_scroll)
+        self.chat_count = Gtk.Label(visible=False, wrap=True, css_classes=["caption", "dim-label"])
+        chats.append(self.chat_count)
         sidebar = Adw.ToolbarView(content=chats)
         sidebar.add_top_bar(bar)
 
@@ -156,8 +167,21 @@ class AppMode:
         self.chat_search.grab_focus()
 
     def focus_editor(self):
-        if self.app_layout.get_collapsed():
+        if self.app_layout.get_collapsed() and self.app_layout.get_show_sidebar():
+            # A folding sidebar that still holds focus hands it to the next pane, and the
+            # conversation can't take focus while the sidebar covers it. Drop focus, then fold.
+            self.window.set_focus(None)
             self.app_layout.set_show_sidebar(False)
+            if not self.editor.grab_focus():
+                # The conversation accepts focus once the fold animation ends.
+                deadline = GLib.get_monotonic_time() + 1_000_000
+
+                def retry():
+                    if self.window.get_focus() is not None or self.editor.grab_focus():
+                        return False
+                    return GLib.get_monotonic_time() < deadline
+                GLib.timeout_add(20, retry)
+            return
         self.editor.grab_focus()
 
     def set_app_mode(self, on):
@@ -183,8 +207,7 @@ class AppMode:
             if self.get_window_setting("maximized", False):
                 self.window.maximize()
             self.history.set_max_content_height(self.room)
-            if self.sessions is None:
-                self.load_sessions()
+            self.load_sessions()
         else:
             self.save_app_size()
             self.window.unfullscreen()
@@ -246,28 +269,67 @@ class AppMode:
     def draw_chats(self):
         if not self.app_mode:
             return
-        clear(self.chat_list)
         if self.sessions is None:
+            clear(self.chat_list)
+            self._chat_row_ids = ()
             self.chats_status.set_label("Loading conversations…")
             return
         query = self.chat_search.get_text().strip().casefold()
-        sessions = ranked(self.sessions, query, lambda s: (s.get("title") or s["sessionId"],))
+        sessions = ranked(self.sessions, query, lambda s: (
+            s.get("title") or s["sessionId"], driver_name(s["instance"]), s["instance"],
+            Path(s.get("cwd") or "").name))
+        truncated = len(sessions) > 80 or getattr(self.backend, "list_truncated", False)
+        self.chat_count.set_visible(truncated)
+        if len(sessions) > 80:
+            self.chat_count.set_label(f"Showing 80 of {len(sessions)} chats · Search to filter")
+        elif getattr(self.backend, "list_truncated", False):
+            self.chat_count.set_label("Showing the latest 500 chats from this agent")
         self.chats_status.set_label("No matching chats." if self.sessions else "No conversations yet.")
         today = datetime.date.today()
-        for session in sessions[:80]:
-            row = Gtk.ListBoxRow(tooltip_text=session.get("title") or "Untitled chat")
+        visible = sessions[:80]
+        target_ids = tuple(identity(s) for s in visible)
+        active = (self.backend.instance_id, self.backend.session)
+        if target_ids == getattr(self, "_chat_row_ids", ()):
+            # Update labels and selection in-place so scroll position and focus stay stable.
+            for idx, session in enumerate(visible):
+                row = self.chat_list.get_row_at_index(idx)
+                if row is None:
+                    break
+                row.session = session
+                title = session.get("title") or "Untitled chat"
+                row.set_tooltip_text(title)
+                new_day = day(session.get("updatedAt"), today)
+                if row.day_label != new_day:
+                    row.day_label = new_day
+                    self.chat_list.invalidate_headers()
+                stamp = local_time(session.get("updatedAt"))
+                detail = driver_name(session["instance"]) + (stamp.strftime(" · %H:%M") if stamp else "")
+                box = row.get_child()
+                box.get_first_child().set_label(title)
+                box.get_last_child().set_label(detail)
+                if identity(session) == active:
+                    self.chat_list.select_row(row)
+            return
+        vadj = self.chat_scroll.get_vadjustment() if hasattr(self, "chat_scroll") else None
+        saved_scroll = vadj.get_value() if vadj else 0
+        clear(self.chat_list)
+        self._chat_row_ids = target_ids
+        for session in visible:
+            title = session.get("title") or "Untitled chat"
+            row = Gtk.ListBoxRow(tooltip_text=title)
             row.session = session
             row.day_label = day(session.get("updatedAt"), today)
             box = Gtk.Box(orientation=VERTICAL, spacing=2, margin_top=3, margin_bottom=3)
-            box.append(Gtk.Label(label=session.get("title") or "Untitled chat", xalign=0,
-                                 ellipsize=Pango.EllipsizeMode.END))
-            stamp = str(session.get("updatedAt") or "")
-            if len(stamp) >= 16:
-                box.append(Gtk.Label(label=stamp[11:16], xalign=0, css_classes=["caption", "dim-label"]))
+            box.append(Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END))
+            stamp = local_time(session.get("updatedAt"))
+            detail = driver_name(session["instance"]) + (stamp.strftime(" · %H:%M") if stamp else "")
+            box.append(Gtk.Label(label=detail, xalign=0, css_classes=["caption", "dim-label"]))
             row.set_child(box)
             self.chat_list.append(row)
-            if session["sessionId"] == self.backend.session:
+            if identity(session) == active:
                 self.chat_list.select_row(row)
+        if vadj and saved_scroll > 0:
+            vadj.set_value(min(saved_scroll, max(0, vadj.get_upper() - vadj.get_page_size())))
 
     def chat_header(self, row, before):
         label = row.day_label
@@ -278,11 +340,10 @@ class AppMode:
 
     def open_chat(self, _, row):
         session = row.session
-        if session["sessionId"] == self.backend.session:
+        if identity(session) == (self.backend.instance_id, self.backend.session):
             self.focus_editor()
             return
-        if self.busy or self.recording:
-            self.notice("Finish the current request before switching chats.")
+        if self.navigation_blocked("switching chats"):
             self.draw_chats()
             return
         if self.saved_draft is None:
@@ -293,30 +354,26 @@ class AppMode:
         self.focus_editor()
 
     def new_chat(self):
-        if self.busy:
-            self.notice("Finish the current request before starting a new chat.")
+        """New Chat from the sidebar, the palette or Ctrl+N, in either layout."""
+        if not self.start_new_chat():
             return
-        self.reset()
-        self.chat_list.unselect_all()
+        if self.app_mode:
+            self.chat_list.unselect_all()
         self.focus_editor()
 
     def touch_session(self):
-        session_id = self.backend.session
-        if self.sessions is not None and session_id:
-            for item in self.sessions:
-                if item.get("sessionId") == session_id:
-                    item["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                    self.sessions.sort(key=lambda s: s.get("updatedAt") or "", reverse=True)
-                    self.draw_chats()
-                    return
-        self.sessions = None
+        if self.backend.session:
+            self.update_index(self.backend.instance_id, [{
+                "sessionId": self.backend.session, "title": getattr(self.backend, "title", None),
+                "cwd": self.backend.cwd, "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()
+            }])
         self.refresh_chats()
 
     def refresh_chats(self):
-        if self.app_mode and self.sessions is None:
+        if self.app_mode and self.backend.instance_id not in self.imported:
             self.load_sessions()
 
-    # In this chat
+    # Attachments and files in the conversation
 
     def draw_context(self):
         if not getattr(self, "app_mode", False):
@@ -345,6 +402,7 @@ class AppMode:
                 row = Adw.ActionRow(title=name, subtitle=summary(block), use_markup=False,
                                     title_lines=1, subtitle_lines=3)
                 row.add_prefix(Gtk.Image(icon_name=chip_icon(name, block)))
+                self.attachment_row_actions(row, name, block, items is self.items)
                 rows.append(row)
             self.context_box.append(rows)
         if files:
@@ -357,6 +415,7 @@ class AppMode:
                 button = Gtk.Button(label="Open", valign=Gtk.Align.CENTER, tooltip_text=str(path))
                 button.connect("clicked", self.open_mentioned, path)
                 row.add_suffix(button)
+                self.add_folder_action(row, path.parent)
                 rows.append(row)
             self.context_box.append(rows)
 

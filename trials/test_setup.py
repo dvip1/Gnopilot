@@ -1,0 +1,167 @@
+"""Run with trials/check. Simulated agents and an isolated desktop only."""
+from pathlib import Path
+import sys
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tests
+import doctor
+from launcher import Launcher, GLib, Gdk, Adw
+from agents import DRIVERS, Driver
+
+
+def action_rows(widget):
+    for child in widget:
+        if isinstance(child, Adw.ActionRow):
+            yield child
+        yield from action_rows(child)
+
+
+def run():
+    app = Launcher()
+    app.set_application_id("io.github.HermesLauncher.SetupTest")
+    app.bridge = Mock()
+    app.send_notification = Mock()
+    errors = []
+
+    def scenario():
+        while not app.window or not app.window.get_mapped():
+            yield
+        app.fill("Synthetic draft")
+        assert app.backend.unavailable
+        app.action()
+        assert app.agent_dialog and app.app_mode and not app.backend.process
+        app.choose_agent(None, "local")
+        while app.agent_dialog:
+            yield
+        assert app.local_only and app.input() == "Synthetic draft"
+        app.config = GLib.KeyFile()
+        app.config.load_from_file(str(app.preferences_path), GLib.KeyFileFlags.NONE)
+        app.local_only = False
+        app.init_agents()
+        assert app.local_only and not app.backend.process
+        app.fill("= 2+2")
+        assert app.rows[0][0] == "4"
+        app.fill("Synthetic draft")
+        # Test missing dependency notice, simulated install command and large text scaling without opening a session.
+        app.window.get_settings().set_property("gtk-xft-dpi", 150 * 1024)
+        with patch.object(doctor, "report", return_value={"checks": ["missing_typelib"], "agents": {}}), \
+                patch("onboarding.spawn_reaped") as spawned, \
+                patch("onboarding.terminal_wrap", return_value=["ptyxis", "--", "echo", "install"]):
+            DRIVERS["hermes"] = Driver("hermes", "Hermes", (), install=("echo", "install"),
+                                       install_hint="Simulated install")
+            app.show_setup()
+            titles = [r.get_title() for r in action_rows(app.agent_dialog)]
+            assert "Missing typelib" in titles, titles
+            app.show_install_command(None, DRIVERS["hermes"])
+            app.run_install_command(None, DRIVERS["hermes"])
+            spawned.assert_called_once()
+            app.agent_dialog.close()
+        while app.agent_dialog:
+            yield
+        app.window.get_settings().reset_property("gtk-xft-dpi")
+        app.show_setup()
+        DRIVERS["hermes"] = Driver("hermes", "Hermes", tuple(tests.command()))
+        app.choose_agent(None, "hermes")
+        while app.agent_dialog or not app.backend.initialized:
+            yield
+        assert not app.backend.session and app.input() == "Synthetic draft"
+        pixels = GLib.Bytes.new(bytes((50, 80, 125, 255)))
+        app.attach_texture(Gdk.MemoryTexture.new(1, 1, Gdk.MemoryFormat.R8G8B8A8, pixels, 4))
+        assert app.select_agent("agy")
+        while not app.backend.initialized:
+            yield
+        assert not app.backend.session and not app.backend.status.image
+        # 4.1 Before first chat: Agent default, unsupported env_var and terminal rows appear without creating a session.
+        app.show_setup()
+        titles = [r.get_title() for r in action_rows(app.agent_dialog)]
+        assert "Agent default" in titles, titles
+        assert "Credential fields unavailable" in titles, titles
+        assert "Sign in using Terminal" in titles, titles
+        assert not app.backend.session
+        app.agent_dialog.close()
+        while app.agent_dialog:
+            yield
+        app.action()
+        assert app.input() == "Synthetic draft" and app.items and not app.busy
+        assert app.chips.get_first_child().image_warning.get_visible()
+        app.remove_item(None, app.items[0])
+        # 4.4 Bridge OSError fallback completes turn with text without resending.
+        app.config.set_boolean("settings", "display-bridge", True)
+        with patch("launcher.Bridge", side_effect=OSError("no socket")):
+            app.prepare_bridge()
+            assert not app.backend.mcp_servers
+        app.action()
+        while not app.approvals:
+            yield
+        assert app.visual_bridge and app.backend.mcp_servers
+        app.decide(None, next(iter(app.approvals)), True)
+        while app.busy:
+            yield
+        assert app.backend.model == "a" and app.backend.status.commands == {"review": "review"}
+        # Local actions stay separate from advertised agent commands.
+        app.begin_search("/rev")
+        assert any(row[0] == "/review" for row in app.rows), app.rows
+        app.leave_search()
+        assert app.backend.set_model("b", lambda *_: app.update_agent_button())
+        while app.backend.pending:
+            yield
+        assert "Second" in app.agent_label.get_label()
+        # Signed-out (-32000) surfaces a chat-level Sign in action.
+        app.fill("auth")
+        app.action()
+        while app.busy:
+            yield
+        assert app.backend.status.auth == "unauthenticated"
+        assert app.offer_button.get_visible() and app.offer_button.get_label() == "Sign in"
+        app.fill("Next")
+        assert app.select_agent("hermes")
+        while not app.backend.initialized:
+            yield
+        app.fill("attached")
+        app.action()
+        while app.busy:
+            yield
+        assert app.last_answer == "[]"
+        app.fill("Remaining draft")
+        old = next(row for row in app.chat_list if row.session["instance"] == "agy")
+        app.open_chat(None, old)
+        while app.busy:
+            yield
+        assert app.backend.instance_id == "agy" and app.backend.session == "s"
+        assert app.input() == "Remaining draft"
+        assert not app.last_answer
+        app.show_setup()
+        assert app.agent_dialog
+        app.agent_dialog.close()
+        while app.agent_dialog:
+            yield
+        app.quit()
+
+    steps = scenario()
+
+    def advance():
+        try:
+            return next(steps, False) is None
+        except Exception as exc:
+            errors.append(exc)
+            app.quit()
+            return False
+
+    def timeout():
+        errors.append(TimeoutError(f"Setup stalled at {steps.gi_frame.f_lineno}"))
+        app.quit()
+
+    GLib.timeout_add(60, advance)
+    GLib.timeout_add_seconds(15, timeout)
+    app.run([sys.argv[0]])
+    if errors:
+        raise errors[0]
+    print("Setup, agent switching and resume passed")
+
+
+if __name__ == "__main__":
+    cmd = (sys.executable, str(Path(__file__).resolve().parents[1] / "test_backend.py"), "scripted", "ok")
+    with patch.dict(DRIVERS, hermes=Driver("hermes", "Hermes", ()),
+                    agy=Driver("agy", "Antigravity", cmd)):
+        run()

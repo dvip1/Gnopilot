@@ -2,7 +2,7 @@
 import difflib
 import os
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 import re
 import xml.etree.ElementTree as ET
 from itertools import groupby
@@ -14,7 +14,7 @@ from interactive import Card
 VERTICAL = Gtk.Orientation.VERTICAL
 CODE = '<span font_family="monospace" background="#808080" bgalpha="16%">'
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-INLINE = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+)\*\*")
+INLINE = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^)\n]+)\)")
 BULLET = re.compile(r"(?m)^([ \t]*)[-*+][ \t]+(?=\S)")
 NUMBERED = re.compile(r"(?m)^([ \t]*\d+[.)])[ \t]+")
 HEADING = re.compile(r"(?m)^(#{1,6})[ \t]+(.+)$")
@@ -22,6 +22,9 @@ HEADING = re.compile(r"(?m)^(#{1,6})[ \t]+(.+)$")
 
 PENDING = object()
 CARD = object()
+TABLE = object()
+TABLE_RULE = re.compile(r":?-{3,}:?")
+TOOL_OUTPUT_LIMIT = 16000
 
 
 def blocks(text, streaming=False):
@@ -55,22 +58,87 @@ def blocks(text, streaming=False):
         yield None, tail.strip("\n")
 
 
-def prose_markup(text):
-    """Escape before inserting Pango tags. Never parse user HTML or style code as prose."""
-    def inline(match):
-        if match[1] is not None:
-            return CODE + match[1] + "</span>"
-        return "<b>" + match[2] + "</b>"
+def web_link(url):
+    if any(c.isspace() or ord(c) < 32 or c in '\\"<>\x7f' for c in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme in ("https", "http") and bool(parsed.hostname)
+    except ValueError:
+        return False
 
+
+def inline_markup(text, links=False):
+    parts = []
+    offset = 0
+    for match in INLINE.finditer(text):
+        parts.append(GLib.markup_escape_text(text[offset:match.start()]))
+        code, bold, label, url = match.groups()
+        if code is not None:
+            part = CODE + GLib.markup_escape_text(code) + "</span>"
+        elif bold is not None:
+            part = "<b>" + GLib.markup_escape_text(bold) + "</b>"
+        elif web_link(url):
+            label = GLib.markup_escape_text(label)
+            part = f'<a href="{GLib.markup_escape_text(url)}">{label}</a>' if links else label
+        else:
+            part = GLib.markup_escape_text(match[0])
+        parts.append(part)
+        offset = match.end()
+    parts.append(GLib.markup_escape_text(text[offset:]))
+    return "".join(parts)
+
+
+def prose_markup(text, links=False):
+    """Escape model content before inserting Pango or Gtk.Label markup."""
     def heading(match):
         size = ("x-large", "large", "medium")[min(len(match[1]), 3) - 1]
         return f'<span size="{size}" weight="bold">{match[2]}</span>'
 
-    text = GLib.markup_escape_text(text)
+    text = inline_markup(text, links)
     text = BULLET.sub(r"\1•  ", text)
     text = NUMBERED.sub(r"<b>\1</b>  ", text)
-    text = INLINE.sub(inline, text)
     return HEADING.sub(heading, text)
+
+
+def table_cells(line):
+    line = line.strip()
+    if "|" not in line:
+        return []
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|") and not line.endswith(r"\|"):
+        line = line[:-1]
+    return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", line)]
+
+
+def markdown_tables(text, streaming=False):
+    """Split prose into pipe tables and text once the delimiter line is complete."""
+    lines = text.split("\n")
+    stable = len(lines) - int(streaming)
+    start = index = 0
+    while index + 1 < stable:
+        header = table_cells(lines[index])
+        rule = table_cells(lines[index + 1])
+        if not (header and len(header) == len(rule) and all(TABLE_RULE.fullmatch(c) for c in rule)):
+            index += 1
+            continue
+        prose = "\n".join(lines[start:index]).strip("\n")
+        if prose:
+            yield None, prose
+        rows = [header]
+        index += 2
+        while index < stable:
+            row = table_cells(lines[index])
+            if len(row) != len(header):
+                break
+            rows.append(row)
+            index += 1
+        yield TABLE, rows
+        start = index
+    prose = "\n".join(lines[start:]).strip("\n")
+    if prose:
+        yield None, prose
 
 
 def markup(text):
@@ -86,7 +154,7 @@ def selectable(*styles):
 
 VISUAL_HINT = """
 
-[Hermes GUI formatting preference, unless the user requests otherwise: Keep simple replies short. For comparisons, numeric charts or procedures, include a fenced ```hermes-html block with one plain element: <table><tr><th>Label</th><th>Value</th></tr><tr><td>A</td><td>12</td></tr></table>, or <ol><li>First step</li><li>Next step</li></ol>. For bars use <table data-view="bars"> with two columns, units in the header and nonnegative numbers only in column two. Use real data only. Text only in cells, escape ampersands, no styles or scripts. Max 20 rows and 6 columns.]"""
+[Launcher GUI formatting preference, unless the user requests otherwise: Keep simple replies short. For comparisons, numeric charts or procedures, include a fenced ```hermes-html block with one plain element: <table><tr><th>Label</th><th>Value</th></tr><tr><td>A</td><td>12</td></tr></table>, or <ol><li>First step</li><li>Next step</li></ol>. For bars use <table data-view="bars"> with two columns, units in the header and nonnegative numbers only in column two. Use real data only. Text only in cells, escape ampersands, no styles or scripts. Max 20 rows and 6 columns.]"""
 
 
 def visual_data(body):
@@ -127,8 +195,38 @@ def visual_data(body):
     return "table", rows
 
 
+class CopyButton(Gtk.Button):
+    def __init__(self, label, content, *styles):
+        super().__init__(label=label, css_classes=["flat", *styles], focus_on_click=False)
+        self.idle_label = label
+        self.timeout = None
+        self.connect("clicked", self.copy, content)
+
+    def copy(self, button, content):
+        self.get_clipboard().set(content())
+        self.reset()
+        self.set_label("Copied")
+        self.add_css_class("done")
+        self.timeout = GLib.timeout_add(1400, self.restore)
+
+    def restore(self):
+        self.timeout = None
+        self.set_label(self.idle_label)
+        self.remove_css_class("done")
+        return GLib.SOURCE_REMOVE
+
+    def reset(self):
+        if self.timeout is not None:
+            GLib.source_remove(self.timeout)
+            self.restore()
+
+    def do_unroot(self):
+        self.reset()
+        Gtk.Button.do_unroot(self)
+
+
 class Visual(Gtk.Box):
-    def __init__(self, kind, rows):
+    def __init__(self, kind, rows, markdown=False):
         super().__init__(orientation=VERTICAL, spacing=8, css_classes=["visual"])
         grid = Gtk.Grid(row_spacing=8 if kind == "steps" else 0, column_spacing=6)
         if kind == "table":
@@ -143,11 +241,17 @@ class Visual(Gtk.Box):
             if kind == "steps":
                 grid.attach(Gtk.Label(label=str(i+1), valign=Gtk.Align.START, css_classes=["node"]), 0, i, 1, 1)
             elif kind == "bars" and i:
-                grid.attach(Gtk.ProgressBar(fraction=float(row[1])/peak, hexpand=True,
-                                            valign=Gtk.Align.CENTER), 1, i, 1, 1)
+                bar = Gtk.ProgressBar(fraction=float(row[1])/peak, hexpand=True,
+                                      valign=Gtk.Align.CENTER)
+                bar.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.VALUE_TEXT],
+                                    [f"{row[0]} ({rows[0][1]})", row[1]])
+                grid.attach(bar, 1, i, 1, 1)
             for j, value in enumerate(row):
                 cell = selectable("cell" if kind != "steps" else "answer")
-                cell.set_text(value)
+                if markdown:
+                    cell.set_markup(inline_markup(value, links=True))
+                else:
+                    cell.set_text(value)
                 cell.set_hexpand(kind != "bars")
                 cell.set_max_width_chars(24 if kind == "bars" else 60)
                 if kind == "table":
@@ -158,10 +262,10 @@ class Visual(Gtk.Box):
                     cell.set_xalign(1)
                 col = {"steps": 1, "bars": j*2, "table": j}[kind]
                 grid.attach(cell, col, i, 1, 1)
-        copy = Gtk.Button(label="Copy " + kind, halign=Gtk.Align.END, css_classes=["flat", "caption"])
         text = "\n".join(f"{i+1}. {r[0]}" if kind == "steps" else "\t".join(r) for i, r in enumerate(rows))
-        copy.connect("clicked", lambda button: self.get_clipboard().set(text))
-        self.append(copy)
+        actions = Gtk.Box(halign=Gtk.Align.END, css_classes=["answer-actions"])
+        actions.append(CopyButton("Copy " + kind, lambda: text, "caption"))
+        self.append(actions)
 
 
 class CodeBlock(Gtk.Box):
@@ -171,27 +275,10 @@ class CodeBlock(Gtk.Box):
         self.language = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.END,
                                   css_classes=["caption", "dim-label"])
         bar.append(self.language)
-        copy = Gtk.Button(label="Copy code", css_classes=["flat"], focus_on_click=False)
-        copy.connect("clicked", self.copy_code)
-        bar.append(copy)
-        self.append(bar)
         self.body = selectable("monospace")
+        bar.append(CopyButton("Copy code", self.body.get_text))
+        self.append(bar)
         self.append(self.body)
-        self.timeout = None
-
-    def copy_code(self, button):
-        def restore():
-            button.set_label("Copy code")
-            button.remove_css_class("done")
-            self.timeout = None
-            return False
-
-        self.get_clipboard().set(self.body.get_text())
-        button.set_label("Copied")
-        button.add_css_class("done")
-        if self.timeout:
-            GLib.source_remove(self.timeout)
-        self.timeout = GLib.timeout_add(1400, restore)
 
 
 # Only offer local documents and media, never arbitrary URI schemes or launchers.
@@ -256,12 +343,20 @@ class AnswerView(Gtk.Box):
                 body = parts[index][1]
                 if self.host.eligible(body, replay):
                     parts[index] = CARD, body
+        source_parts = parts
+        parts = [
+            part
+            for i, (lang, body) in enumerate(source_parts)
+            for part in (markdown_tables(body, streaming and i == len(source_parts) - 1
+                                          and not text.endswith("\n"))
+                         if lang is None else [(lang, body)])
+        ]
         for i, (lang, body) in enumerate(parts):
             if i < len(self.parts):
                 widget, old = self.parts[i]
                 if old == (lang, body):
                     continue
-                if lang in ("hermes-html", CARD) or lang != old[0]:
+                if lang in ("hermes-html", CARD, TABLE) or lang != old[0]:
                     while len(self.parts) > i:
                         self.remove(self.parts.pop()[0])
             if i == len(self.parts):
@@ -271,6 +366,8 @@ class AnswerView(Gtk.Box):
                     source.language.set_text("HTML")
                     source.body.set_text(body)
                     widget = Card(self.host, body, source)
+                elif lang is TABLE:
+                    widget = Visual("table", body, markdown=True)
                 elif data:
                     widget = Visual(*data)
                 elif lang in (None, PENDING):
@@ -282,7 +379,7 @@ class AnswerView(Gtk.Box):
             if lang is PENDING:
                 widget.set_text("Preparing visual…")
             elif lang is None:
-                widget.set_markup(prose_markup(body))
+                widget.set_markup(prose_markup(body, links=True))
             elif isinstance(widget, CodeBlock):
                 widget.language.set_text(lang or "Code")
                 widget.body.set_text(body)
@@ -290,7 +387,7 @@ class AnswerView(Gtk.Box):
         while len(self.parts) > len(parts):
             self.remove(self.parts.pop()[0])
 
-        paths = [] if streaming else reply_files(parts)
+        paths = [] if streaming else reply_files(source_parts)
         for path in list(self.files):
             if path not in paths:
                 self.remove(self.files.pop(path))
@@ -354,10 +451,13 @@ class Tool(Gtk.Expander):
         head.append(self.state)
         head.append(self.title)
         self.body = selectable("monospace", "tool-body")
-        super().__init__(label_widget=head, child=self.body, css_classes=["tool"])
+        output = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    max_content_height=240, propagate_natural_height=True)
+        super().__init__(label_widget=head, child=output, css_classes=["tool"])
         self.data = {}
 
     def update(self, call, motion):
+        was_failed = self.data.get("status") == "failed"
         self.data.update({k: v for k, v in call.items() if v is not None})
         status = self.data.get("status", "in_progress")
         self.state.set_transition_duration(180 if motion else 0)
@@ -367,7 +467,13 @@ class Tool(Gtk.Expander):
         title = self.data.get("title", "Tool")
         self.title.set_text(title)
         self.title.set_tooltip_text(title + " · " + status.replace("_", " "))
-        self.body.set_text(tool_text(self.data) or title)
+        output = tool_text(self.data) or title
+        if len(output) > TOOL_OUTPUT_LIMIT:
+            half = TOOL_OUTPUT_LIMIT // 2
+            output = output[:half] + "\n… Output truncated …\n" + output[-half:]
+        self.body.set_text(output)
+        if status == "failed" and not was_failed:
+            self.set_expanded(True)
         return status
 
     def completed(self):
@@ -428,5 +534,3 @@ class Answers:
         status = card.update(call, self.root.has_css_class("motion"))
         if len(run.cards) > 1 and card.completed() != was_done:
             run.regroup()
-        if status in ("pending", "in_progress"):
-            self.status.set_label("Working…")

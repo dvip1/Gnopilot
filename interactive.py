@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 
-from gi.repository import Adw, Gtk, GLib, Pango
+from gi.repository import Adw, Gtk, GLib, Pango, Gdk
 
 from actions import hermes_home
 
@@ -42,7 +42,7 @@ class CardHost:
         self.ready = False
         self.checking = False
         self.receipts = Path(GLib.get_user_state_dir()) / 'hermes-launcher' / 'completed-cards'
-        if skill_file().is_file() and self.enabled():
+        if self.enabled():
             self.probe()
 
     def enabled(self):
@@ -70,19 +70,25 @@ class CardHost:
         threading.Thread(target=check, daemon=True).start()
 
     def advertised(self):
-        return self.ready and self.enabled() and skill_file().is_file()
+        return (self.render_available() and self.app.backend.driver.id == 'hermes'
+                and skill_file().is_file())
+
+    def render_available(self):
+        return self.ready and self.enabled()
 
     def eligible(self, body, replay):
         # ACP replay has no stop reason. Store a digest only after a successful live turn.
-        if not self.enabled() or not document_title(body):
+        if not self.render_available() or not document_title(body):
             return False
         backend = self.app.backend
         session = (backend.loading or backend.session) if replay else backend.session
         if not session:
             return False
-        receipt = self.receipts / sha256((session + '\0' + body).encode()).hexdigest()
+        instance = getattr(backend, 'instance_id', None) or 'hermes'
+        receipt = self.receipts / sha256((instance + '\0' + session + '\0' + body).encode()).hexdigest()
         if replay:
-            return receipt.is_file()
+            legacy = self.receipts / sha256((session + '\0' + body).encode()).hexdigest()
+            return receipt.is_file() or (instance == 'hermes' and legacy.is_file())
         try:
             self.receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
             receipt.touch(mode=0o600)
@@ -122,7 +128,7 @@ class Card(Gtk.Box):
         self.append(self.source)
 
     def start(self, *_):
-        if not self.host.advertised():
+        if not self.host.render_available():
             self.stop('Interactive replies are disabled or isolation is unavailable.')
             return
         self.host.stop()
@@ -207,6 +213,15 @@ class Card(Gtk.Box):
         self.view.set_vexpand(True)
         layout.set_content(self.view)
         dialog.connect('close-request', self.collapse)
+        def close_on_key(_, key, code, mods):
+            if key == Gdk.KEY_Escape or (key == Gdk.KEY_w and mods & Gdk.ModifierType.CONTROL_MASK):
+                dialog.close()
+                return True
+            return False
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect('key-pressed', close_on_key)
+        dialog.add_controller(keys)
         dialog.present()
 
     def collapse(self, dialog):
