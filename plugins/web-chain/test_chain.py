@@ -1,4 +1,4 @@
-"""Run with hermes --run-module unittest discover -s web-chain."""
+"""Run with hermes --run-module unittest discover -s plugins/web-chain."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase

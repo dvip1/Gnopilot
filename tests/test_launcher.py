@@ -1,14 +1,19 @@
 #!/usr/bin/python3
 """Run headless checks, or pass --gui for a real GTK smoke test."""
 import json
-import tempfile
-from actions import calculate, files, attachment, skills, hermes_home
-import sys
-import unittest
-from unittest.mock import Mock, patch
-import subprocess
 import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from gnopilot.actions import calculate, files, attachment, skills, hermes_home
 
 
 def fake():
@@ -80,12 +85,12 @@ if __name__ == "__main__" and sys.argv[1:2] == ["fake"]:
     fake()
     sys.exit()
 
-from launcher import companion, Launcher, Hermes, GLib, Gtk, CSS, tool_text, Pango, Gdk, Gio
-from answers import reply_files, blocks, markup, visual_data, Visual, CodeBlock, PENDING
-from interactive import document_title, CardHost
-from desktop import recording_level
-from palette import ranked
-from shortcuts import LOCAL, KEYS, local_action, capture_label
+from gnopilot.launcher import companion, Launcher, Hermes, GLib, Gtk, CSS, tool_text, Pango, Gdk, Gio
+from gnopilot.answers import reply_files, blocks, markup, visual_data, Visual, CodeBlock, PENDING
+from gnopilot.interactive import document_title, CardHost
+from gnopilot.desktop import recording_level
+from gnopilot.palette import ranked
+from gnopilot.shortcuts import LOCAL, KEYS, local_action, capture_label
 
 
 def command():
@@ -211,7 +216,7 @@ class Shortcuts(unittest.TestCase):
                        XDG_CONFIG_HOME=home + "/config", GSETTINGS_BACKEND="memory",
                        DBUS_SESSION_BUS_ADDRESS="unix:path=" + home + "/no-session")
             result = subprocess.run([sys.executable, "-c", INSTALL_CHECK],
-                                    cwd=Path(__file__).parent, env=env,
+                                    cwd=ROOT, env=env,
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -220,7 +225,7 @@ INSTALL_CHECK = """
 import runpy,sys,gi
 gi.require_version('Gtk','4.0')
 from gi.repository import Gio, Gtk
-from shortcuts import SCHEMA, KEY, TOGGLE, capture_path
+from gnopilot.shortcuts import SCHEMA, KEY, TOGGLE, capture_path
 settings = Gio.Settings.new(SCHEMA)
 def read(path):
     return Gio.Settings.new_with_path(SCHEMA+'.custom-keybinding',path)
@@ -236,9 +241,9 @@ assert installed['desktop'].read_text().endswith(' %U'+chr(10))
 assert '%U' not in installed['startup'].read_text()
 assert (installed['extension'] / 'pip-symbolic.svg').is_file()
 icon = dest.parent / installed['app_icon']
-assert icon.is_file() and (dest / 'companion.py').is_file()
+assert icon.is_file() and (dest / 'gnopilot/companion.py').is_file()
 assert (dest / 'current').is_symlink()
-for mod in ('agents.py', 'doctor.py', 'history.py', 'installer.py', 'mcp_bridge.py', 'onboarding.py'):
+for mod in ('gnopilot/agents.py', 'gnopilot/doctor.py', 'gnopilot/history.py', 'gnopilot/installer.py', 'gnopilot/mcp_bridge.py', 'gnopilot/onboarding.py'):
     assert (dest / mod).is_symlink() and (dest / 'current' / mod).is_file()
 assert (dest / 'icons/hicolor/scalable/status/hermes-pip-working-symbolic.svg').is_file()
 assert len(settings.get_strv(KEY)) == 4
@@ -437,7 +442,7 @@ class Tests(unittest.TestCase):
             self.client.instance_id = "hermes"
             self.assertTrue(host.eligible(legacy_body, True))
             # Replay stays eligible even when the Hermes skill file is absent.
-            with patch("interactive.skill_file", return_value=Path(folder) / "missing.md"):
+            with patch("gnopilot.interactive.skill_file", return_value=Path(folder) / "missing.md"):
                 self.assertFalse(host.advertised())
                 self.assertTrue(host.eligible(body, True))
             self.client.loading = "other"
@@ -481,7 +486,7 @@ class Tests(unittest.TestCase):
                 self.assertEqual(skills(), ["demo"])
 
     def test_modal_refcount(self):
-        from desktop import Desktop
+        from gnopilot.desktop import Desktop
         class Dummy(Desktop):
             def __init__(self):
                 self._modals = set()
@@ -499,7 +504,7 @@ class Tests(unittest.TestCase):
 
     def test_open_mentioned_revalidates(self):
         from unittest.mock import patch
-        from appmode import AppMode
+        from gnopilot.appmode import AppMode
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp).resolve() / "report.pdf"
             path.touch()

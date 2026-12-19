@@ -3,10 +3,10 @@
 
 Run headless checks from the repository root:
 
-    /usr/bin/python3 trials/test_interactions.py
+    /usr/bin/python3 tests/test_interactions.py
 
-Pass --gui on an isolated display with a private session bus (see plan.md) for the GTK scenario.
-Everything uses the fake agent from tests.py and synthetic text; no clipboard contents are read.
+Pass --gui on an isolated display with a private session bus (see docs/plans/plan.md) for the GTK scenario.
+Everything uses the fake agent from tests/test_launcher.py and synthetic text; no clipboard contents are read.
 """
 import re
 import sys
@@ -18,11 +18,10 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import tests  # noqa: E402  (fake agent command and GTK setup)
-from launcher import CSS, PHASES, PHASE_TEXT, Launcher, Hermes, Adw, GLib, Gtk, Gdk  # noqa: E402
-import companion  # noqa: E402
-import desktop  # noqa: E402
-from shortcuts import LOCAL, KEYS, action_tip, binding_label  # noqa: E402
+from tests import test_launcher as tests  # noqa: E402  (fake agent command and GTK setup)
+from gnopilot.launcher import CSS, PHASES, PHASE_TEXT, Launcher, Hermes, Adw, GLib, Gtk, Gdk  # noqa: E402
+from gnopilot import companion, desktop, launcher as launcher_mod, shortcuts  # noqa: E402
+from gnopilot.shortcuts import LOCAL, KEYS, action_tip, binding_label  # noqa: E402
 
 
 def rules(css):
@@ -46,7 +45,6 @@ class Headless(unittest.TestCase):
                          "Attach selected text (Alt+S · Ctrl+Copilot from any app)")
         self.assertEqual(action_tip("Agent", "nothing"), "Agent")
         # No start-view prose names one agent while another is active.
-        import shortcuts
         self.assertFalse(hasattr(shortcuts, "empty_hint"))
         self.assertEqual(binding_label("<Shift><Super>F23"), "Copilot")
         self.assertEqual(binding_label("not a binding"), "not a binding")
@@ -59,8 +57,7 @@ class Headless(unittest.TestCase):
 
     def test_phases_are_static(self):
         # Status text is derived from events, never chosen at random.
-        import launcher
-        self.assertFalse(hasattr(launcher, "WORKING"))
+        self.assertFalse(hasattr(launcher_mod, "WORKING"))
         self.assertEqual(PHASE_TEXT["Restoring conversation…"], "restoring")
         for phase in ("connecting", "waiting", "thinking", "writing", "tool", "approval", "stopping"):
             self.assertIn(phase, PHASES)

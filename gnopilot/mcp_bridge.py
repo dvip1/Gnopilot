@@ -15,7 +15,7 @@ import tempfile
 import threading
 
 try:
-    from doctor import VERSION
+    from .doctor import VERSION
 except ImportError:
     VERSION = os.environ.get('LAUNCHER_VERSION', '1')
 

@@ -1,10 +1,17 @@
-from history import History, identity, local_time
+from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
 import os
 import time
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from gnopilot.history import History, identity, local_time
 
 
 class Metadata(unittest.TestCase):

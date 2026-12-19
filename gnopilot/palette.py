@@ -5,12 +5,12 @@ from pathlib import Path
 import time
 
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
-from actions import calculate, files, skills
-from agents import driver_name
-from desktop import background
-from history import History, local_time
+from .actions import calculate, files, skills
+from .agents import driver_name
+from .desktop import background
+from .history import History, local_time
 import sqlite3
-from shortcuts import LOCAL, local_action
+from .shortcuts import LOCAL, local_action
 
 ACTIONS = {
     'selection': 'Attach selected text', 'clipboard': 'Attach copied text',

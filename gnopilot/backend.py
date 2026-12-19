@@ -10,8 +10,8 @@ import threading
 
 from gi.repository import GLib
 
-from agents import DRIVERS, Status, auth_method_kind, environment, mapping, records
-from doctor import VERSION
+from .agents import DRIVERS, Status, auth_method_kind, environment, mapping, records
+from .doctor import VERSION
 
 
 # Bound both byte count and message count. An outgoing prompt can contain eight

@@ -9,7 +9,7 @@ from itertools import groupby
 
 from gi.repository import Adw, Gtk, GLib, Pango, Gio
 
-from interactive import Card
+from .interactive import Card
 
 VERTICAL = Gtk.Orientation.VERTICAL
 CODE = '<span font_family="monospace" background="#808080" bgalpha="16%">'

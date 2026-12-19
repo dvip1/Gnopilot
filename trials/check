@@ -28,11 +28,11 @@ run_fixture() (
         sleep 0.1
     done
 )
-run_fixture tests.py
-run_fixture -m unittest test_backend test_history test_bridge test_installer
-run_fixture trials/test_interactions.py
-run_fixture gui -m unittest test_answers test_desktop
-run_fixture gui tests.py --gui --seatless
-run_fixture gui trials/test_interactions.py --gui
-run_fixture gui trials/test_setup.py
+run_fixture tests/test_launcher.py
+run_fixture -m unittest tests.test_backend tests.test_history tests.test_bridge tests.test_installer
+run_fixture tests/test_interactions.py
+run_fixture gui -m unittest tests.test_answers tests.test_desktop
+run_fixture gui tests/test_launcher.py --gui --seatless
+run_fixture gui tests/test_interactions.py --gui
+run_fixture gui tests/test_setup.py
 run_fixture gui trials/isolation.py

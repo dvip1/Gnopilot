@@ -4,9 +4,14 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import unittest
 
-from mcp_bridge import Bridge, LIMIT, strip_hint, visual
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from gnopilot.mcp_bridge import Bridge, LIMIT, strip_hint, visual
 
 
 class DisplayBridge(unittest.TestCase):

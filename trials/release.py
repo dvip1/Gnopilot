@@ -13,8 +13,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from doctor import VERSION
-import installer
+from gnopilot.doctor import VERSION
+from gnopilot import installer
 
 
 def ship_paths():
@@ -88,11 +88,11 @@ def verify_archive(archive: Path, sums: Path):
         # 2. Simulate upgrade from an edited/newer source tree, then roll back cleanly.
         upgraded = tmp_path / "upgrade-src"
         subprocess.run(["cp", "-a", str(pkg), str(upgraded)], check=True)
-        (upgraded / "release_note_marker.py").write_text("MARKER = 2\n")
+        (upgraded / "gnopilot/release_note_marker.py").write_text("MARKER = 2\n")
         old_target = (home / "data/gnopilot/current").resolve()
         run(str(upgraded / "setup"), "--no-key")
         assert (home / "data/gnopilot/current").resolve() != old_target
-        assert (home / "data/gnopilot/current/release_note_marker.py").is_file()
+        assert (home / "data/gnopilot/current/gnopilot/release_note_marker.py").is_file()
         run(str(pkg / "setup"), "--rollback")
         assert (home / "data/gnopilot/current").resolve() == old_target
         # 3. Uninstall cleanly.

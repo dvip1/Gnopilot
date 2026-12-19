@@ -7,17 +7,17 @@ import shutil
 from pathlib import Path
 import sys
 import os
-from doctor import VERSION
-from installer import Transaction, cleanup_temp, encoded, locked, modules, preflight, prune_releases, stage
+from gnopilot.doctor import VERSION
+from gnopilot.installer import Transaction, cleanup_temp, encoded, locked, modules, preflight, prune_releases, stage
 
 if '--doctor' in sys.argv[1:]:
-    from doctor import main
+    from gnopilot.doctor import main
     sys.exit(main([arg for arg in sys.argv[1:] if arg != '--doctor']))
 
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, Gtk, Gdk
-from shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, LEGACY_BASE, LEGACY_TOGGLE, capture_path, is_copilot, capture_label
+from gnopilot.shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, LEGACY_BASE, LEGACY_TOGGLE, capture_path, is_copilot, capture_label
 
 parser = argparse.ArgumentParser()
 maintenance = parser.add_mutually_exclusive_group()
@@ -100,9 +100,10 @@ try:
                     releases.rmdir()
                 except OSError:
                     pass
-            icons_dir = dest / 'icons'
-            if icons_dir.is_dir() and not icons_dir.is_symlink():
-                shutil.rmtree(icons_dir, ignore_errors=True)
+            for folder in ('icons', 'gnopilot'):
+                target_dir = dest / folder
+                if target_dir.is_dir() and not target_dir.is_symlink():
+                    shutil.rmtree(target_dir, ignore_errors=True)
             if extension.is_dir():
                 if shutil.which("gnome-extensions"):
                     subprocess.run(["gnome-extensions", "disable", uuid], check=False)
@@ -120,7 +121,7 @@ if args.voice and not shutil.which("uv"):
 external = {}
 if args.interactive:
     gi.require_version("Adw", "1")
-    from interactive import skill_file
+    from gnopilot.interactive import skill_file
     target = skill_file()
     # Upgrade only known, unmodified launcher files. Check every file before writing.
     directory = source / "skills/generative-ui"

@@ -9,7 +9,7 @@ import threading
 
 from gi.repository import Adw, Gtk, GLib, Pango, Gdk
 
-from actions import hermes_home
+from .actions import hermes_home
 
 LEGACY_HINT = """
 
@@ -145,7 +145,7 @@ class Card(Gtk.Box):
         self.host.stop()
         self.host.active = self
         try:
-            import card_web
+            from . import card_web
             view = self.view = card_web.make_view()
             view.set_size_request(-1, 400)
             view.set_hexpand(True)

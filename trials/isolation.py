@@ -8,10 +8,10 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gi
 gi.require_version("Adw", "1")
-from card_web import GLib, load, make_view, probe, theme
+from gnopilot.card_web import GLib, load, make_view, probe, theme
 from gi.repository import Adw, Gdk, Gtk
-from answers import AnswerView, CodeBlock
-from interactive import Card, CardHost
+from gnopilot.answers import AnswerView, CodeBlock
+from gnopilot.interactive import Card, CardHost
 from unittest.mock import Mock, patch
 
 
@@ -67,7 +67,7 @@ class Isolation(unittest.TestCase):
         app = Mock()
         app.backend.instance_id = 'hermes'
         app.backend.session = app.backend.loading = 'sandbox-test'
-        with tempfile.TemporaryDirectory() as folder, patch('interactive.skill_file', return_value=Path(__file__)), \
+        with tempfile.TemporaryDirectory() as folder, patch('gnopilot.interactive.skill_file', return_value=Path(__file__)), \
                 patch.object(CardHost, 'probe'):
             host = CardHost(app)
             host.ready = True
@@ -93,7 +93,7 @@ class Isolation(unittest.TestCase):
             second = replay.get_first_child()
             self.assertIsNone(second.view)
             # Replay works independently of whether the Hermes skill file is installed.
-            with patch('interactive.skill_file', return_value=Path(folder) / 'missing.md'):
+            with patch('gnopilot.interactive.skill_file', return_value=Path(folder) / 'missing.md'):
                 self.assertFalse(host.advertised())
                 skillless = AnswerView(body, self.fail, host, replay=True)
                 self.assertIsInstance(skillless.get_first_child(), Card)

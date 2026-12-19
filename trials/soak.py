@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from gi.repository import GLib
-from backend import Hermes
+from gnopilot.backend import Hermes
 
 
 def fake_soak_agent():

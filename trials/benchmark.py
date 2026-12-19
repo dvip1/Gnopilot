@@ -65,7 +65,7 @@ def summarize(samples):
 
 
 def fake_command():
-    return [sys.executable, str(ROOT / "tests.py"), "fake", "deepseek:deepseek-v4-flash"]
+    return [sys.executable, str(ROOT / "tests/test_launcher.py"), "fake", "deepseek:deepseek-v4-flash"]
 
 
 def cleanup_profile(profile: Path):
@@ -219,7 +219,7 @@ def wait_for_focus(window, editor, on_done, *, require_transition=False):
 
 def worker_cold(t0_ns: int):
     sys.path.insert(0, str(ROOT))
-    from launcher import GLib, Hermes, Launcher
+    from gnopilot.launcher import GLib, Hermes, Launcher
 
     t_import_ns = time.monotonic_ns()
     app = Launcher()
@@ -253,7 +253,7 @@ def worker_cold(t0_ns: int):
 
 def worker_warm_server():
     sys.path.insert(0, str(ROOT))
-    from launcher import GLib, Hermes, Launcher
+    from gnopilot.launcher import GLib, Hermes, Launcher
 
     app = Launcher()
     app.backend = Hermes(app.event, fake_command())
@@ -377,7 +377,7 @@ def worker_warm_server():
 
 def worker_reply(runs: int):
     sys.path.insert(0, str(ROOT))
-    from launcher import GLib, Hermes, Launcher
+    from gnopilot.launcher import GLib, Hermes, Launcher
 
     app = Launcher()
     app.backend = Hermes(app.event, fake_command())
@@ -708,7 +708,7 @@ def collect_meta():
         "seat_capabilities": int(seat.get_capabilities()) if seat else 0,
         "machine": platform.machine(),
         "kernel": platform.release(),
-        "fake_agent": "tests.py fake deepseek:deepseek-v4-flash",
+        "fake_agent": "tests/test_launcher.py fake deepseek:deepseek-v4-flash",
         "fake_prompt": FAKE_PROMPT,
     }
 

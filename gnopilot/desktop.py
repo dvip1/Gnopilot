@@ -13,10 +13,10 @@ import uuid
 
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
-from actions import attachment, transcribe
-from answers import CopyButton, export_file
-from doctor import VERSION
-from shortcuts import LOCAL, CAPTURES, configured
+from .actions import attachment, transcribe
+from .answers import CopyButton, export_file
+from .doctor import VERSION
+from .shortcuts import LOCAL, CAPTURES, configured
 
 BRIDGE = 'io.github.Gnopilot.Bridge'
 OBJECT = '/io/github/Gnopilot/Bridge'
@@ -341,7 +341,7 @@ class Desktop:
     def inform(self, title, state):
         if not self.window.get_visible() and self.get_setting('notify'):
             note = Gio.Notification.new(title)
-            icon = Path(__file__).resolve().parent / 'icons/hicolor/scalable/status' / f'hermes-pip-{state}.svg'
+            icon = Path(__file__).resolve().parents[1] / 'icons/hicolor/scalable/status' / f'hermes-pip-{state}.svg'
             note.set_icon(Gio.FileIcon.new(Gio.File.new_for_path(str(icon))))
             note.set_default_action('app.show')
             self.send_notification('gnopilot-turn', note)

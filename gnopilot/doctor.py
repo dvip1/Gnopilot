@@ -47,7 +47,7 @@ def report():
     else:
         result['installed'] = 'absent'
     if release.is_symlink():
-        from installer import verify_release
+        from .installer import verify_release
         try:
             pointer = release.readlink()
             label = pointer.name
@@ -70,7 +70,7 @@ def report():
             except (OSError, KeyError, TypeError, ValueError):
                 result['shell_installed'] = 'unknown'
             break
-    from agents import DRIVERS, Status
+    from .agents import DRIVERS, Status
     for agent in ('hermes', 'agy'):
         status = Status(installed=bool(DRIVERS[agent].resolve()))
         result['agents'][agent] = 'installed' if status.installed else 'missing_cli'

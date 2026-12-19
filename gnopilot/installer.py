@@ -11,11 +11,15 @@ import tempfile
 
 
 def modules(source):
-    """Ship every application module, but never tests or developer trials."""
-    files = [p.name for p in source.glob('*.py') if not p.name.startswith('test')]
-    files.extend(('studio.css', 'studio.js'))
+    """Ship the launcher entrypoint, gnopilot package, web assets and icons — never tests or trials."""
+    files = ['launcher.py']
+    pkg = source / 'gnopilot'
+    if pkg.is_dir():
+        files.extend(str(p.relative_to(source)) for p in pkg.rglob('*.py')
+                     if '__pycache__' not in p.parts and not p.name.startswith('test'))
+    files.extend(('gnopilot/assets/studio.css', 'gnopilot/assets/studio.js'))
     files.extend(str(p.relative_to(source)) for p in (source / 'icons').rglob('*.svg'))
-    return sorted(files)
+    return sorted(set(files))
 
 
 def preflight(requirements):

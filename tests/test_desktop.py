@@ -2,16 +2,21 @@
 import base64
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Adw, Gtk, GLib, Gio, Gdk
-from desktop import Desktop
+from gnopilot.desktop import Desktop
 
 
 class DesktopTests(unittest.TestCase):
@@ -104,8 +109,8 @@ class DesktopTests(unittest.TestCase):
 
     def test_cancel_does_not_replace_clipboard(self):
         self.app.bridge = lambda method, params, callback: callback('id', 'Editor')
-        with patch('desktop.Adw.AlertDialog') as dialog, patch('desktop.Gtk.Label'), \
-                patch('desktop.Gtk.ScrolledWindow'), patch('desktop.GLib.timeout_add') as timer:
+        with patch('gnopilot.desktop.Adw.AlertDialog') as dialog, patch('gnopilot.desktop.Gtk.Label'), \
+                patch('gnopilot.desktop.Gtk.ScrolledWindow'), patch('gnopilot.desktop.GLib.timeout_add') as timer:
             self.app.replace('answer')
             dialog.return_value.set_default_response.assert_called_once_with('cancel')
             response = dict(c.args for c in dialog.return_value.connect.call_args_list)['response']
@@ -116,7 +121,7 @@ class DesktopTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('node'), 'Node is needed for the isolated Shell stub')
     def test_shell_paste_races(self):
         # Run the extension methods against stubs. Nothing communicates with GNOME.
-        source = Path(__file__).with_name('extension').joinpath('extension.js').read_text()
+        source = (ROOT / 'extension/extension.js').read_text()
         extension = source[source.index('export default class'):].replace('export default ', '', 1)
         script = """
 const assert = require('node:assert/strict');
@@ -167,8 +172,8 @@ for (const scenario of ['changed', 'locked', 'clipboard', 'success']) {
                 saved(save())
             except OSError as exc:
                 failed(str(exc))
-        with tempfile.TemporaryDirectory() as folder, patch('desktop.Gtk.FileDialog') as create, \
-                patch('desktop.background', inline):
+        with tempfile.TemporaryDirectory() as folder, patch('gnopilot.desktop.Gtk.FileDialog') as create, \
+                patch('gnopilot.desktop.background', inline):
             path = Path(folder) / 'saved.txt'
             dialog = create.return_value
             dialog.save_finish.return_value = Gio.File.new_for_path(str(path))
@@ -183,7 +188,7 @@ for (const scenario of ['changed', 'locked', 'clipboard', 'success']) {
     def test_voice_cleanup(self):
         app = self.app
         app.update_pip = app.mic = Mock()
-        with patch('desktop.background'), patch('desktop.GLib.source_remove') as remove:
+        with patch('gnopilot.desktop.background'), patch('gnopilot.desktop.GLib.source_remove') as remove:
             for trigger, timers in [('voice_level', [22]), ('voice_timeout', [11]), ('voice_end', [22, 11])]:
                 app.record_timer, app.mic_timer = 22, 11
                 app.recording = True
@@ -286,7 +291,7 @@ class DesktopGuiTests(unittest.TestCase):
                 app.card_host.probe.assert_called_once()
                 self.assertTrue(app.preferences_path.is_file())
                 app.preferences_path = Path(folder)
-                with patch('desktop.subprocess.Popen', side_effect=OSError), \
+                with patch('gnopilot.desktop.subprocess.Popen', side_effect=OSError), \
                         patch.object(dialog, 'add_toast') as add:
                     controls['Global shortcuts'].emit('activated')
                     visuals.set_active(False)

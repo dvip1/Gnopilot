@@ -8,9 +8,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import installer
+SOURCE = Path(__file__).resolve().parents[1]
+if str(SOURCE) not in sys.path:
+    sys.path.insert(0, str(SOURCE))
 
-SOURCE = Path(__file__).resolve().parent
+from gnopilot import installer
 
 
 class Releases(unittest.TestCase):
@@ -42,11 +44,11 @@ class Releases(unittest.TestCase):
         self.env['PATH'] = str(self.home / 'empty')
         self.setup('--voice', fail=True)
         self.assertFalse(self.root.exists())
-        with patch('installer.shutil.disk_usage') as disk:
+        with patch('gnopilot.installer.shutil.disk_usage') as disk:
             disk.return_value.free = 0
             with self.assertRaises(OSError):
                 installer.preflight([(self.root / 'current', 3)])
-        with patch('installer.os.access', return_value=False):
+        with patch('gnopilot.installer.os.access', return_value=False):
             with self.assertRaises(PermissionError):
                 installer.preflight([(self.root / 'current', 3)])
 
@@ -63,12 +65,13 @@ class Releases(unittest.TestCase):
         self.setup('--no-key', '--extension', '--autostart')
         active = (self.root / 'current').resolve()
         self.assertEqual(script.resolve(), active / 'launcher.py')
-        self.assertFalse(list(active.glob('test*.py')))
+        self.assertFalse(list(active.rglob('test*.py')))
         self.run_tool(script, '--help')
         self.run_tool('-I', '-c',
-                      'import pathlib, sys; d = sys.argv[1]; sys.path.insert(0, d); '
-                      'mods = [p.stem for p in sorted(pathlib.Path(d).glob("*.py")) if p.stem != "card_web"]; '
-                      '[__import__(m) for m in mods]', active)
+                      'import importlib, pathlib, sys; d = sys.argv[1]; sys.path.insert(0, d); '
+                      'mods = [p.stem for p in sorted((pathlib.Path(d) / "gnopilot").glob("*.py")) '
+                      'if p.stem not in ("card_web", "__main__")]; '
+                      '[importlib.import_module("gnopilot." + m) for m in mods]', active)
         self.setup('--no-key', '--extension', '--autostart')
         desktop = self.home / 'data/applications/io.github.Gnopilot.desktop'
         desktop.write_text('edited after update')
@@ -127,16 +130,16 @@ class Releases(unittest.TestCase):
             path = other / name
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(SOURCE / name, path)
-        (other / 'new_module.py').write_text('version=2')
+        (other / 'gnopilot/new_module.py').write_text('version=2')
         self.run_tool(other / 'setup', '--no-key')
         self.assertNotEqual(current.resolve(), old)
-        self.assertEqual((current / 'new_module.py').read_text(), 'version=2')
+        self.assertEqual((current / 'gnopilot/new_module.py').read_text(), 'version=2')
         self.assertTrue((old / 'launcher.py').is_file())
         # A same-release preference change must not replace the recovery point.
         self.run_tool(other / 'setup', '--no-key', '--autostart')
         self.setup('--rollback')
         self.assertEqual(current.resolve(), old)
-        self.assertFalse((self.root / 'new_module.py').exists())
+        self.assertFalse((self.root / 'gnopilot/new_module.py').exists())
 
     def test_corrupt_rollback_target(self):
         self.setup('--no-key')
@@ -147,12 +150,12 @@ class Releases(unittest.TestCase):
         update = installer.Transaction(self.root, None, None, '', None)
         update.add('file', current, {'link': str(release)})
         update.commit()
-        (old / 'actions.py').unlink()
+        (old / 'gnopilot/actions.py').unlink()
         self.setup('--rollback', fail=True)
         self.assertEqual(current.resolve(), self.root / release)
         self.assertFalse(update.pending.exists())
         self.assertTrue((current / 'launcher.py').is_file())
-        (current / 'actions.py').write_text('changed')
+        (current / 'gnopilot/actions.py').write_text('changed')
         output = self.setup('--doctor', fail=True)
         self.assertIn('broken_release', json.loads(output)['checks'])
         self.assertNotIn(str(self.home), output)
@@ -185,7 +188,7 @@ class Releases(unittest.TestCase):
         self.assertNotIn(str(self.home), preview)
         parsed = json.loads(preview)
         self.assertIn('hermes', parsed['agents'])
-        from doctor import VERSION
+        from gnopilot.doctor import VERSION
         self.assertEqual(parsed['launcher'], VERSION)
         self.run_tool('-S', SOURCE / 'setup', '--doctor', fail=True)
         self.setup('--doctor', '--export', export, fail=True)
@@ -195,7 +198,7 @@ class Releases(unittest.TestCase):
         with installer.locked(self.root):
             self.setup('--no-key', fail=True)
             self.assertFalse((self.root / 'current').exists())
-            with patch('installer.replace', side_effect=OSError('no space')):
+            with patch('gnopilot.installer.replace', side_effect=OSError('no space')):
                 with self.assertRaises(OSError):
                     installer.stage(self.root, {'launcher.py': b'pass'}, '1')
             self.assertFalse(list((self.root / 'releases').iterdir()))

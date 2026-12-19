@@ -1,6 +1,12 @@
 """Answer renderer regressions. Widget tests run when a display is available."""
+import sys
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import gi
 
@@ -10,7 +16,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from answers import AnswerView, CodeBlock, TABLE, TOOL_OUTPUT_LIMIT, Tool, Visual, markdown_tables, markup
+from gnopilot.answers import AnswerView, CodeBlock, TABLE, TOOL_OUTPUT_LIMIT, Tool, Visual, markdown_tables, markup
 
 
 class MarkdownTests(unittest.TestCase):

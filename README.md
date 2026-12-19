@@ -4,7 +4,7 @@ A compact GTK4 and Libadwaita desktop launcher for AI agents over ACP (Hermes, A
 
 ## Install & Upgrade
 
-Open any previously running launcher and press **Ctrl+Q** to exit it (pressing Escape only hides it). Run `./setup` in this directory and press Copilot. This stages a verified release under `~/.local/share/gnopilot/releases/`, migrates any existing `hermes-launcher` shortcuts, settings, voice environment, and card receipts automatically, and keeps the previous release recoverable via `./setup --rollback`. Run `./setup --doctor` (or `--doctor --export report.json`) for offline diagnostics without importing GTK.
+Open any previously running launcher and press **Ctrl+Q** to exit it (pressing Escape only hides it). Run `./setup` in this directory and press Copilot. This stages a verified release under `~/.local/share/gnopilot/releases/`, migrates any existing `hermes-launcher` shortcuts, settings, voice environment, and card receipts automatically, and keeps the previous release recoverable via `./setup --rollback`. Run `./setup --doctor` (or `--doctor --export report.json`) for offline diagnostics without importing GTK. See [docs/RECOVERY.md](docs/RECOVERY.md) for compatibility details and recovery steps.
 
 If the shortcut stopped responding after an upgrade, run `./setup && ./launcher.py --show` here. This shows the running window without toggling it off. Save any draft and let active tasks finish. Press **Ctrl+Q** in the launcher and then tap **Copilot** to start the updated version. Reinstalling files alone leaves the old process in memory.
 
@@ -55,7 +55,7 @@ The launcher renders fenced `hermes-html` blocks as native GTK tables, bar chart
 
 Ask “Explain bubble sort with an interactive illustration and editable numbers” or “Show how frequency changes a sine wave with a slider.” Click **Run** to start the generated HTML and JavaScript locally. Use **Expand** for a larger view, **Restart** to reset or **View source** to inspect and copy the document. Running another illustration, hiding the launcher or switching chats discards the current interactive state. Avoid entering private information into model-generated forms.
 
-For [merge sort](docs/merge-sort.png), follow the colored branches down to individual values, then watch the [two sorted lists merge](docs/merge-step.png) into a separate output row. Merge and bubble sort use built-in players. Edit the input, scrub to a step or change playback speed. Other illustrations such as the [sine wave](docs/sine-wave.png) can use custom SVG, Canvas and HTML. The shared styles and player are supplied by the launcher, so copied source that refers to them needs [studio.js](studio.js) and [studio.css](studio.css) to work elsewhere. Old saved replies retain their original layout. Ask again for a fresh illustration.
+For [merge sort](docs/images/merge-sort.png), follow the colored branches down to individual values, then watch the [two sorted lists merge](docs/images/merge-step.png) into a separate output row. Merge and bubble sort use built-in players. Edit the input, scrub to a step or change playback speed. Other illustrations such as the [sine wave](docs/images/sine-wave.png) can use custom SVG, Canvas and HTML. The shared styles and player are supplied by the launcher, so copied source that refers to them needs [studio.js](gnopilot/assets/studio.js) and [studio.css](gnopilot/assets/studio.css) to work elsewhere. Old saved replies retain their original layout. Ask again for a fresh illustration.
 
 The launcher accepts one closed `hermes-ui` document up to 128 KiB after a successful reply. It uses an ephemeral WebKit session, a sandboxed frame, restrictive content policy and no Hermes tool bridge. It keeps a completion marker keyed by the session and document digest under `$XDG_STATE_HOME/gnopilot/completed-cards` (normally `~/.local/state/gnopilot/completed-cards`). Reopened cards require that marker and another click. Source stays in Hermes history. Incomplete, unsupported or unverified replies remain readable as code. Uninstalling the launcher leaves the skill, markers and Hermes history in place.
 
@@ -104,14 +104,33 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 - Hidden requests continue. Notifications contain a status only. Hermes may time out a pending permission prompt. Only actions that Hermes submits for approval show a prompt. It appears as a highlighted card above the input with the tool name and details. Choose **Allow once** or **Deny**. Stopping cannot undo completed work.
 - Search lists up to 500 recent ACP sessions, with 40 matching results shown at once. Restoring one reuses the saved working directory and session context. The launcher has no separate conversation database.
 
+## Project layout
+
+- [launcher.py](launcher.py) — Executable entry point (`./launcher.py` or `python3 -m gnopilot`)
+- [setup](setup) — Per-user staged installer, `--doctor`, `--recover`, `--rollback`, `--uninstall`
+- [gnopilot/](gnopilot/) — Application package (GTK4/Libadwaita UI, ACP client, desktop integration, sandboxed WebKit cards, installer, diagnostics) and [gnopilot/assets/](gnopilot/assets/) (`studio.css`, `studio.js`)
+- [tests/](tests/) — Headless unit/contract tests and GTK GUI regression tests
+- [trials/](trials/) — Full isolated Wayland test runner (`trials/check`), WebKit sandbox isolation, benchmarks, soak test, screenshot harness, and release archive builder (`trials/release.py`)
+- [extension/](extension/) — Optional GNOME Shell 51 extension (`gnopilot@local`)
+- [icons/](icons/) — Hicolor SVG app and Pip status icons
+- [skills/](skills/) — Optional Hermes [generative-ui](skills/generative-ui/SKILL.md) skill
+- [plugins/web-chain/](plugins/web-chain/) — Optional Hermes web-search chain plugin
+- [docs/](docs/) — [Compatibility & recovery guide](docs/RECOVERY.md), screenshots ([docs/images/](docs/images/)), and architecture/roadmap plans ([docs/plans/](docs/plans/))
+
 ## Checks and removal
 
 ```sh
-/usr/bin/python3 tests.py
-/usr/bin/python3 tests.py --gui
+./trials/check
 ```
 
-The second test needs a desktop and opens a separate test window. It checks the composer, recent chats, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
+Or run the main launcher suite directly:
+
+```sh
+/usr/bin/python3 tests/test_launcher.py
+/usr/bin/python3 tests/test_launcher.py --gui
+```
+
+The GUI tests need a desktop (or headless `mutter` via `./trials/check`) and open a separate test window. They check the composer, recent chats, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key. To build and clean-room verify a release archive, run `/usr/bin/python3 trials/release.py --verify`.
 
 To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and agent data intact.
 

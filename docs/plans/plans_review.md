@@ -8,13 +8,13 @@ The strongest first milestone is the keyboard-only selection → rewrite → cop
 
 ### 1. Separate naming from migration
 
-[Launcher PR 0](hermes_launcher_plan.md#3-pull-requests-in-order) requires an installer fixture that [distribution §1](distribution_plan.md#1-reliable-install-and-upgrade-first) schedules after the agent work. The [installer](setup#L65) can write the skill before validating the key, copies into the live tree and has an explicit module list. A new module can pass source tests and be absent from the installed app.
+[Launcher PR 0](hermes_launcher_plan.md#3-pull-requests-in-order) requires an installer fixture that [distribution §1](distribution_plan.md#1-reliable-install-and-upgrade-first) schedules after the agent work. The [installer](../../setup#L65) can write the skill before validating the key, copies into the live tree and has an explicit module list. A new module can pass source tests and be absent from the installed app.
 
 Choose a name early if ready. Keep usability work moving under existing identifiers. Before changing identifiers on disk, capture a legacy install, preflight writes, stage a complete build and test recovery. Include the old extension still running, a custom shortcut, an edited skill, autostart and an interrupted migration. Verify one working shortcut after retry and rollback. Test the installed artifact whenever a module is added. Keep the old entry point usable until activation succeeds.
 
 ### 2. Specify what happens to unfinished work by action
 
-[Launcher §1.1](hermes_launcher_plan.md#11-protect-unfinished-work) groups four reset paths under a single Undo test. [Open chat](appmode.py#L279) and [restore](palette.py#L426) already preserve text, selection and chips. Applying New Chat semantics to restore would regress that behavior.
+[Launcher §1.1](hermes_launcher_plan.md#11-protect-unfinished-work) groups four reset paths under a single Undo test. [Open chat](../../gnopilot/appmode.py#L279) and [restore](../../gnopilot/palette.py#L426) already preserve text, selection and chips. Applying New Chat semantics to restore would regress that behavior.
 
 | Action | Recommended behavior | Regression case |
 | --- | --- | --- |
@@ -23,13 +23,13 @@ Choose a name early if ready. Keep usability work moving under existing identifi
 | Switch agent | Start a new chat, show the destination and retain the draft for review. | An unsupported image stays visible and blocks Send until resolved. No automatic transfer to the agent. |
 | Busy or recording | Block a switch with a visible reason. | No late dictation or capture lands in another chat. |
 
-Keep Copy as the extension-free completion path. Drop [P1.4](uiux_plan.md#p14--semantic-notices-safe-keyboard-approvals--smarter-paste-confirmation)'s automatic clipboard replacement for blocked targets. [Today](desktop.py#L600) the user confirms before clipboard replacement. Offer an explicit Copy action when paste is unavailable. Test Cancel, changed target, lock and changed clipboard independently.
+Keep Copy as the extension-free completion path. Drop [P1.4](uiux_plan.md#p14--semantic-notices-safe-keyboard-approvals--smarter-paste-confirmation)'s automatic clipboard replacement for blocked targets. [Today](../../gnopilot/desktop.py#L600) the user confirms before clipboard replacement. Offer an explicit Copy action when paste is unavailable. Test Cancel, changed target, lock and changed clipboard independently.
 
 ### 3. Define the agent lifecycle before adding drivers
 
-[Launcher §§2.2, 2.6 and 2.7](hermes_launcher_plan.md#2-agents-as-providers) put model discovery at session creation, default model selection in setup and session creation on first Send. [Warm-up](backend.py#L121) currently creates a home-directory session. Move initialize-only warm-up into the core work. Setup can offer Agent default until options arrive, or reuse options from an explicit sign-in verification. Opening setup or checking health should never create a conversation.
+[Launcher §§2.2, 2.6 and 2.7](hermes_launcher_plan.md#2-agents-as-providers) put model discovery at session creation, default model selection in setup and session creation on first Send. [Warm-up](../../gnopilot/backend.py#L121) currently creates a home-directory session. Move initialize-only warm-up into the core work. Setup can offer Agent default until options arrive, or reuse options from an explicit sign-in verification. Opening setup or checking health should never create a conversation.
 
-A request map alone leaves [incoming events](backend.py#L255) coupled to one pending method. Route replies by process generation and request ID, updates by instance and session, and permissions by active turn. Allow concurrent metadata requests while keeping one foreground turn. Bring bounded reads, queue limits and disconnect handling forward from the 250-install milestone. Keep the long stress run as a release gate.
+A request map alone leaves [incoming events](../../gnopilot/backend.py#L255) coupled to one pending method. Route replies by process generation and request ID, updates by instance and session, and permissions by active turn. Allow concurrent metadata requests while keeping one foreground turn. Bring bounded reads, queue limits and disconnect handling forward from the 250-install milestone. Keep the long stress run as a release gate.
 
 **Proof** — Interleave listing and streaming, cancel with approval open, deliver late replies after restart and disconnect just after a tool. No stale output, reused grant, automatic retry or stuck controls. Distinguish an unknown outcome from a confirmed failure.
 
@@ -37,7 +37,7 @@ A request map alone leaves [incoming events](backend.py#L255) coupled to one pen
 
 [UI §4](uiux_plan.md#explicit-non-goals) assumes Hermes owns all history. [Launcher §2.4](hermes_launcher_plan.md#24-chats-across-agents) needs a local metadata index. Keep transcripts with agents. With neither replay nor stored messages, a “read-only chat” can show only metadata and a Start new chat action. Resume-only sessions should say earlier messages are unavailable here.
 
-Use the pair of instance ID and native session ID throughout. [Sidebar selection and updates](appmode.py#L269), [restore](palette.py#L442) and [card replay receipts](interactive.py#L75) currently rely on the session ID alone. Test two agents returning the same ID and identical card content. A receipt from one must never qualify the other. Scope legacy receipts to the original Hermes instance. Make import repeatable, preserve existing working directories and defer import when Hermes is absent. Test opening the prior build after an index upgrade.
+Use the pair of instance ID and native session ID throughout. [Sidebar selection and updates](../../gnopilot/appmode.py#L269), [restore](../../gnopilot/palette.py#L442) and [card replay receipts](../../gnopilot/interactive.py#L75) currently rely on the session ID alone. Test two agents returning the same ID and identical card content. A receipt from one must never qualify the other. Scope legacy receipts to the original Hermes instance. Make import repeatable, preserve existing working directories and defer import when Hermes is absent. Test opening the prior build after an index upgrade.
 
 ### 5. Decide what the launcher can promise about credentials
 
@@ -47,7 +47,7 @@ The [terms table](hermes_launcher_plan.md#25-terms-gate) proposes both preservin
 
 ### 6. Keep the card renderer independent of the delivery mechanism
 
-[Setup PR 5 and bridge PR 6](hermes_launcher_plan.md#3-pull-requests-in-order) leave a transition where a clean install lacks the skill that [CardHost](interactive.py#L42) uses to start its sandbox check. Split sandbox readiness from the agent's ability to supply cards. Keep the existing Hermes path while supported, show an accurate unavailable state otherwise, and retire it only after a clean-install and upgrade test. Preserve edited skill files.
+[Setup PR 5 and bridge PR 6](hermes_launcher_plan.md#3-pull-requests-in-order) leave a transition where a clean install lacks the skill that [CardHost](../../gnopilot/interactive.py#L42) uses to start its sandbox check. Split sandbox readiness from the agent's ability to supply cards. Keep the existing Hermes path while supported, show an accurate unavailable state otherwise, and retire it only after a clean-install and upgrade test. Preserve edited skill files.
 
 Start the bridge with display-only results. Keep the WebView isolated, retain click-to-run and require explicit user action for files. Define a fallback for bridge startup failure without resending a prompt. Test a late call from the previous turn in the same session, alongside wrong-session and cancelled-turn cases. A session token alone cannot distinguish consecutive turns.
 

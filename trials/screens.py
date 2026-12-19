@@ -17,8 +17,8 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from launcher import Launcher, GLib, Gtk, Adw, Gdk, Hermes  # noqa: E402
-from agents import DRIVERS, Driver  # noqa: E402
+from gnopilot.launcher import Launcher, GLib, Gtk, Adw, Gdk, Hermes  # noqa: E402
+from gnopilot.agents import DRIVERS, Driver  # noqa: E402
 from gi.repository import Graphene  # noqa: E402
 
 # Fixture catalog, shaped like what Antigravity advertises over ACP.
@@ -146,6 +146,6 @@ if __name__ == "__main__":
     config = Path(GLib.get_user_config_dir()) / "gnopilot"
     config.mkdir(parents=True, exist_ok=True)
     (config / "settings.ini").write_text("[settings]\nagent=agy\nvisuals=false\n")
-    scripted = (sys.executable, str(ROOT / "tests.py"), "fake", "neon")
+    scripted = (sys.executable, str(ROOT / "tests/test_launcher.py"), "fake", "neon")
     with patch.dict(DRIVERS, agy=Driver("agy", "Antigravity", scripted)):
         run(output)

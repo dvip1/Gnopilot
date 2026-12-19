@@ -4,11 +4,11 @@ import sys
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import tests
-import doctor
-from launcher import Launcher, GLib, Gdk, Adw, VISUAL_HINT
-from agents import DRIVERS, Driver
-from onboarding import catalog_path, load_catalogs
+from tests import test_launcher as tests
+from gnopilot import doctor
+from gnopilot.launcher import Launcher, GLib, Gdk, Adw, VISUAL_HINT
+from gnopilot.agents import DRIVERS, Driver
+from gnopilot.onboarding import catalog_path, load_catalogs
 
 
 def action_rows(widget):
@@ -61,8 +61,8 @@ def run():
         # Test missing dependency notice, simulated install command and large text scaling without opening a session.
         app.window.get_settings().set_property("gtk-xft-dpi", 150 * 1024)
         with patch.object(doctor, "report", return_value={"checks": ["missing_typelib"], "agents": {}}), \
-                patch("onboarding.spawn_reaped") as spawned, \
-                patch("onboarding.terminal_wrap", return_value=["ptyxis", "--", "echo", "install"]):
+                patch("gnopilot.onboarding.spawn_reaped") as spawned, \
+                patch("gnopilot.onboarding.terminal_wrap", return_value=["ptyxis", "--", "echo", "install"]):
             DRIVERS["hermes"] = Driver("hermes", "Hermes", (), install=("echo", "install"),
                                        install_hint="Simulated install")
             app.show_setup()
@@ -153,7 +153,7 @@ def run():
         app.remove_item(None, app.items[0])
         # 4.4 Bridge OSError fallback completes turn with text without resending.
         app.config.set_boolean("settings", "display-bridge", True)
-        with patch("launcher.Bridge", side_effect=OSError("no socket")):
+        with patch("gnopilot.launcher.Bridge", side_effect=OSError("no socket")):
             app.prepare_bridge()
             assert not app.backend.mcp_servers
         phases = []
@@ -219,7 +219,7 @@ def run():
         fake_dialog = Mock(select_folder_finish=lambda r: fake_folder)
         def fake_select(_win, _cancellable, cb):
             cb(fake_dialog, None)
-        with patch("onboarding.Gtk.FileDialog", return_value=Mock(select_folder=fake_select)):
+        with patch("gnopilot.onboarding.Gtk.FileDialog", return_value=Mock(select_folder=fake_select)):
             app.choose_working_dir(app._cwd_row, app._cwd_reset_button)
         assert app._cwd_reset_button.get_visible() and app._cwd_row.get_subtitle() == str(Path.home())
         app._cwd_reset_button.emit("clicked")
@@ -295,7 +295,7 @@ def run():
 
 
 if __name__ == "__main__":
-    cmd = (sys.executable, str(Path(__file__).resolve().parents[1] / "test_backend.py"), "scripted", "ok")
+    cmd = (sys.executable, str(Path(__file__).resolve().parents[1] / "tests/test_backend.py"), "scripted", "ok")
     with patch.dict(DRIVERS, hermes=Driver("hermes", "Hermes", ()),
                     agy=Driver("agy", "Antigravity", cmd)):
         run()

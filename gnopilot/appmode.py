@@ -11,11 +11,11 @@ import socket
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
-from agents import driver_name
-from answers import AnswerView, export_file
-from desktop import chip_icon
-from palette import clear, ranked
-from history import identity, local_time
+from .agents import driver_name
+from .answers import AnswerView, export_file
+from .desktop import chip_icon
+from .palette import clear, ranked
+from .history import identity, local_time
 
 VERTICAL = Gtk.Orientation.VERTICAL
 SIZE = (1220, 810)

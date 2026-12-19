@@ -9,9 +9,9 @@ import threading
 
 from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
-from agents import DRIVERS, auth_method_kind, driver_name, environment
-from backend import Hermes
-import doctor
+from .agents import DRIVERS, auth_method_kind, driver_name, environment
+from .backend import Hermes
+from . import doctor
 
 
 def terminal_command(driver, extra_args=None):

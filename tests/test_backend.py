@@ -8,9 +8,13 @@ import time
 import unittest
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from gi.repository import GLib
-from agents import DRIVERS, environment
-from backend import Hermes, MAX_LINE
+from gnopilot.agents import DRIVERS, environment
+from gnopilot.backend import Hermes, MAX_LINE
 
 
 def scripted():
@@ -257,7 +261,7 @@ class Contract(unittest.TestCase):
         c.send(method="session/list")
         self.assertIsNone(c.process)
         self.assertFalse(c._requests)
-        with patch("backend.MAX_BUFFER", 1):
+        with patch("gnopilot.backend.MAX_BUFFER", 1):
             c = self.client()
             c.submit("ok")
             self.until(lambda: c.process is None)

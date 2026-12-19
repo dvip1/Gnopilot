@@ -21,7 +21,7 @@ SHELL = """<!doctype html><meta charset="utf-8">
 
 @lru_cache(maxsize=None)
 def _asset(name):
-    return Path(__file__).with_name(name).read_text()
+    return (Path(__file__).resolve().parent / "assets" / name).read_text()
 
 
 def confined():
