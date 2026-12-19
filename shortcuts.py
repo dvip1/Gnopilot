@@ -3,8 +3,10 @@ from gi.repository import Gdk, Gio, Gtk
 
 SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
 KEY = "custom-keybindings"
-BASE = "/" + SCHEMA.replace(".", "/") + "/" + KEY + "/hermes-launcher"
+BASE = "/" + SCHEMA.replace(".", "/") + "/" + KEY + "/gnopilot"
+LEGACY_BASE = "/" + SCHEMA.replace(".", "/") + "/" + KEY + "/hermes-launcher"
 TOGGLE = BASE + "/"
+LEGACY_TOGGLE = LEGACY_BASE + "/"
 # Suffix, display name, extra modifier on the physical Copilot key.
 CAPTURES = (("selection", "Attach selection", "Ctrl"),
             ("screen", "Capture screen", "Alt"))
@@ -32,8 +34,8 @@ def local_action(key, mods):
     return KEYS.get((Gdk.keyval_to_lower(key), mods & Gtk.accelerator_get_default_mod_mask()))
 
 
-def capture_path(name):
-    return BASE + "-" + name + "/"
+def capture_path(name, base=BASE):
+    return base + "-" + name + "/"
 
 
 def is_copilot(binding):

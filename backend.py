@@ -40,7 +40,7 @@ class Hermes:
         self.serial = self.turn_id = 0
         self._requests = {}
         self.permissions = {}
-        self._scratch = str(Path(GLib.get_user_data_dir()) / "hermes-launcher" / "scratch")
+        self._scratch = str(Path(GLib.get_user_data_dir()) / "gnopilot" / "scratch")
         self.selected_cwd = None
         self.cwd = self._scratch
         self.list_truncated = False
@@ -160,7 +160,7 @@ class Hermes:
             threading.Thread(target=target, daemon=True).start()
         caps = {"auth": {"terminal": True}} if self.terminal else {}
         self.request("initialize", protocolVersion=1, clientCapabilities=caps,
-                     clientInfo={"name": "hermes-launcher", "version": VERSION})
+                     clientInfo={"name": "gnopilot", "version": VERSION})
 
     def send(self, **message):
         data = (json.dumps(dict(jsonrpc="2.0", **message)) + "\n").encode()

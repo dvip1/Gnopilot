@@ -18,8 +18,10 @@ from answers import CopyButton, export_file
 from doctor import VERSION
 from shortcuts import LOCAL, CAPTURES, configured
 
-BRIDGE = 'io.github.HermesLauncher.Bridge'
-OBJECT = '/io/github/HermesLauncher/Bridge'
+BRIDGE = 'io.github.Gnopilot.Bridge'
+OBJECT = '/io/github/Gnopilot/Bridge'
+LEGACY_BRIDGE = 'io.github.HermesLauncher.Bridge'
+LEGACY_OBJECT = '/io/github/HermesLauncher/Bridge'
 PORTAL = 'org.freedesktop.portal.Desktop'
 
 
@@ -160,11 +162,16 @@ class Desktop:
         self.pinned = self.recording = False
         self.capture = None
         self.mic_timer = self.record_timer = None
-        self.preferences_path = Path(GLib.get_user_config_dir()) / 'hermes-launcher/settings.ini'
+        self.preferences_path = Path(GLib.get_user_config_dir()) / 'gnopilot/settings.ini'
         self.config = GLib.KeyFile()
-        if self.preferences_path.exists():
+        source = self.preferences_path
+        if not source.exists():
+            legacy = Path(GLib.get_user_config_dir()) / 'hermes-launcher/settings.ini'
+            if legacy.exists():
+                source = legacy
+        if source.exists():
             try:
-                self.config.load_from_file(str(self.preferences_path), GLib.KeyFileFlags.NONE)
+                self.config.load_from_file(str(source), GLib.KeyFileFlags.NONE)
             except GLib.Error:
                 pass
         self.style()
@@ -337,7 +344,7 @@ class Desktop:
             icon = Path(__file__).resolve().parent / 'icons/hicolor/scalable/status' / f'hermes-pip-{state}.svg'
             note.set_icon(Gio.FileIcon.new(Gio.File.new_for_path(str(icon))))
             note.set_default_action('app.show')
-            self.send_notification('hermes-turn', note)
+            self.send_notification('gnopilot-turn', note)
 
     def attach(self, name, block):
         if any(item == block for _, item in self.items):
@@ -834,20 +841,25 @@ class Desktop:
         background(work, finish, lambda reason: finish(reason, True))
 
     def bridge(self, method, params, callback):
-        def reply(bus, result):
-            try:
-                data = bus.call_finish(result).unpack()
-            except GLib.Error:
-                if method == 'Pin':
-                    self.notice('Pinned against focus loss' if self.pinned else 'Unpinned')
-                elif method == 'Paste':
-                    self.notice('Could not paste. The answer is on your clipboard.')
-                else:
-                    self.notice('Enable the Hermes Launcher GNOME extension for window context.')
-                return
-            callback(*data)
-        self.get_dbus_connection().call('org.gnome.Shell', OBJECT, BRIDGE, method, params,
-                                       None, Gio.DBusCallFlags.NONE, 4000, None, reply)
+        def call_endpoint(obj, iface, fallback):
+            def reply(bus, result):
+                try:
+                    data = bus.call_finish(result).unpack()
+                except GLib.Error:
+                    if fallback:
+                        call_endpoint(LEGACY_OBJECT, LEGACY_BRIDGE, False)
+                        return
+                    if method == 'Pin':
+                        self.notice('Pinned against focus loss' if self.pinned else 'Unpinned')
+                    elif method == 'Paste':
+                        self.notice('Could not paste. The answer is on your clipboard.')
+                    else:
+                        self.notice('Enable the Gnopilot GNOME extension for window context.')
+                    return
+                callback(*data)
+            self.get_dbus_connection().call('org.gnome.Shell', obj, iface, method, params,
+                                           None, Gio.DBusCallFlags.NONE, 4000, None, reply)
+        call_endpoint(OBJECT, BRIDGE, True)
 
     def pin(self):
         self.pin_icon.set_active(not self.pinned)
@@ -883,16 +895,22 @@ class Desktop:
         button.connect('clicked', lambda _: self.replace(text))
 
         # Context issues a short-lived paste grant, so only request it on click.
-        def available(bus, result):
-            try:
-                xml, = bus.call_finish(result).unpack()
-            except GLib.Error:
-                return
-            if self.latest_paste is button and BRIDGE in xml:
-                button.show()
-        self.get_dbus_connection().call('org.gnome.Shell', OBJECT, 'org.freedesktop.DBus.Introspectable',
-            'Introspect', None, GLib.VariantType.new('(s)'), Gio.DBusCallFlags.NO_AUTO_START,
-            2000, None, available)
+        def check(obj, iface, fallback):
+            def available(bus, result):
+                try:
+                    xml, = bus.call_finish(result).unpack()
+                except GLib.Error:
+                    if fallback:
+                        check(LEGACY_OBJECT, LEGACY_BRIDGE, False)
+                    return
+                if self.latest_paste is button and iface in xml:
+                    button.show()
+                elif fallback:
+                    check(LEGACY_OBJECT, LEGACY_BRIDGE, False)
+            self.get_dbus_connection().call('org.gnome.Shell', obj, 'org.freedesktop.DBus.Introspectable',
+                'Introspect', None, GLib.VariantType.new('(s)'), Gio.DBusCallFlags.NO_AUTO_START,
+                2000, None, available)
+        check(OBJECT, BRIDGE, True)
         return button
 
     def replace(self, text=None):

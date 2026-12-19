@@ -136,7 +136,7 @@ global.get_pointer = () => [0,0,0];
 let focused = win;
 global.display = {get_focus_window: () => focused};
 """ + extension + """
-const bridge = new HermesBridge();
+const bridge = new GnopilotBridge();
 bridge._valid = () => true;
 bridge._launcher = () => ({});
 bridge._service = {};

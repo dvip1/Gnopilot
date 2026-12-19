@@ -110,7 +110,15 @@ def attachment(path):
 
 def transcribe(wav):
     data_home = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
-    python = os.getenv("HERMES_WHISPER_PYTHON") or str(data_home / "hermes-launcher/voice/bin/python")
+    python = os.getenv("HERMES_WHISPER_PYTHON")
+    if not python:
+        for candidate in (data_home / "gnopilot/voice/bin/python",
+                          data_home / "hermes-launcher/voice/bin/python"):
+            if candidate.is_file():
+                python = str(candidate)
+                break
+        else:
+            python = str(data_home / "gnopilot/voice/bin/python")
     if Path(python).is_file():
         script = """from faster_whisper import WhisperModel
 import sys, wave

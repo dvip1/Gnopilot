@@ -37,7 +37,7 @@ AGENTS = (("hermes", "Hermes"), ("agy", "Antigravity"), ("local", "Local"))
 
 
 def catalog_path():
-    return Path(GLib.get_user_state_dir()) / "hermes-launcher" / "agent-catalog.json"
+    return Path(GLib.get_user_state_dir()) / "gnopilot" / "agent-catalog.json"
 
 
 def clean_catalog(raw):

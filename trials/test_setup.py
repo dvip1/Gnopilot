@@ -26,7 +26,7 @@ def clipboard_text(app, into):
 
 def run():
     app = Launcher()
-    app.set_application_id("io.github.HermesLauncher.SetupTest")
+    app.set_application_id("io.github.Gnopilot.SetupTest")
     app.bridge = Mock()
     app.send_notification = Mock()
     errors = []

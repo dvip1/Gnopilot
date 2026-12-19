@@ -5,15 +5,15 @@ from gi.repository import Adw, GLib, GObject, Gtk
 
 ICONS = Path(__file__).resolve().parent / "icons"
 LABELS = {
-    "idle": "Hermes is ready",
+    "idle": "Gnopilot is ready",
     "listening": "Listening",
     "caught": "Selection attached",
     "caught-img": "Screenshot attached",
-    "working": "Hermes is working",
-    "attention": "Hermes needs your approval",
+    "working": "Working",
+    "attention": "Needs your approval",
     "done": "Answer ready",
     "oops": "Something went wrong",
-    "asleep": "Hermes isn’t running",
+    "asleep": "Agent isn’t running",
 }
 
 

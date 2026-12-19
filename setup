@@ -17,7 +17,7 @@ if '--doctor' in sys.argv[1:]:
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, Gtk, Gdk
-from shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, capture_path, is_copilot, capture_label
+from shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, LEGACY_BASE, LEGACY_TOGGLE, capture_path, is_copilot, capture_label
 
 parser = argparse.ArgumentParser()
 maintenance = parser.add_mutually_exclusive_group()
@@ -33,10 +33,17 @@ parser.add_argument("--interactive", action="store_true", help="Install the opti
 parser.add_argument("--voice", action="store_true", help="Install faster-whisper and cache the English base model")
 args = parser.parse_args()
 source = Path(__file__).resolve().parent
-dest = Path(GLib.get_user_data_dir()) / "hermes-launcher"
-desktop = dest.parent / "applications/io.github.HermesLauncher.desktop"
-startup = Path(GLib.get_user_config_dir()) / "autostart/io.github.HermesLauncher.desktop"
+data_dir = Path(GLib.get_user_data_dir())
+config_dir = Path(GLib.get_user_config_dir())
+state_dir = Path(GLib.get_user_state_dir())
+dest = data_dir / "gnopilot"
+legacy_dest = data_dir / "hermes-launcher"
+desktop = dest.parent / "applications/io.github.Gnopilot.desktop"
+legacy_desktop = dest.parent / "applications/io.github.HermesLauncher.desktop"
+startup = config_dir / "autostart/io.github.Gnopilot.desktop"
+legacy_startup = config_dir / "autostart/io.github.HermesLauncher.desktop"
 command = '/usr/bin/python3 "' + str(dest / "launcher.py") + '"'
+legacy_command = '/usr/bin/python3 "' + str(legacy_dest / "launcher.py") + '"'
 settings = Gio.Settings.new(schema)
 paths = list(settings.get_strv(key))
 
@@ -46,9 +53,11 @@ def shortcut(location):
 
 
 entry = shortcut(path)
+legacy_entry = shortcut(LEGACY_TOGGLE)
 files = modules(source)
-app_icon = Path("icons/hicolor/scalable/apps/io.github.HermesLauncher.svg")
-uuid = "hermes-launcher@local"
+app_icon = Path("icons/hicolor/scalable/apps/io.github.Gnopilot.svg")
+legacy_app_icon = Path("icons/hicolor/scalable/apps/io.github.HermesLauncher.svg")
+uuid = "gnopilot@local"
 extension = dest.parent / "gnome-shell/extensions" / uuid
 extension_files = ["extension.js", "metadata.json", "pip-symbolic.svg"]
 transaction = Transaction(dest, settings, shortcut, key, Gio.Settings.sync)
@@ -99,7 +108,7 @@ try:
                     subprocess.run(["gnome-extensions", "disable", uuid], check=False)
                 for name in extension_files:
                     (extension / name).unlink(missing_ok=True)
-            print("Launcher removed. Hermes settings and history are unchanged.")
+            print("Gnopilot removed. Agent settings and history are unchanged.")
             raise SystemExit
 except (OSError, ValueError, RuntimeError) as exc:
     parser.error(str(exc))
@@ -135,8 +144,14 @@ if args.interactive:
     external[marker] = "".join(f"{sha256(data).hexdigest()} {name}\n" for name, data in assets.items()).encode()
 
 
+legacy_shortcut_paths = [
+    p for p in (LEGACY_TOGGLE, *(capture_path(name, LEGACY_BASE) for name, _, _ in CAPTURES))
+    if p in paths and shortcut(p).get_string("command") in
+    {legacy_command, *(legacy_command + " --" + name for name, _, _ in CAPTURES)}
+]
 if not args.no_key:
-    binding = args.key or entry.get_string("binding")
+    legacy_binding = legacy_entry.get_string("binding") if LEGACY_TOGGLE in legacy_shortcut_paths else ""
+    binding = args.key or entry.get_string("binding") or legacy_binding
     if path in paths and entry.get_string("command") not in ("", command):
         parser.error("Launcher shortcut has been repurposed. Use --no-key to preserve it.")
     if not binding:
@@ -151,7 +166,7 @@ if not args.no_key:
     if not parsed[0] or not parsed[1]:
         parser.error("Invalid key combination")
     for location in paths:
-        if location != path and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
+        if location not in (path, *legacy_shortcut_paths) and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
             parser.error("Shortcut already in use. Select another with --key.")
 
 assets = {name: (source / name).read_bytes() for name in files}
@@ -162,59 +177,93 @@ if args.extension:
 
 content = f"""[Desktop Entry]
 Type=Application
-Name=Hermes Launcher
-Comment=Ask Hermes using your configured model
-Icon=io.github.HermesLauncher
+Name=Gnopilot
+Comment=Fast desktop launcher for AI agents
+Icon=io.github.Gnopilot
 Terminal=false
 Categories=Utility;
 Exec={command}
 """
 external[desktop] = (content.rstrip() + " %U\n").encode()
-if args.autostart:
+if args.autostart or legacy_startup.is_file():
     external[startup] = (content.rstrip() + " --background\n").encode()
 if not args.no_key:
-    transaction.add("name", path, "Hermes Launcher")
+    active_paths = [p for p in paths if p not in legacy_shortcut_paths]
+    transaction.add("name", path, "Gnopilot")
     transaction.add("command", path, command)
     transaction.add("binding", path, binding)
-    if path not in paths:
-        paths.append(path)
+    if path not in active_paths:
+        active_paths.append(path)
     print("GNOME shortcut requested:", binding)
     for name, title, modifier in CAPTURES:
         location = capture_path(name)
+        legacy_loc = capture_path(name, LEGACY_BASE)
         item = shortcut(location)
-        if location in paths and item.get_string("command") not in ("", command + " --" + name):
+        if location in active_paths and item.get_string("command") not in ("", command + " --" + name):
             print("Preserving reassigned shortcut:", location)
             continue
         if not is_copilot(binding):
-            if location in paths:
-                paths.remove(location)
+            if location in active_paths:
+                active_paths.remove(location)
             continue
         # Respect changes made in GNOME Settings, including a disabled accelerator.
-        accel = item.get_string("binding") if location in paths else "<" + modifier + ">" + binding
+        if location in active_paths:
+            accel = item.get_string("binding")
+        elif legacy_loc in legacy_shortcut_paths:
+            accel = shortcut(legacy_loc).get_string("binding")
+        else:
+            accel = "<" + modifier + ">" + binding
         if not accel:
             continue
         if any(p != location and Gtk.accelerator_parse(shortcut(p).get_string("binding"))
-               == Gtk.accelerator_parse(accel) for p in paths):
+               == Gtk.accelerator_parse(accel) for p in active_paths):
             print("Skipping occupied shortcut:", accel)
             continue
-        transaction.add("name", location, "Hermes Launcher — " + title)
+        transaction.add("name", location, "Gnopilot — " + title)
         transaction.add("command", location, command + " --" + name)
         transaction.add("binding", location, accel)
-        if location not in paths:
-            paths.append(location)
+        if location not in active_paths:
+            active_paths.append(location)
         print(title + ":", capture_label(accel, modifier))
-    transaction.add('paths', '', paths)
+    transaction.add('paths', '', active_paths)
+
+# Migrate legacy hermes-launcher state, voice, receipts and Shell entry point safely.
+migration_links = []
+migration_removals = []
+if (legacy_dest / "launcher.py").exists() or (legacy_dest / "launcher.py").is_symlink():
+    migration_links.append((legacy_dest / "launcher.py",
+                            os.path.relpath(dest / "launcher.py", legacy_dest)))
+if (legacy_dest / "voice").is_dir() and not (dest / "voice").exists():
+    migration_links.append((dest / "voice", os.path.relpath(legacy_dest / "voice", dest)))
+if (state_dir / "hermes-launcher/completed-cards").is_dir() and not (state_dir / "gnopilot/completed-cards").exists():
+    migration_links.append((state_dir / "gnopilot/completed-cards",
+                            os.path.relpath(state_dir / "hermes-launcher/completed-cards", state_dir / "gnopilot")))
+for old_file, new_file, mode in (
+    (config_dir / "hermes-launcher/settings.ini", config_dir / "gnopilot/settings.ini", 0o600),
+    (state_dir / "hermes-launcher/history-v1.sqlite3", state_dir / "gnopilot/history-v1.sqlite3", 0o600),
+    (state_dir / "hermes-launcher/agent-catalog.json", state_dir / "gnopilot/agent-catalog.json", 0o600),
+):
+    if old_file.is_file() and not old_file.is_symlink() and not new_file.exists():
+        external[new_file] = (old_file.read_bytes(), mode)
+for stale in (legacy_desktop, legacy_startup, dest.parent / legacy_app_icon):
+    if stale.exists() or stale.is_symlink():
+        migration_removals.append(stale)
 
 # Put the complete release in place before publishing shortcuts and desktop entries.
-for output, data in external.items():
+for output, payload in external.items():
     if output.is_symlink():
         parser.error(f"Refusing to overwrite symlink {output}")
-    transaction.add('file', output, encoded(data))
+    data, mode = payload if isinstance(payload, tuple) else (payload, 0o644)
+    transaction.add('file', output, encoded(data, mode))
+for target_path, rel_target in migration_links:
+    transaction.add('file', target_path, {'link': rel_target})
+for stale in migration_removals:
+    transaction.add('file', stale, None)
 requirements = [(dest / 'releases' / name, len(data)) for name, data in assets.items()]
-requirements.extend((p, len(data)) for p, data in external.items())
+requirements.extend((p, len(v[0] if isinstance(v, tuple) else v)) for p, v in external.items())
 # Include storage for the before/after journal, including legacy flat files.
-journal_bytes = sum(len(data) for data in external.values())
-for output in [*(dest / f for f in files), *external, dest / '.setup-rollback']:
+journal_bytes = sum(len(v[0] if isinstance(v, tuple) else v) for v in external.values())
+for output in [*(dest / f for f in files), *external, *migration_removals, dest / '.setup-rollback']:
     if not output.is_symlink() and output.is_file():
         journal_bytes += output.stat().st_size
 requirements.append((dest / '.setup-pending', 2 * journal_bytes + 65536))
@@ -230,7 +279,7 @@ try:
             parser.error('Shortcut list changed during setup. Retry.')
         if not args.no_key:
             for location in original_paths:
-                if location != path and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
+                if location not in (path, *legacy_shortcut_paths) and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
                     parser.error("Shortcut already in use. Select another with --key.")
         release = stage(dest, assets, VERSION)
         # Python resolves the script symlink before adding its directory to sys.path.

@@ -41,7 +41,8 @@ class CardHost:
         self.active = None
         self.ready = False
         self.checking = False
-        self.receipts = Path(GLib.get_user_state_dir()) / 'hermes-launcher' / 'completed-cards'
+        self.receipts = Path(GLib.get_user_state_dir()) / 'gnopilot' / 'completed-cards'
+        self.legacy_receipts = Path(GLib.get_user_state_dir()) / 'hermes-launcher' / 'completed-cards'
         if self.enabled():
             self.probe()
 
@@ -87,8 +88,18 @@ class CardHost:
         instance = getattr(backend, 'instance_id', None) or 'hermes'
         receipt = self.receipts / sha256((instance + '\0' + session + '\0' + body).encode()).hexdigest()
         if replay:
-            legacy = self.receipts / sha256((session + '\0' + body).encode()).hexdigest()
-            return receipt.is_file() or (instance == 'hermes' and legacy.is_file())
+            legacy_name = sha256((session + '\0' + body).encode()).hexdigest()
+            legacy_dirs = [self.receipts]
+            legacy_dir = getattr(self, 'legacy_receipts', None)
+            if legacy_dir and legacy_dir != self.receipts:
+                legacy_dirs.append(legacy_dir)
+            if receipt.is_file():
+                return True
+            if instance == 'hermes':
+                for folder in legacy_dirs:
+                    if (folder / legacy_name).is_file() or (folder / receipt.name).is_file():
+                        return True
+            return False
         try:
             self.receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
             receipt.touch(mode=0o600)

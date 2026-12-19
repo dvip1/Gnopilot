@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Reproducible isolated performance baseline for Hermes Launcher.
+"""Reproducible isolated performance baseline for Gnopilot.
 
 Measures three separated metrics against the existing fake ACP agent inside a
 private headless Mutter Wayland session with a private D-Bus session bus,
@@ -607,8 +607,8 @@ def run_warm_suite(inproc_runs: int, dbus_runs: int, cli_runs: int):
             assert ev.get("event") == "armed", ev
             t0_ns = time.monotonic_ns()
             bus.call_sync(
-                "io.github.HermesLauncher",
-                "/io/github/HermesLauncher",
+                "io.github.Gnopilot",
+                "/io/github/Gnopilot",
                 "org.freedesktop.Application",
                 "Activate",
                 GLib.Variant("(a{sv})", ({},)),
@@ -789,7 +789,7 @@ def print_report(data):
     s = data["summary"]
     d = data["diagnostics"]
     dirty = " (dirty working tree)" if m.get("git_dirty") else ""
-    print(f"Hermes Launcher Performance Baseline — git {m['git_head']}{dirty}")
+    print(f"Gnopilot Performance Baseline — git {m['git_head']}{dirty}")
     print(f"Environment: {m['mutter']} | GTK {m['gtk']} | Adw {m['adw']} | Python {m['python']} | {m['machine']} {m['kernel']}")
     print(f"Display: headless Wayland ({m['wayland_display']}) | Fake agent: {m['fake_agent']} (prompt={m['fake_prompt']!r})")
     print()
@@ -824,7 +824,7 @@ def print_report(data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Isolated Hermes Launcher performance baseline")
+    parser = argparse.ArgumentParser(description="Isolated Gnopilot performance baseline")
     parser.add_argument("--cold", type=int, default=5, help="Cold startup runs (default: 5)")
     parser.add_argument("--warm", type=int, default=20, help="Warm in-process and D-Bus runs (default: 20)")
     parser.add_argument("--cli-warm", type=int, default=10, help="Warm CLI shortcut helper runs (default: 10)")

@@ -238,7 +238,7 @@ def keycap(text):
 
 class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
     def __init__(self):
-        super().__init__(application_id="io.github.HermesLauncher", flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        super().__init__(application_id="io.github.Gnopilot", flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.initial_request = None
         self.install_launch_options()
         self.frame = None
@@ -411,7 +411,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         if self.slumped and not self.oops_timer:
             self.slump(True)
         self.update_pip()
-        self.withdraw_notification('hermes-turn')
+        self.withdraw_notification('gnopilot-turn')
         self.update_tool_tips()
         self.window.present()
         self.editor.grab_focus()
@@ -461,7 +461,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         self.limit = min([480] + [int(m.height * .5) for m in sizes])
         self.room = min([1080] + [m.height for m in sizes]) - 96
         self.resize_animation = None
-        self.window = companion.LauncherWindow(application=self, title="Hermes Launcher",
+        self.window = companion.LauncherWindow(application=self, title="Gnopilot",
             default_width=width, resizable=False, hide_on_close=True,
             width_request=width, height_request=120)
         self.window.connect("notify::is-active", self.focus_changed)
@@ -722,9 +722,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding):
         # The Shell extension anchors the composer while results change height.
         searching = drawer.get_reveal_child() or drawer.get_child_revealed()
         if getattr(self, "app_mode", False):
-            self.window.set_title("Hermes")
+            self.window.set_title("Gnopilot")
         else:
-            self.window.set_title("Quick actions — Hermes Launcher" if searching else "Hermes Launcher")
+            self.window.set_title("Quick actions — Gnopilot" if searching else "Gnopilot")
 
     def set_title(self, title):
         self.title_label.set_label(" ".join(title.split())[:120])

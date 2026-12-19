@@ -72,7 +72,7 @@ def save(window, path, popover=None, pad=24):
 def run(out):
     out.mkdir(parents=True, exist_ok=True)
     app = Launcher()
-    app.set_application_id("io.github.HermesLauncher.Screens")
+    app.set_application_id("io.github.Gnopilot.Screens")
     app.bridge = Mock()
     app.send_notification = Mock()
     app.connect_after("activate", lambda *_: app.pin_icon.set_active(True))
@@ -140,10 +140,10 @@ def run(out):
 
 if __name__ == "__main__":
     output = Path(sys.argv[1] if len(sys.argv) > 1 else "screens").resolve()
-    state = Path(GLib.get_user_state_dir()) / "hermes-launcher"
+    state = Path(GLib.get_user_state_dir()) / "gnopilot"
     state.mkdir(parents=True, exist_ok=True)
     (state / "agent-catalog.json").write_text(json.dumps(CATALOG))
-    config = Path(GLib.get_user_config_dir()) / "hermes-launcher"
+    config = Path(GLib.get_user_config_dir()) / "gnopilot"
     config.mkdir(parents=True, exist_ok=True)
     (config / "settings.ini").write_text("[settings]\nagent=agy\nvisuals=false\n")
     scripted = (sys.executable, str(ROOT / "tests.py"), "fake", "neon")

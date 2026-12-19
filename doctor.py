@@ -35,11 +35,17 @@ def report():
         result['checks'].append('missing_gi')
 
     data = Path(os.getenv('XDG_DATA_HOME') or Path.home() / '.local/share')
-    root = data / 'hermes-launcher'
+    root = data / 'gnopilot'
+    legacy_root = data / 'hermes-launcher'
     if (root / '.setup-pending').exists():
         result['checks'].append('interrupted')
     release = root / 'current'
-    result['installed'] = 'legacy' if (root / 'launcher.py').is_file() else 'absent'
+    if (root / 'launcher.py').is_file():
+        result['installed'] = 'legacy'
+    elif (legacy_root / 'launcher.py').is_file():
+        result['installed'] = 'legacy'
+    else:
+        result['installed'] = 'absent'
     if release.is_symlink():
         from installer import verify_release
         try:
@@ -55,13 +61,15 @@ def report():
     result['running'] = 'unknown'
     result['shell_loaded'] = 'unknown'
     result['shell_installed'] = 'absent'
-    meta = data / 'gnome-shell/extensions/hermes-launcher@local/metadata.json'
-    if meta.exists():
-        try:
-            version = json.loads(meta.read_bytes())['version']
-            result['shell_installed'] = version if type(version) is int else 'unknown'
-        except (OSError, KeyError, TypeError, ValueError):
-            result['shell_installed'] = 'unknown'
+    for uuid in ('gnopilot@local', 'hermes-launcher@local'):
+        meta = data / 'gnome-shell/extensions' / uuid / 'metadata.json'
+        if meta.exists():
+            try:
+                version = json.loads(meta.read_bytes())['version']
+                result['shell_installed'] = version if type(version) is int else 'unknown'
+            except (OSError, KeyError, TypeError, ValueError):
+                result['shell_installed'] = 'unknown'
+            break
     from agents import DRIVERS, Status
     for agent in ('hermes', 'agy'):
         status = Status(installed=bool(DRIVERS[agent].resolve()))
@@ -70,14 +78,16 @@ def report():
 
 
 def local_only_enabled():
-    config = Path(os.getenv('XDG_CONFIG_HOME') or Path.home() / '.config') / 'hermes-launcher/settings.ini'
-    try:
-        for line in config.read_text(encoding='utf-8').splitlines():
-            key, sep, value = line.partition('=')
-            if sep and key.strip() == 'local-only':
-                return value.strip().lower() == 'true'
-    except OSError:
-        pass
+    base = Path(os.getenv('XDG_CONFIG_HOME') or Path.home() / '.config')
+    for slug in ('gnopilot', 'hermes-launcher'):
+        config = base / slug / 'settings.ini'
+        try:
+            for line in config.read_text(encoding='utf-8').splitlines():
+                key, sep, value = line.partition('=')
+                if sep and key.strip() == 'local-only':
+                    return value.strip().lower() == 'true'
+        except OSError:
+            continue
     return False
 
 

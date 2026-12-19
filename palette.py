@@ -83,7 +83,7 @@ class Palette:
         self.setup_desktop()
         self.items = []
         self.last_answer = ''
-        self.index = History(Path(GLib.get_user_state_dir()) / 'hermes-launcher')
+        self.index = History(Path(GLib.get_user_state_dir()) / 'gnopilot')
         self.imported = set()
         self.sessions = None
         self.skill_names = None

@@ -8,20 +8,20 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
-const APP = 'io.github.HermesLauncher';
-const XML = `<node><interface name="io.github.HermesLauncher.Bridge">
+const APP = 'io.github.Gnopilot';
+const XML = `<node><interface name="io.github.Gnopilot.Bridge">
 <method name="Context"><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
 <method name="Pin"><arg type="b" direction="in"/></method>
 <method name="Paste"><arg type="s" direction="in"/><arg type="s" direction="in"/>
 <arg type="b" direction="out"/></method>
 </interface></node>`;
 
-export default class HermesBridge extends Extension {
+export default class GnopilotBridge extends Extension {
     enable() {
         this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, APP, Gio.BusNameWatcherFlags.NONE,
             (_c, _name, owner) => this._owner = owner, () => this._owner = null);
         this._service = Gio.DBusExportedObject.wrapJSObject(XML, this);
-        this._service.export(Gio.DBus.session, '/io/github/HermesLauncher/Bridge');
+        this._service.export(Gio.DBus.session, '/io/github/Gnopilot/Bridge');
         this._map = global.window_manager.connect('map', (_manager, actor) => {
             const win = actor.meta_window;
             if (win?.get_gtk_application_id() !== APP || win.get_transient_for())
@@ -42,7 +42,7 @@ export default class HermesBridge extends Extension {
     }
 
     _addIndicator() {
-        const button = new PanelMenu.Button(0, 'Open Hermes', true);
+        const button = new PanelMenu.Button(0, 'Open Gnopilot', true);
         this._button = button;
         button.add_child(new St.Icon({
             gicon: new Gio.FileIcon({file: this.dir.get_child('pip-symbolic.svg')}),
@@ -107,11 +107,11 @@ export default class HermesBridge extends Extension {
             Main.activateWindow(this._window);
             return;
         }
-        const script = GLib.build_filenamev([GLib.get_user_data_dir(), 'hermes-launcher', 'launcher.py']);
+        const script = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnopilot', 'launcher.py']);
         try {
             Gio.Subprocess.new(['/usr/bin/python3', script, '--show'], Gio.SubprocessFlags.NONE);
         } catch (error) {
-            Main.notifyError('Could not open Hermes', error.message);
+            Main.notifyError('Could not open Gnopilot', error.message);
         }
     }
 
@@ -150,7 +150,7 @@ export default class HermesBridge extends Extension {
         // Grow search results above the editor. Keep the original anchor when
         // a tall list hits the top edge and a shorter query brings it back.
         const centered = area.y + Math.max(0, Math.round((area.height - frame.height) / 2));
-        if (this._bottom == null || win.get_title() !== 'Quick actions — Hermes Launcher')
+        if (this._bottom == null || win.get_title() !== 'Quick actions — Gnopilot')
             this._bottom = centered + frame.height;
         const bottom = Math.min(area.y + area.height, this._bottom);
         win.move_frame(false, area.x + Math.max(0, Math.round((area.width - frame.width) / 2)),

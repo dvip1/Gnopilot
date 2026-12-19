@@ -206,7 +206,7 @@ def serve():
         if method == 'initialize':
             ready = True
             reply['result'] = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
-                               'serverInfo': {'name': 'launcher', 'version': VERSION}}
+                               'serverInfo': {'name': 'gnopilot', 'version': VERSION}}
         elif method == 'ping':
             reply['result'] = {}
         elif ready and method == 'tools/list':

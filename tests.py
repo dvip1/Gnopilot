@@ -626,7 +626,7 @@ class Tests(unittest.TestCase):
 
 def gui():
     app = Launcher()
-    app.set_application_id("io.github.HermesLauncher.Test")
+    app.set_application_id("io.github.Gnopilot.Test")
     app.backend = Hermes(app.event, command())
     # Keep unrelated focus changes from dismissing the test window.
     app.bridge = Mock()

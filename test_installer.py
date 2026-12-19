@@ -18,7 +18,7 @@ class Releases(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
-        self.root = self.home / 'data/hermes-launcher'
+        self.root = self.home / 'data/gnopilot'
         self.env = dict(HOME=temp.name, XDG_DATA_HOME=str(self.home / 'data'),
                         XDG_CONFIG_HOME=str(self.home / 'config'), XDG_STATE_HOME=str(self.home / 'state'),
                         GSETTINGS_BACKEND='memory', DBUS_SESSION_BUS_ADDRESS='unix:path=' + temp.name + '/absent',
@@ -51,7 +51,7 @@ class Releases(unittest.TestCase):
                 installer.preflight([(self.root / 'current', 3)])
 
     def test_upgrade_from_flat_and_rollback(self):
-        receipts = self.home / 'state/hermes-launcher/completed-cards/receipt'
+        receipts = self.home / 'state/gnopilot/completed-cards/receipt'
         voice = self.root / 'voice/bin/python'
         script = self.root / 'launcher.py'
         skill = self.home / '.hermes/skills/generative-ui/SKILL.md'
@@ -70,7 +70,7 @@ class Releases(unittest.TestCase):
                       'mods = [p.stem for p in sorted(pathlib.Path(d).glob("*.py")) if p.stem != "card_web"]; '
                       '[__import__(m) for m in mods]', active)
         self.setup('--no-key', '--extension', '--autostart')
-        desktop = self.home / 'data/applications/io.github.HermesLauncher.desktop'
+        desktop = self.home / 'data/applications/io.github.Gnopilot.desktop'
         desktop.write_text('edited after update')
         self.setup('--rollback')
         self.assertEqual(desktop.read_text(), 'edited after update')
@@ -79,6 +79,43 @@ class Releases(unittest.TestCase):
         self.setup('--rollback', fail=True)
         for p in (receipts, voice, script, skill):
             self.assertEqual(p.read_text(), 'original')
+
+    def test_migrate_from_hermes_launcher_and_rollback(self):
+        legacy_root = self.home / 'data/hermes-launcher'
+        legacy_script = legacy_root / 'launcher.py'
+        legacy_voice = legacy_root / 'voice/bin/python'
+        legacy_receipt = self.home / 'state/hermes-launcher/completed-cards/receipt'
+        legacy_history = self.home / 'state/hermes-launcher/history-v1.sqlite3'
+        legacy_cfg = self.home / 'config/hermes-launcher/settings.ini'
+        legacy_desktop = self.home / 'data/applications/io.github.HermesLauncher.desktop'
+        for p, text in (
+            (legacy_script, 'legacy-script'),
+            (legacy_voice, 'legacy-voice'),
+            (legacy_receipt, 'legacy-receipt'),
+            (legacy_history, 'legacy-history'),
+            (legacy_cfg, '[settings]\nagent=agy\n'),
+            (legacy_desktop, '[Desktop Entry]\nName=Hermes Launcher\n'),
+        ):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+        self.setup('--no-key')
+        # Legacy Shell entry point stays working via symlink to the new staged release.
+        self.assertTrue(legacy_script.is_symlink())
+        self.assertEqual(legacy_script.resolve(), (self.root / 'current/launcher.py').resolve())
+        self.assertEqual((self.root / 'voice/bin/python').read_text(), 'legacy-voice')
+        self.assertEqual((self.home / 'state/gnopilot/completed-cards/receipt').read_text(), 'legacy-receipt')
+        self.assertEqual((self.home / 'state/gnopilot/history-v1.sqlite3').read_text(), 'legacy-history')
+        self.assertEqual((self.home / 'config/gnopilot/settings.ini').read_text(), '[settings]\nagent=agy\n')
+        self.assertFalse(legacy_desktop.exists())
+        self.assertTrue((self.home / 'data/applications/io.github.Gnopilot.desktop').is_file())
+        # Rollback restores the pre-migration hermes-launcher installation cleanly.
+        self.setup('--rollback')
+        self.assertFalse(legacy_script.is_symlink())
+        self.assertEqual(legacy_script.read_text(), 'legacy-script')
+        self.assertTrue(legacy_desktop.is_file())
+        self.assertFalse((self.home / 'data/applications/io.github.Gnopilot.desktop').exists())
+        self.assertEqual(legacy_voice.read_text(), 'legacy-voice')
+        self.assertEqual(legacy_receipt.read_text(), 'legacy-receipt')
 
     def test_isolated_staged_upgrade(self):
         self.setup('--no-key')
@@ -132,7 +169,7 @@ class Releases(unittest.TestCase):
 
     def test_export(self):
         # Seed synthetic secrets in config, skill, rollback journal, PATH and env.
-        cfg = self.home / 'config/hermes-launcher/settings.ini'
+        cfg = self.home / 'config/gnopilot/settings.ini'
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text('[settings]\nlocal-only=true\napi=SECRET_SENTINEL\n')
         skill = self.home / '.hermes/skills/generative-ui/SKILL.md'

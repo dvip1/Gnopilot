@@ -105,7 +105,7 @@ class FakeProc:
 
 def gui():
     app = Launcher()
-    app.set_application_id("io.github.HermesLauncher.Interactions")
+    app.set_application_id("io.github.Gnopilot.Interactions")
     app.backend = Hermes(app.event, tests.command())
     app.bridge = Mock()
     app.connect_after("activate", lambda *_: app.pin_icon.set_active(True))
