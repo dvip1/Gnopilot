@@ -10,7 +10,7 @@ import threading
 
 from gi.repository import GLib
 
-from agents import DRIVERS, Status, environment, mapping, records
+from agents import DRIVERS, Status, auth_method_kind, environment, mapping, records
 from doctor import VERSION
 
 
@@ -20,6 +20,7 @@ MAX_LINE = 8 << 20
 MAX_BUFFER = 16 << 20
 MAX_MESSAGES = 2048
 MAX_OUTGOING = 64
+AUTH_URL_PREFIX = b"Open the following link to authenticate the ACP server: "
 
 
 class Hermes:
@@ -44,6 +45,9 @@ class Hermes:
         self.cwd = self._scratch
         self.list_truncated = False
         self.mcp_servers = []
+        self.system_prompt_append = ""
+        self.preferred_config = {}
+        self._pending_prefs = []
         self.title = ""
         self._early_updates = []
 
@@ -110,6 +114,11 @@ class Hermes:
                 if not line:
                     self.disconnected(proc)
                     return False
+                if line.startswith(AUTH_URL_PREFIX):
+                    url = line[len(AUTH_URL_PREFIX):].decode("utf-8", "replace").strip()
+                    if url.startswith(("https://", "http://")):
+                        self.event("auth_url", url)
+                    continue
                 try:
                     msg = json.loads(line)
                     if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0"
@@ -160,7 +169,7 @@ class Hermes:
 
     def request(self, method, **params):
         self.serial += 1
-        if method != "session/list":
+        if method not in ("session/list", "session/close"):
             self.pending = method
         timer = None
         if method not in ("session/prompt", "authenticate"):
@@ -174,6 +183,8 @@ class Hermes:
         if entry:
             if entry[0] == "session/list":
                 self._listed("error", "Listing conversations timed out.")
+            elif entry[0] == "session/close":
+                return
             else:
                 self.fail("Agent timed out. Try again.")
 
@@ -202,9 +213,12 @@ class Hermes:
         if self.process and (self._command() != self._started_command
                              or self.pending and not self.warming):
             self.close()
+        elif self.process and self.session and self.status.can_close and not self.pending:
+            self.request("session/close", sessionId=self.session)
         self.session = None
         self.cwd = self.selected_cwd or self._scratch
         self.title = ""
+        self._pending_prefs.clear()
         self._early_updates.clear()
         self.status.clear_session()
         self.permissions.clear()
@@ -260,8 +274,20 @@ class Hermes:
         self.used = self.queued = True
         self._connect()
 
+    def _session_meta(self):
+        agy = {}
+        if self.system_prompt_append and self.status.system_prompt_append:
+            agy["systemPrompt"] = {"append": self.system_prompt_append}
+        if self.mcp_servers and self.status.eager_mcp:
+            names = [s["name"] for s in self.mcp_servers if isinstance(s.get("name"), str)]
+            if names:
+                agy["eagerMcpServers"] = names
+        return {"antigravity": agy} if agy else None
+
     def _dispatch(self):
         self.warming = False
+        meta = self._session_meta()
+        extra = {"_meta": meta} if meta else {}
         if self.loading:
             if self.status.can_load:
                 method = "session/load"
@@ -271,7 +297,7 @@ class Hermes:
                 self.loading = None
                 self.event("error", "Earlier messages unavailable. Start a new chat.")
                 return
-            self.request(method, sessionId=self.loading, cwd=self.cwd, mcpServers=self.mcp_servers)
+            self.request(method, sessionId=self.loading, cwd=self.cwd, mcpServers=self.mcp_servers, **extra)
         elif self.queued:
             if not self.status.image and any(b.get("type") == "image" for b in self.attachments):
                 self.queued = False
@@ -279,7 +305,7 @@ class Hermes:
             elif self.session:
                 self.prompt()
             else:
-                self.request("session/new", cwd=self.cwd, mcpServers=self.mcp_servers)
+                self.request("session/new", cwd=self.cwd, mcpServers=self.mcp_servers, **extra)
         else:
             self.event("ready", "")
 
@@ -289,7 +315,7 @@ class Hermes:
                      prompt=[{"type": "text", "text": self.text}, *self.attachments])
 
     def authenticate(self, method_id, callback):
-        available = any(m["id"] == method_id and m.get("type", "agent") == "agent"
+        available = any(m["id"] == method_id and auth_method_kind(m) == "agent"
                         for m in self.status.auth_methods)
         if not available or self.pending or not self.initialized:
             return False
@@ -303,18 +329,52 @@ class Hermes:
         self.close("Sign-in cancelled.")
         return True
 
+    def logout(self, callback):
+        if not self.status.can_logout or self.pending or not self.initialized:
+            return False
+        self._control = callback
+        self.request("auth/logout")
+        return True
+
+    def set_config_option(self, category, value, callback):
+        opt = self.status.config_options.get(category)
+        if self.pending or not self.session or not opt or value not in opt["options"]:
+            return False
+        self._control = callback
+        self._selected = (category, value)
+        self.request("session/set_config_option", sessionId=self.session,
+                     configId=opt["id"], value=value)
+        return True
+
     def set_model(self, model_id, callback):
         if (self.pending or not self.session or model_id not in self.status.models
                 or model_id == "Default"):
             return False
+        if self.status.model_config and "model" in self.status.config_options:
+            return self.set_config_option("model", model_id, callback)
         self._control = callback
-        self._selected = model_id
+        self._selected = ("model", model_id)
         if self.status.model_config:
             self.request("session/set_config_option", sessionId=self.session,
                          configId=self.status.model_config, value=model_id)
         else:
             self.request("session/set_model", sessionId=self.session, modelId=model_id)
         return True
+
+    def _apply_next_preference(self):
+        while self._pending_prefs:
+            category, value = self._pending_prefs.pop(0)
+            opt = self.status.config_options.get(category)
+            if opt and value in opt["options"] and value != opt["current"]:
+                self._selected = (category, value)
+                self.request("session/set_config_option", sessionId=self.session,
+                             configId=opt["id"], value=value)
+                return True
+            if category == "model" and not opt and value in self.status.models and value != self.status.model:
+                self._selected = ("model", value)
+                self.request("session/set_model", sessionId=self.session, modelId=value)
+                return True
+        return False
 
     def _metadata(self, update):
         if update.get("sessionUpdate") == "session_info_update":
@@ -331,7 +391,7 @@ class Hermes:
             update = mapping(params.get("update"))
             kind = update.get("sessionUpdate")
             if session and kind in ("config_option_update", "available_commands_update",
-                                     "session_info_update"):
+                                     "session_info_update", "current_mode_update"):
                 if session in (self.session, self.loading):
                     self._metadata(update)
                 elif self.pending == "session/new" and len(self._early_updates) < 8:
@@ -344,13 +404,16 @@ class Hermes:
                     self.event("replay", (kind, text))
                 elif active and kind == "agent_message_chunk":
                     self.event("text", text)
-            elif active and kind in ("tool_call", "tool_call_update"):
+            elif active and kind == "agent_thought_chunk":
+                text = mapping(update.get("content")).get("text")
+                self.event("thinking", text if isinstance(text, str) else "")
+            elif active and kind in ("tool_call", "tool_call_update") and update.get("toolCallId"):
                 self.event("tool", update)
         elif method == "session/request_permission" and ident is not None:
             options = {o["kind"]: o["optionId"] for o in records(params.get("options"))
                        if isinstance(o.get("kind"), str) and isinstance(o.get("optionId"), str)}
             key = (self.turn_id, ident)
-            if active and "allow_once" in options and isinstance(params.get("toolCall"), dict):
+            if active and ("allow_once" in options or "allow_always" in options) and isinstance(params.get("toolCall"), dict):
                 self.permissions[key] = options
                 self.event("approval", (key, params["toolCall"]))
             else:
@@ -379,8 +442,17 @@ class Hermes:
                 detail = "Sign in to continue."
             if method == "session/list":
                 self._listed("error", detail)
+            elif method == "session/close":
+                return
+            elif self._pending_prefs or (method in ("session/set_config_option", "session/set_model") and self.queued and not self._control):
+                # Saved preference no longer valid on this agent; continue with agent default.
+                self.pending = None
+                if not self._apply_next_preference() and self.queued and self.process is proc:
+                    self.prompt()
             else:
                 self.fail("Stopped." if self.stopping else detail)
+            return
+        if method == "session/close":
             return
         if not isinstance(msg.get("result"), dict):
             self.disconnected(proc, "Invalid agent response.")
@@ -427,6 +499,13 @@ class Hermes:
                     if target == session:
                         self._metadata(update)
                 self._early_updates.clear()
+                self._pending_prefs = [
+                    (cat, self.preferred_config[cat])
+                    for cat in ("model", "thought_level", "mode")
+                    if cat in self.preferred_config
+                ]
+                if self._apply_next_preference():
+                    return
                 self.event("ready", self.model)
                 if self.queued and self.process is proc:
                     self.prompt()
@@ -440,12 +519,30 @@ class Hermes:
             self.turn_complete = not stopped and result.get("stopReason") == "end_turn"
             self._stop_watchdog()
             self.event("done", "Stopped." if stopped else "")
+        elif method in ("session/set_config_option", "session/set_model") and not self._control:
+            cat, val = self._selected
+            if cat == "model":
+                self.status.model = val
+            if cat in self.status.config_options:
+                self.status.config_options[cat]["current"] = val
+            self.status.configure(result)
+            if not self._apply_next_preference():
+                self.event("ready", self.model)
+                if self.queued and self.process is proc:
+                    self.prompt()
         elif self._control:
             cb, self._control = self._control, None
             if method == "authenticate":
                 self.status.auth = "authenticated"
+            elif method == "auth/logout":
+                self.status.auth = "unauthenticated"
+                self.session = None
             else:
-                self.status.model = self._selected
+                cat, val = self._selected
+                if cat == "model":
+                    self.status.model = val
+                if cat in self.status.config_options:
+                    self.status.config_options[cat]["current"] = val
                 self.status.configure(result)
             cb("done", "")
 
@@ -453,7 +550,10 @@ class Hermes:
         options = self.permissions.pop(key, None)
         if options is None or key[0] != self.turn_id:
             return
-        option = options.get("allow_once" if allow else "reject_once")
+        if allow:
+            option = options.get("allow_once") or options.get("allow_always")
+        else:
+            option = options.get("reject_once") or options.get("reject_always")
         outcome = ({"outcome": "selected", "optionId": option} if option is not None
                    else {"outcome": "cancelled"})
         self.send(id=key[1], result={"outcome": outcome})

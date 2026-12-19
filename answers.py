@@ -425,16 +425,31 @@ class AnswerView(Gtk.Box):
 def tool_text(call):
     parts = []
     for item in call.get("content") or []:
-        if item.get("type") == "content":
-            parts.append(item["content"].get("text", ""))
-        elif item.get("type") == "diff":
-            path = item["path"]
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "content" and isinstance(item.get("content"), dict):
+            text = item["content"].get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+        elif item.get("type") == "diff" and isinstance(item.get("newText"), str):
+            path = str(item.get("path") or "file")
             parts.append(path)
             parts.extend(difflib.unified_diff(
                 (item.get("oldText") or "").splitlines(), item["newText"].splitlines(),
                 fromfile=path, tofile=path, lineterm=""
             ))
-    return "\n".join(filter(None, parts)) or str(call.get("rawOutput") or call.get("rawInput") or "")
+    if parts:
+        return "\n".join(parts)
+    for field in ("rawOutput", "rawInput"):
+        raw = call.get(field)
+        if isinstance(raw, dict):
+            for key in ("combinedOutput", "combined_output", "stdout", "output", "CommandLine", "command", "commandLine", "command_line"):
+                val = raw.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val
+        if raw:
+            return str(raw)
+    return ""
 
 
 class Tool(Gtk.Expander):

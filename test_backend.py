@@ -15,6 +15,7 @@ from backend import Hermes, MAX_LINE
 
 def scripted():
     mode = sys.argv[2]
+    state = {"m": "a", "t": "high", "mode": "default"}
 
     def emit(**fields):
         print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
@@ -31,10 +32,14 @@ def scripted():
             if mode == "oversize":
                 print(" " * MAX_LINE, flush=True)
                 continue
-            caps = dict(sessionCapabilities={"resume": {}, "list": {}})
-            methods = [{"id": "field", "type": "env_var"}, {"id": "cli", "type": "terminal", "args": ["--login"]},
+            caps = dict(sessionCapabilities={"resume": {}, "list": {}, "close": {}},
+                        auth={"logout": {}},
+                        _meta={"antigravity": {"systemPrompt": {"append": True}}})
+            methods = [{"id": "field", "type": "env_var"}, {"id": "gemini-api-key"},
+                       {"id": "cli", "type": "terminal", "args": ["--login"]},
                        {"id": "browser", "type": "agent"}]
-            emit(id=i, result=dict(protocolVersion=1, agentCapabilities=caps, authMethods=methods))
+            emit(id=i, result=dict(protocolVersion=1, agentInfo={"name": "Antigravity ACP Server", "version": "1.6.1"},
+                                   agentCapabilities=caps, authMethods=methods))
         elif method == "session/list":
             emit(id=i, result={"sessions": [{"sessionId": "s"}]})
         elif method == "session/resume":
@@ -43,16 +48,36 @@ def scripted():
             assert msg["params"] == {"methodId": "browser"}
             if mode == "auth_hang":
                 continue
+            print("Open the following link to authenticate the ACP server: https://example.com/auth", flush=True)
+            emit(id=i, result={})
+        elif method == "auth/logout":
+            emit(id=i, result={})
+        elif method == "session/close":
             emit(id=i, result={})
         elif method == "session/new":
             emit(method="session/update", params=dict(sessionId="s", update=dict(
                  sessionUpdate="available_commands_update", availableCommands=[{"name": "review"}])))
             model = dict(category="model", id="m", currentValue="a",
-                         options=[dict(value="b", name="Second")])
-            emit(id=i, result=dict(sessionId="s", configOptions=[model], cwd=msg["params"]["cwd"]))
+                         options=[dict(value="a", name="First"), dict(value="b", name="Second")])
+            thought = dict(category="thought_level", id="t", currentValue="high",
+                           options=[dict(value="low", name="Low"), dict(value="high", name="High")])
+            mode_opt = dict(category="mode", id="mode", currentValue="default",
+                            options=[dict(value="default", name="Default"), dict(value="plan", name="Plan")])
+            emit(id=i, result=dict(sessionId="s", configOptions=[model, thought, mode_opt], cwd=msg["params"]["cwd"]))
         elif method == "session/set_config_option":
-            assert msg["params"] == dict(configId="m", value="b", sessionId="s")
-            emit(id=i, result={})
+            cid = msg["params"]["configId"]
+            val = msg["params"]["value"]
+            if cid == "m":
+                assert val in ("a", "b")
+            state[cid] = val
+            emit(id=i, result=dict(configOptions=[
+                dict(category="model", id="m", currentValue=state["m"],
+                     options=[dict(value="a", name="First"), dict(value="b", name="Second")]),
+                dict(category="thought_level", id="t", currentValue=state["t"],
+                     options=[dict(value="low", name="Low"), dict(value="high", name="High")]),
+                dict(category="mode", id="mode", currentValue=state["mode"],
+                     options=[dict(value="default", name="Default"), dict(value="plan", name="Plan")]),
+            ]))
         elif method == "session/prompt":
             prompt = i
             emit(method="session/update", params=dict(sessionId="s",
@@ -68,6 +93,8 @@ def scripted():
                 continue
             emit(method="session/update", params=dict(sessionId="wrong",
                  update=dict(sessionUpdate="agent_message_chunk", content=dict(text="leak"))))
+            emit(method="session/update", params=dict(sessionId="s",
+                 update=dict(sessionUpdate="agent_thought_chunk", content=dict(text="reasoning"))))
             emit(method="session/update", params=dict(sessionId="s",
                  update=dict(sessionUpdate="tool_call", title="Test", toolCallId="1")))
             if text == "crash":
@@ -137,10 +164,17 @@ class Contract(unittest.TestCase):
                 self.assertNotIn("text", dict(self.events))
                 self.assertEqual(c.title, "Example chat")
                 self.assertIn("review", c.status.commands)
-                self.assertEqual(c.status.models, {"b": "Second"})
+                self.assertEqual(c.status.models, {"a": "First", "b": "Second"})
+                self.assertEqual(c.status.thought_levels, {"low": "Low", "high": "High"})
+                self.assertEqual(c.status.modes, {"default": "Default", "plan": "Plan"})
+                self.assertIn(("thinking", "reasoning"), self.events)
                 self.assertFalse(c.set_model("Default", c.event))
                 self.assertTrue(c.set_model("b", c.event))
                 self.until(lambda: c.model == "b")
+                self.assertTrue(c.set_config_option("thought_level", "low", c.event))
+                self.until(lambda: c.status.thought_level == "low")
+                self.assertTrue(c.set_config_option("mode", "plan", c.event))
+                self.until(lambda: c.status.mode == "plan")
                 c.new_session()
                 self.assertEqual(c.title, "")
                 self.assertFalse(c.status.commands)
@@ -150,10 +184,13 @@ class Contract(unittest.TestCase):
         c = self.client()
         c.warm()
         self.until(lambda: c.initialized)
-        for method in ("cli", "field", "unknown"):
+        for method in ("cli", "field", "gemini-api-key", "unknown"):
             self.assertFalse(c.authenticate(method, c.event))
         self.assertTrue(c.authenticate("browser", c.event))
         self.until(lambda: c.status.auth == "authenticated")
+        self.assertIn(("auth_url", "https://example.com/auth"), self.events)
+        self.assertTrue(c.logout(c.event))
+        self.until(lambda: c.status.auth == "unauthenticated")
         c.submit("image", [{"type": "image"}])
         self.assertIsNone(c.session)
         self.assertIn("images", self.events[-1][1])
@@ -240,6 +277,19 @@ class Contract(unittest.TestCase):
             self.assertEqual(c.cwd, str(Path(chosen).resolve()))
             c.set_cwd(None)
             self.assertEqual(c.cwd, c._scratch)
+
+        # Preferred model/thought_level/mode are applied after session/new before prompting.
+        self.events.clear()
+        c = self.client()
+        c.preferred_config = {"model": "b", "thought_level": "low", "mode": "plan"}
+        c.submit("ok")
+        self.until(lambda: c.permissions)
+        self.assertEqual(c.model, "b")
+        self.assertEqual(c.status.thought_level, "low")
+        self.assertEqual(c.status.mode, "plan")
+        c.decide(next(iter(c.permissions)), True)
+        self.until(lambda: c.turn_complete)
+        c.close()
 
     def test_environment(self):
         with patch.dict("os.environ", {"HERMES_YOLO": "1", "VENDOR_API_KEY": "token",
