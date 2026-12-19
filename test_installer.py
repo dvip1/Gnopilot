@@ -1,0 +1,266 @@
+"""Installer tests never connect to a real desktop or run voice setup."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import installer
+
+SOURCE = Path(__file__).resolve().parent
+
+
+class Releases(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.root = self.home / 'data/hermes-launcher'
+        self.env = dict(HOME=temp.name, XDG_DATA_HOME=str(self.home / 'data'),
+                        XDG_CONFIG_HOME=str(self.home / 'config'), XDG_STATE_HOME=str(self.home / 'state'),
+                        GSETTINGS_BACKEND='memory', DBUS_SESSION_BUS_ADDRESS='unix:path=' + temp.name + '/absent',
+                        LANG='C.UTF-8', PATH='/usr/bin:/bin', ANTHROPIC_API_KEY='SECRET_SENTINEL')
+
+    def run_tool(self, *args, fail=False):
+        result = subprocess.run([sys.executable, *args], env=self.env, cwd=self.home,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode != 0, fail, result.stderr)
+        return result.stdout
+
+    def setup(self, *args, **kwargs):
+        return self.run_tool(SOURCE / 'setup', *args, **kwargs)
+
+    def test_preflight(self):
+        self.setup('--interactive', '--key', '<Invalid>nothing', fail=True)
+        self.assertFalse((self.home / '.hermes').exists())
+        self.assertFalse(self.root.exists())
+        self.env['PATH'] = str(self.home / 'empty')
+        self.setup('--voice', fail=True)
+        self.assertFalse(self.root.exists())
+        with patch('installer.shutil.disk_usage') as disk:
+            disk.return_value.free = 0
+            with self.assertRaises(OSError):
+                installer.preflight([(self.root / 'current', 3)])
+        with patch('installer.os.access', return_value=False):
+            with self.assertRaises(PermissionError):
+                installer.preflight([(self.root / 'current', 3)])
+
+    def test_upgrade_from_flat_and_rollback(self):
+        receipts = self.home / 'state/hermes-launcher/completed-cards/receipt'
+        voice = self.root / 'voice/bin/python'
+        script = self.root / 'launcher.py'
+        skill = self.home / '.hermes/skills/generative-ui/SKILL.md'
+        for p in (receipts, voice, script, skill):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text('original')
+        self.setup('--interactive', fail=True)
+        self.assertEqual(skill.read_text(), 'original')
+        self.setup('--no-key', '--extension', '--autostart')
+        active = (self.root / 'current').resolve()
+        self.assertEqual(script.resolve(), active / 'launcher.py')
+        self.assertFalse(list(active.glob('test*.py')))
+        self.run_tool(script, '--help')
+        self.run_tool('-c', 'import sys;sys.path.insert(0,sys.argv[1]); import launcher;'
+                      'assert launcher.__file__.startswith(sys.argv[1])', active)
+        self.setup('--no-key', '--extension', '--autostart')
+        desktop = self.home / 'data/applications/io.github.HermesLauncher.desktop'
+        desktop.write_text('edited after update')
+        self.setup('--rollback')
+        self.assertEqual(desktop.read_text(), 'edited after update')
+        self.assertFalse(script.is_symlink())
+        for p in (receipts, voice, script, skill):
+            self.assertEqual(p.read_text(), 'original')
+
+    def test_isolated_staged_upgrade(self):
+        self.setup('--no-key')
+        current = self.root / 'current'
+        old = current.resolve()
+        other = self.home / 'source'
+        other.mkdir()
+        for name in ['setup', *installer.modules(SOURCE)]:
+            path = other / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(SOURCE / name, path)
+        (other / 'new_module.py').write_text('version=2')
+        self.run_tool(other / 'setup', '--no-key')
+        self.assertNotEqual(current.resolve(), old)
+        self.assertEqual((current / 'new_module.py').read_text(), 'version=2')
+        self.assertTrue((old / 'launcher.py').is_file())
+        # A same-release preference change must not replace the recovery point.
+        self.run_tool(other / 'setup', '--no-key', '--autostart')
+        self.setup('--rollback')
+        self.assertEqual(current.resolve(), old)
+        self.assertFalse((self.root / 'new_module.py').exists())
+
+    def test_corrupt_rollback_target(self):
+        self.setup('--no-key')
+        current = self.root / 'current'
+        old = current.resolve()
+        assets = {name: (SOURCE / name).read_bytes() for name in installer.modules(SOURCE)}
+        release = installer.stage(self.root, assets, '2')
+        update = installer.Transaction(self.root, None, None, '', None)
+        update.add('file', current, {'link': str(release)})
+        update.commit()
+        (old / 'actions.py').unlink()
+        self.setup('--rollback', fail=True)
+        self.assertEqual(current.resolve(), self.root / release)
+        self.assertFalse(update.pending.exists())
+        self.assertTrue((current / 'launcher.py').is_file())
+        (current / 'actions.py').write_text('changed')
+        output = self.setup('--doctor', fail=True)
+        self.assertIn('broken_release', json.loads(output)['checks'])
+        self.assertNotIn(str(self.home), output)
+
+    def test_export(self):
+        export = self.home / 'preview.json'
+        preview = self.setup('--doctor', '--export', export)
+        self.assertEqual(export.read_text(), preview)
+        self.assertNotIn('SECRET_SENTINEL', preview)
+        self.assertNotIn(str(self.home), preview)
+        self.assertIn('hermes', json.loads(preview)['agents'])
+        self.run_tool('-S', SOURCE / 'setup', '--doctor', fail=True)
+        self.setup('--doctor', '--export', export, fail=True)
+        self.assertEqual(export.read_text(), preview)
+
+    def test_copy_failure_and_concurrent_install(self):
+        with installer.locked(self.root):
+            self.setup('--no-key', fail=True)
+            self.assertFalse((self.root / 'current').exists())
+            with patch('installer.replace', side_effect=OSError('no space')):
+                with self.assertRaises(OSError):
+                    installer.stage(self.root, {'launcher.py': b'pass'}, '1')
+            self.assertFalse(list((self.root / 'releases').iterdir()))
+
+    def test_shortcut_transaction_crash_boundaries(self):
+        class Settings:
+            def __init__(self):
+                self.values = {'paths': ['custom'], 'binding': 'original'}
+
+            def get_string(self, field):
+                return self.values.get(field, '')
+
+            def set_string(self, field, value):
+                self.values[field] = value
+                return True
+
+            set_strv = set_string
+            get_strv = get_string
+
+        class Crash(BaseException):
+            pass
+
+        def transaction(settings):
+            return installer.Transaction(self.home, settings, lambda _: settings, 'paths', lambda: None)
+
+        for stop in range(1, 5):
+            settings = Settings()
+            tx = transaction(settings)
+            tx.add('binding', 'toggle', 'changed')
+            tx.add('command', 'toggle', 'launcher')
+            tx.add('paths', '', ['custom', 'toggle'])
+            tx.add('file', self.home / 'desktop', installer.encoded(b'launcher'))
+            write = tx.write
+            count = 0
+
+            def interrupt(*args):
+                nonlocal count
+                write(*args)
+                count += 1
+                if count == stop:
+                    raise Crash
+
+            with patch.object(tx, 'write', side_effect=interrupt):
+                with self.assertRaises(Crash):
+                    tx.commit()
+            if stop == 4:
+                settings.values['binding'] = 'later edit'
+                settings.values['paths'].append('another app')
+            transaction(settings).recover()
+            self.assertEqual(settings.values['binding'], 'later edit' if stop == 4 else 'original')
+            self.assertEqual(settings.get_string('command'), '')
+            self.assertEqual(settings.values['paths'], ['custom', 'another app'] if stop == 4 else ['custom'])
+            self.assertFalse((self.home / 'desktop').exists())
+
+    def test_migration_crash_boundaries(self):
+        # Model an old Shell still resolving its flat path during an ID migration.
+        old = self.home / 'old/launcher.py'
+        new = self.home / 'next/launcher.py'
+        old.parent.mkdir()
+        old.write_text('legacy')
+        state = self.home / 'state/old/completed-cards'
+        state.mkdir(parents=True)
+        (state / 'receipt').touch()
+        desktop = self.home / 'applications/next.desktop'
+        voice = old.parent / 'voice/bin/python'
+        voice.parent.mkdir(parents=True)
+        voice.write_text('venv')
+        legacy_shell = self.home / 'extensions/old@local/extension.js'
+        legacy_shell.parent.mkdir(parents=True)
+        legacy_shell.write_text(str(old))
+        new_shell = self.home / 'extensions/next@local/extension.js'
+        startup = self.home / 'config/autostart/next.desktop'
+
+        class Shortcuts:
+            def __init__(self):
+                self.paths = ['other', 'old', 'old-selection', 'old-screen']
+
+            def get_strv(self, key):
+                return self.paths
+
+            def set_strv(self, key, value):
+                self.paths = value
+                return True
+
+        shortcuts = Shortcuts()
+        original = shortcuts.paths.copy()
+        migrated = [p.replace('old', 'next') for p in original]
+        for stop in range(1, 10):
+            tx = installer.Transaction(self.home, shortcuts, None, 'paths', lambda: None)
+            tx.add('file', new, installer.encoded(b'next'))
+            tx.add('file', self.home / 'state/next/completed-cards', {'link': str(state)})
+            tx.add('file', old, {'link': str(new)})
+            tx.add('file', desktop, installer.encoded(b'new entry'))
+            tx.add('file', new.parent / 'voice', {'link': str(old.parent / 'voice')})
+            tx.add('file', new_shell, installer.encoded(str(new).encode()))
+            tx.add('file', startup, installer.encoded(str(new).encode()))
+            tx.add('paths', '', migrated)
+            write = tx.write
+            count = 0
+
+            def interrupt(*args):
+                nonlocal count
+                write(*args)
+                count += 1
+                if count == stop:
+                    raise KeyboardInterrupt
+
+            if stop <= len(tx.changes):
+                with patch.object(tx, 'write', side_effect=interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        tx.commit()
+                self.assertIn(Path(legacy_shell.read_text()).read_text(), ('legacy', 'next'))
+                tx.recover()
+            else:
+                tx.commit()
+                self.assertEqual(shortcuts.paths, migrated)
+                self.assertEqual(Path(legacy_shell.read_text()).read_text(), 'next')
+                self.assertEqual(Path(new_shell.read_text()).read_text(), 'next')
+                self.assertEqual((new.parent / 'voice/bin/python').read_text(), 'venv')
+                self.assertTrue((self.home / 'state/next/completed-cards/receipt').is_file())
+                installer.Transaction(self.home, shortcuts, None, 'paths', lambda: None).rollback()
+            self.assertEqual(shortcuts.paths, original)
+            self.assertFalse(startup.exists())
+            self.assertFalse(new_shell.exists())
+            self.assertEqual(voice.read_text(), 'venv')
+            self.assertEqual(old.read_text(), 'legacy')
+            self.assertFalse(new.exists())
+            self.assertFalse(desktop.exists())
+            self.assertTrue((state / 'receipt').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

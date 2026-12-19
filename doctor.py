@@ -1,0 +1,91 @@
+"""Offline diagnostics. Never import GTK, run agent commands or include raw errors."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+VERSION = '1'
+FIXES = {
+    'missing_gi': 'Install PyGObject for the system Python.',
+    'missing_schema': 'Install GNOME media key schemas.',
+    'missing_typelib': 'Install GTK 4 and libadwaita introspection data.',
+    'broken_release': 'Run ./setup --rollback or reinstall from a complete archive.',
+    'interrupted': 'Run ./setup --recover before upgrading.',
+    'missing_cli': 'Install the selected agent with its vendor instructions or use local actions.',
+}
+
+
+def report():
+    result = {'launcher': VERSION, 'python': f'{sys.version_info.major}.{sys.version_info.minor}',
+              'checks': [], 'agents': {}}
+    try:
+        import gi
+        from gi.repository import Gio
+        schemas = Gio.SettingsSchemaSource.get_default()
+        if not schemas or not schemas.lookup('org.gnome.settings-daemon.plugins.media-keys', True):
+            result['checks'].append('missing_schema')
+        try:
+            gi.require_version('Gtk', '4.0')
+            gi.require_version('Adw', '1')
+        except ValueError:
+            result['checks'].append('missing_typelib')
+    except (ImportError, ValueError):
+        result['checks'].append('missing_gi')
+
+    data = Path(os.getenv('XDG_DATA_HOME') or Path.home() / '.local/share')
+    root = data / 'hermes-launcher'
+    if (root / '.setup-pending').exists():
+        result['checks'].append('interrupted')
+    release = root / 'current'
+    result['installed'] = 'legacy' if (root / 'launcher.py').is_file() else 'absent'
+    if release.is_symlink():
+        from installer import verify_release
+        try:
+            pointer = release.readlink()
+            label = pointer.name
+            verify_release(root, pointer)
+            if (root / 'launcher.py').resolve() != (release / 'launcher.py').resolve():
+                raise ValueError("Mismatched entry point")
+        except (OSError, ValueError, RuntimeError):
+            result['checks'].append('broken_release')
+            label = ''
+        result['installed'] = label if re.fullmatch(r'[0-9.]{1,20}-[a-f0-9]{16}', label) else 'unknown'
+    result['running'] = 'unknown'
+    result['shell_loaded'] = 'unknown'
+    result['shell_installed'] = 'absent'
+    meta = data / 'gnome-shell/extensions/hermes-launcher@local/metadata.json'
+    if meta.exists():
+        try:
+            version = json.loads(meta.read_bytes())['version']
+            result['shell_installed'] = version if type(version) is int else 'unknown'
+        except (OSError, KeyError, TypeError, ValueError):
+            result['shell_installed'] = 'unknown'
+    from agents import DRIVERS, Status
+    for agent in ('hermes', 'agy'):
+        status = Status(installed=bool(DRIVERS[agent].resolve()))
+        result['agents'][agent] = 'installed' if status.installed else 'missing_cli'
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--export', type=Path, help='Save this allowlisted preview to a new file')
+    args = parser.parse_args(argv)
+    data = report()
+    preview = json.dumps(data, indent=2, sort_keys=True) + '\n'
+    print(preview, end='', flush=True)
+    for code in sorted(set(data['checks'] + list(data['agents'].values())) & FIXES.keys()):
+        print(code, FIXES[code], file=sys.stderr)
+    if args.export:
+        try:
+            with args.export.open('x') as stream:
+                stream.write(preview)
+        except OSError:
+            parser.error('Choose a new writable export file.')
+    return int(bool(data['checks']))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

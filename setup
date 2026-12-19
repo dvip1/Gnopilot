@@ -5,7 +5,14 @@ from hashlib import sha256
 import subprocess
 import shutil
 from pathlib import Path
-from shutil import copyfile
+import sys
+import os
+from doctor import VERSION
+from installer import Transaction, encoded, locked, modules, preflight, stage
+
+if '--doctor' in sys.argv[1:]:
+    from doctor import main
+    sys.exit(main([arg for arg in sys.argv[1:] if arg != '--doctor']))
 
 import gi
 gi.require_version("Gtk", "4.0")
@@ -13,7 +20,11 @@ from gi.repository import Gio, GLib, Gtk, Gdk
 from shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, capture_path, is_copilot, capture_label
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--uninstall", action="store_true")
+maintenance = parser.add_mutually_exclusive_group()
+maintenance.add_argument("--uninstall", action="store_true")
+maintenance.add_argument("--recover", action="store_true", help="Undo interrupted desktop changes")
+maintenance.add_argument("--rollback", action="store_true", help="Restore the previous installation")
+maintenance.add_argument("--doctor", action="store_true", help="Offline checks before GTK. Use --doctor [--export NEW_FILE]")
 parser.add_argument("--autostart", action="store_true")
 parser.add_argument("--key", help="GTK accelerator, e.g. '<Super>space'")
 parser.add_argument("--no-key", action="store_true")
@@ -35,30 +46,57 @@ def shortcut(location):
 
 
 entry = shortcut(path)
-files = ["companion.py", "launcher.py", "backend.py", "actions.py", "desktop.py", "palette.py", "shortcuts.py", "answers.py", "appmode.py", "interactive.py", "card_web.py", "studio.css", "studio.js"]
-files.extend(icon.relative_to(source) for icon in (source / "icons").rglob("*.svg"))
+files = modules(source)
 app_icon = Path("icons/hicolor/scalable/apps/io.github.HermesLauncher.svg")
 uuid = "hermes-launcher@local"
 extension = dest.parent / "gnome-shell/extensions" / uuid
 extension_files = ["extension.js", "metadata.json", "pip-symbolic.svg"]
-if args.uninstall:
-    owned = [path] + [capture_path(name) for name, _, _ in CAPTURES]
-    settings.set_strv(key, [p for p in paths if p not in owned])
-    for location in owned:
-        item = shortcut(location)
-        for field in ("name", "command", "binding"):
-            item.reset(field)
-    Gio.Settings.sync()
-    for file in [desktop, startup, dest.parent / app_icon, *(dest / f for f in files)]:
-        file.unlink(missing_ok=True)
-    if extension.is_dir():
-        if shutil.which("gnome-extensions"):
-            subprocess.run(["gnome-extensions", "disable", uuid], check=False)
-        for name in extension_files:
-            (extension / name).unlink(missing_ok=True)
-    print("Launcher removed. Hermes settings and history are unchanged.")
-    raise SystemExit
+transaction = Transaction(dest, settings, shortcut, key, Gio.Settings.sync)
+if args.recover or args.rollback or (dest / '.setup-pending').exists():
+    with locked(dest):
+        transaction.recover()
+        if args.rollback:
+            transaction.rollback()
+    if args.recover or args.rollback:
+        print("Recovery complete. Running processes are unchanged.")
+        raise SystemExit
+    paths = list(settings.get_strv(key))
 
+if args.uninstall:
+    with locked(dest):
+        transaction.recover()
+        paths = list(settings.get_strv(key))
+        locations = [path] + [capture_path(name) for name, _, _ in CAPTURES]
+        owned = [p for p in locations if shortcut(p).get_string("command") in
+                 {command, *(command + " --" + name for name, _, _ in CAPTURES)}]
+        settings.set_strv(key, [p for p in paths if p not in owned])
+        for location in owned:
+            item = shortcut(location)
+            for field in ("name", "command", "binding"):
+                item.reset(field)
+        Gio.Settings.sync()
+        for file in [desktop, startup, dest.parent / app_icon, *(dest / f for f in files)]:
+            file.unlink(missing_ok=True)
+        for f in ('current', '.setup-rollback'):
+            (dest / f).unlink(missing_ok=True)
+        releases = dest / 'releases'
+        if releases.is_dir() and not releases.is_symlink():
+            for release in releases.iterdir():
+                if not release.is_symlink() and (release / '.manifest').is_file():
+                    shutil.rmtree(release)
+        if extension.is_dir():
+            if shutil.which("gnome-extensions"):
+                subprocess.run(["gnome-extensions", "disable", uuid], check=False)
+            for name in extension_files:
+                (extension / name).unlink(missing_ok=True)
+        print("Launcher removed. Hermes settings and history are unchanged.")
+        raise SystemExit
+
+original_paths = paths.copy()
+if args.voice and not shutil.which("uv"):
+    parser.error("Voice setup requires uv")
+
+external = {}
 if args.interactive:
     gi.require_version("Adw", "1")
     from interactive import skill_file
@@ -67,6 +105,8 @@ if args.interactive:
     directory = source / "skills/generative-ui"
     marker = target.parent / ".launcher-checksums"
     previous = {"SKILL.md": "6dba89cea763fd1f46712aec0b3bde8d1d9848f7f8a71a0e9ab1fce0730550a2"}
+    if marker.is_symlink():
+        parser.error(f'Cannot update symlink {marker}')
     if marker.is_file():
         for line in marker.read_text().splitlines():
             digest, _, name = line.partition(" ")
@@ -77,17 +117,16 @@ if args.interactive:
         if asset_path.is_symlink() or (asset_path.exists() and asset_path.read_bytes() != data and
                                        sha256(asset_path.read_bytes()).hexdigest() != previous.get(name)):
             parser.error(f"Existing skill differs. Preserving {asset_path}")
-    if marker.is_symlink():
-        parser.error(f"Cannot update symlink {marker}")
     for name, data in assets.items():
         asset_path = target.parent / name
-        asset_path.parent.mkdir(parents=True, exist_ok=True)
-        asset_path.write_bytes(data)
-    marker.write_text("".join(f"{sha256(data).hexdigest()} {name}\n" for name, data in assets.items()))
-    print("Interactive skill:", target)
+        external[asset_path] = data
+    external[marker] = "".join(f"{sha256(data).hexdigest()} {name}\n" for name, data in assets.items()).encode()
+
 
 if not args.no_key:
     binding = args.key or entry.get_string("binding")
+    if path in paths and entry.get_string("command") not in ("", command):
+        parser.error("Launcher shortcut has been repurposed. Use --no-key to preserve it.")
     if not binding:
         display = Gdk.Display.get_default()
         symbol = "F23"
@@ -103,13 +142,12 @@ if not args.no_key:
         if location != path and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
             parser.error("Shortcut already in use. Select another with --key.")
 
-dest.mkdir(parents=True, exist_ok=True)
-for name in files:
-    (dest / name).parent.mkdir(parents=True, exist_ok=True)
-    copyfile(source / name, dest / name)
-(dest.parent / app_icon).parent.mkdir(parents=True, exist_ok=True)
-copyfile(source / app_icon, dest.parent / app_icon)
-desktop.parent.mkdir(parents=True, exist_ok=True)
+assets = {name: (source / name).read_bytes() for name in files}
+external[dest.parent / app_icon] = (source / app_icon).read_bytes()
+if args.extension:
+    for name in extension_files:
+        external[extension / name] = (source / "extension" / name).read_bytes()
+
 content = f"""[Desktop Entry]
 Type=Application
 Name=Hermes Launcher
@@ -119,20 +157,22 @@ Terminal=false
 Categories=Utility;
 Exec={command}
 """
-desktop.write_text(content.rstrip() + " %U\n")
+external[desktop] = (content.rstrip() + " %U\n").encode()
 if args.autostart:
-    startup.parent.mkdir(parents=True, exist_ok=True)
-    startup.write_text(content.rstrip() + " --background\n")
+    external[startup] = (content.rstrip() + " --background\n").encode()
 if not args.no_key:
-    entry.set_string("name", "Hermes Launcher")
-    entry.set_string("command", command)
-    entry.set_string("binding", binding)
+    transaction.add("name", path, "Hermes Launcher")
+    transaction.add("command", path, command)
+    transaction.add("binding", path, binding)
     if path not in paths:
         paths.append(path)
     print("GNOME shortcut requested:", binding)
     for name, title, modifier in CAPTURES:
         location = capture_path(name)
         item = shortcut(location)
+        if location in paths and item.get_string("command") not in ("", command + " --" + name):
+            print("Preserving reassigned shortcut:", location)
+            continue
         if not is_copilot(binding):
             if location in paths:
                 paths.remove(location)
@@ -145,25 +185,51 @@ if not args.no_key:
                == Gtk.accelerator_parse(accel) for p in paths):
             print("Skipping occupied shortcut:", accel)
             continue
-        item.set_string("name", "Hermes Launcher — " + title)
-        item.set_string("command", command + " --" + name)
-        item.set_string("binding", accel)
+        transaction.add("name", location, "Hermes Launcher — " + title)
+        transaction.add("command", location, command + " --" + name)
+        transaction.add("binding", location, accel)
         if location not in paths:
             paths.append(location)
         print(title + ":", capture_label(accel, modifier))
-    settings.set_strv(key, paths)
-    Gio.Settings.sync()
-print("Installed:", desktop)
+    transaction.add('paths', '', paths)
 
+# Put the complete release in place before publishing shortcuts and desktop entries.
+for output, data in external.items():
+    if output.is_symlink():
+        parser.error(f"Refusing to overwrite symlink {output}")
+    transaction.add('file', output, encoded(data))
+requirements = [(dest / 'releases' / name, len(data)) for name, data in assets.items()]
+requirements.extend((p, len(data)) for p, data in external.items())
+# Include storage for the before/after journal, including legacy flat files.
+journal_bytes = sum(len(data) for data in external.values())
+for output in [*(dest / f for f in files), *external]:
+    if not output.is_symlink() and output.is_file():
+        journal_bytes += output.stat().st_size
+requirements.append((dest / '.setup-pending', 2 * journal_bytes + 65536))
+preflight(requirements)
+with locked(dest):
+    if transaction.pending.exists():
+        parser.error('Interrupted update. Run ./setup --recover.')
+    if list(settings.get_strv(key)) != original_paths:
+        parser.error('Shortcut list changed during setup. Retry.')
+    release = stage(dest, assets, VERSION)
+    # Python resolves the script symlink before adding its directory to sys.path.
+    # Old processes keep their original release directory through the next upgrade.
+    activation = Transaction(dest, settings, shortcut, key, Gio.Settings.sync)
+    activation.add('file', dest / 'current', {'link': str(release)})
+    switching_release = bool(activation.changes)
+    for name in ['launcher.py', *(f for f in files if f != 'launcher.py')]:
+        link = dest / name
+        activation.add('file', link, {'link': os.path.relpath(dest / 'current' / name, link.parent)})
+    activation.changes.extend(transaction.changes)
+    activation.commit(save_backup=switching_release or not activation.backup.exists())
+if args.interactive:
+    print("Interactive skill:", target)
+print("Installed:", desktop)
 if args.extension:
-    extension.mkdir(parents=True, exist_ok=True)
-    for name in extension_files:
-        copyfile(source / "extension" / name, extension / name)
     print("After signing out and back in, run: gnome-extensions enable " + uuid)
 
 if args.voice:
-    if not shutil.which("uv"):
-        parser.error("Voice setup requires uv")
     def voice_install(command):
         result = subprocess.run(command)
         if result.returncode:
