@@ -1,6 +1,5 @@
 """Installer tests never connect to a real desktop or run voice setup."""
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,6 +28,8 @@ class Releases(unittest.TestCase):
         result = subprocess.run([sys.executable, *args], env=self.env, cwd=self.home,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode != 0, fail, result.stderr)
+        if fail:
+            self.assertNotIn('Traceback (most recent call last):', result.stderr)
         return result.stdout
 
     def setup(self, *args, **kwargs):
@@ -64,14 +65,18 @@ class Releases(unittest.TestCase):
         self.assertEqual(script.resolve(), active / 'launcher.py')
         self.assertFalse(list(active.glob('test*.py')))
         self.run_tool(script, '--help')
-        self.run_tool('-c', 'import sys;sys.path.insert(0,sys.argv[1]); import launcher;'
-                      'assert launcher.__file__.startswith(sys.argv[1])', active)
+        self.run_tool('-I', '-c',
+                      'import pathlib, sys; d = sys.argv[1]; sys.path.insert(0, d); '
+                      'mods = [p.stem for p in sorted(pathlib.Path(d).glob("*.py")) if p.stem != "card_web"]; '
+                      '[__import__(m) for m in mods]', active)
         self.setup('--no-key', '--extension', '--autostart')
         desktop = self.home / 'data/applications/io.github.HermesLauncher.desktop'
         desktop.write_text('edited after update')
         self.setup('--rollback')
         self.assertEqual(desktop.read_text(), 'edited after update')
         self.assertFalse(script.is_symlink())
+        # A second rollback must not re-apply the rolled-back install.
+        self.setup('--rollback', fail=True)
         for p in (receipts, voice, script, skill):
             self.assertEqual(p.read_text(), 'original')
 
@@ -114,14 +119,37 @@ class Releases(unittest.TestCase):
         output = self.setup('--doctor', fail=True)
         self.assertIn('broken_release', json.loads(output)['checks'])
         self.assertNotIn(str(self.home), output)
+        # Reinstalling the same build repairs a damaged release instead of raising.
+        self.setup('--no-key')
+        repaired = self.setup('--doctor')
+        self.assertNotIn('broken_release', json.loads(repaired)['checks'])
+        # A damaged previous release referenced by .setup-pending must not deadlock --recover.
+        pending = self.root / '.setup-pending'
+        pending.write_text(json.dumps([['file', str(current), {'link': str(old.relative_to(self.root))},
+                                        {'link': str(current.readlink())}]]))
+        self.setup('--recover')
+        self.assertFalse(pending.exists())
 
     def test_export(self):
+        # Seed synthetic secrets in config, skill, rollback journal, PATH and env.
+        cfg = self.home / 'config/hermes-launcher/settings.ini'
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text('[settings]\nlocal-only=true\napi=SECRET_SENTINEL\n')
+        skill = self.home / '.hermes/skills/generative-ui/SKILL.md'
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text('SECRET_SENTINEL\n')
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / '.setup-rollback').write_text('SECRET_SENTINEL')
+        self.env['PATH'] = f'/usr/bin:/bin:{self.home}/SECRET_SENTINEL'
         export = self.home / 'preview.json'
         preview = self.setup('--doctor', '--export', export)
         self.assertEqual(export.read_text(), preview)
         self.assertNotIn('SECRET_SENTINEL', preview)
         self.assertNotIn(str(self.home), preview)
-        self.assertIn('hermes', json.loads(preview)['agents'])
+        parsed = json.loads(preview)
+        self.assertIn('hermes', parsed['agents'])
+        from doctor import VERSION
+        self.assertEqual(parsed['launcher'], VERSION)
         self.run_tool('-S', SOURCE / 'setup', '--doctor', fail=True)
         self.setup('--doctor', '--export', export, fail=True)
         self.assertEqual(export.read_text(), preview)

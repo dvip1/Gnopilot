@@ -107,8 +107,29 @@ def verify_release(root, target):
             raise ValueError("Installed release differs from its manifest")
 
 
+def cleanup_temp(root):
+    """Remove abandoned staging/temp directories left by interrupted installs."""
+    for base, prefixes in ((root, ('.setup-',)), (root / 'releases', ('.stage-', '.damaged-'))):
+        if base.is_dir() and not base.is_symlink():
+            for child in base.iterdir():
+                if any(child.name.startswith(p) for p in prefixes) and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+
+
+def prune_releases(root, keep):
+    """Keep active and rollback releases; remove older unreferenced release directories."""
+    releases = root / 'releases'
+    if not releases.is_dir() or releases.is_symlink():
+        return
+    keep_names = {Path(target).name for target in keep if target}
+    for release in releases.iterdir():
+        if (release.is_dir() and not release.is_symlink()
+                and release.name not in keep_names and (release / '.manifest').is_file()):
+            shutil.rmtree(release, ignore_errors=True)
+
+
 def stage(root, assets, version):
-    """A completed release is immutable. Reuse only after checking its bytes."""
+    """A completed release is immutable. Damaged releases are set aside and rebuilt."""
     hashes = {k: sha256(v).hexdigest() for k, v in sorted(assets.items())}
     fingerprint = sha256(json.dumps(hashes).encode()).hexdigest()[:16]
     releases = root / 'releases'
@@ -117,17 +138,26 @@ def stage(root, assets, version):
     releases.mkdir(exist_ok=True)
     release = releases / f'{version}-{fingerprint}'
     if release.exists():
-        verify_release(root, release.relative_to(root))
-    else:
-        with tempfile.TemporaryDirectory(dir=releases, prefix='.stage-') as tmp:
-            build = Path(tmp) / 'build'
-            for name, data in assets.items():
-                if name.endswith('.py'):
-                    compile(data, name, 'exec')
-                replace(build / name, encoded(data))
-            replace(build / '.manifest', encoded(json.dumps(hashes).encode()))
-            build.rename(release)
-            sync_dir(releases)
+        try:
+            verify_release(root, release.relative_to(root))
+            return release.relative_to(root)
+        except (OSError, ValueError, RuntimeError):
+            if release.is_symlink():
+                release.unlink()
+            else:
+                damaged = releases / f'.damaged-{release.name}-{os.getpid()}'
+                release.rename(damaged)
+                sync_dir(releases)
+                shutil.rmtree(damaged, ignore_errors=True)
+    with tempfile.TemporaryDirectory(dir=releases, prefix='.stage-') as tmp:
+        build = Path(tmp) / 'build'
+        for name, data in assets.items():
+            if name.endswith('.py'):
+                compile(data, name, 'exec')
+            replace(build / name, encoded(data))
+        replace(build / '.manifest', encoded(json.dumps(hashes).encode()))
+        build.rename(release)
+        sync_dir(releases)
     return release.relative_to(root)
 
 
@@ -166,7 +196,7 @@ class Transaction:
         if not ok or self.read(kind, target) != value:
             raise OSError(f"Cannot update shortcut {kind}")
 
-    def _reverse(self, journal):
+    def _reverse(self, journal, *, strict=True):
         for kind, target, before, after in reversed(json.loads(journal.read_bytes())):
             current = self.read(kind, target)
             if kind == "paths" and current != after:
@@ -180,13 +210,18 @@ class Transaction:
             elif current == after:
                 if (kind == "file" and Path(target) == self.pending.parent / "current"
                         and before and "link" in before):
-                    verify_release(self.pending.parent, before["link"])
+                    try:
+                        verify_release(self.pending.parent, before["link"])
+                    except (OSError, ValueError, RuntimeError):
+                        if strict:
+                            raise
+                        continue
                 yield kind, target, before
 
     def recover(self):
         if not self.pending.exists():
             return
-        for change in list(self._reverse(self.pending)):
+        for change in list(self._reverse(self.pending, strict=False)):
             self.write(*change)
         self.pending.unlink()
         sync_dir(self.pending.parent)
@@ -194,9 +229,22 @@ class Transaction:
     def rollback(self):
         if not self.backup.exists():
             raise ValueError("No previous installation to restore")
-        for change in self._reverse(self.backup):
+        for change in self._reverse(self.backup, strict=True):
             self.add(*change)
-        self.commit()
+        self.commit(save_backup=False)
+        self.backup.unlink(missing_ok=True)
+        sync_dir(self.backup.parent)
+
+    def backup_targets(self):
+        targets = []
+        if self.backup.is_file():
+            try:
+                for kind, target, before, _ in json.loads(self.backup.read_bytes()):
+                    if kind == "file" and Path(target) == self.pending.parent / "current" and before and "link" in before:
+                        targets.append(before["link"])
+            except (OSError, ValueError):
+                pass
+        return targets
 
     def commit(self, *, save_backup=True):
         if not self.changes:
@@ -217,5 +265,8 @@ class Transaction:
                 self.pending.unlink()
             sync_dir(self.backup.parent)
         except Exception:
-            self.recover()
+            try:
+                self.recover()
+            except Exception:
+                pass
             raise

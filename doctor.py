@@ -11,8 +11,8 @@ FIXES = {
     'missing_gi': 'Install PyGObject for the system Python.',
     'missing_schema': 'Install GNOME media key schemas.',
     'missing_typelib': 'Install GTK 4 and libadwaita introspection data.',
-    'broken_release': 'Run ./setup --rollback or reinstall from a complete archive.',
-    'interrupted': 'Run ./setup --recover before upgrading.',
+    'broken_release': 'Re-run the installer with --rollback or reinstall from a complete archive.',
+    'interrupted': 'Re-run the installer with --recover before upgrading.',
     'missing_cli': 'Install the selected agent with its vendor instructions or use local actions.',
 }
 
@@ -69,6 +69,18 @@ def report():
     return result
 
 
+def local_only_enabled():
+    config = Path(os.getenv('XDG_CONFIG_HOME') or Path.home() / '.config') / 'hermes-launcher/settings.ini'
+    try:
+        for line in config.read_text(encoding='utf-8').splitlines():
+            key, sep, value = line.partition('=')
+            if sep and key.strip() == 'local-only':
+                return value.strip().lower() == 'true'
+    except OSError:
+        pass
+    return False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--export', type=Path, help='Save this allowlisted preview to a new file')
@@ -76,7 +88,10 @@ def main(argv=None):
     data = report()
     preview = json.dumps(data, indent=2, sort_keys=True) + '\n'
     print(preview, end='', flush=True)
-    for code in sorted(set(data['checks'] + list(data['agents'].values())) & FIXES.keys()):
+    codes = set(data['checks'])
+    if not local_only_enabled():
+        codes.update(data['agents'].values())
+    for code in sorted(codes & FIXES.keys()):
         print(code, FIXES[code], file=sys.stderr)
     if args.export:
         try:
