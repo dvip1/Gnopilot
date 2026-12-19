@@ -13,8 +13,8 @@ from .const import TOOL_OUTPUT_LIMIT, TOOL_PANEL_HEIGHT
 from .interactive import Card
 
 VERTICAL = Gtk.Orientation.VERTICAL
-CODE = '<span font_family="monospace" background="#808080" bgalpha="16%">'
-FILE_CHIP = '<span font_family="monospace" background="#808080" bgalpha="13%">'
+CODE = '<span font_family="monospace" size="90%" background="#808080" bgalpha="12%">'
+FILE_CHIP = '<span font_family="monospace" size="90%" background="#808080" bgalpha="11%">'
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 RULE_LINE = re.compile(r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 QUOTE_LINE = re.compile(r"^ {0,3}>[ ]?(.*)$")
@@ -32,7 +32,11 @@ CARD = object()
 TABLE = object()
 RULE = object()
 QUOTE = object()
+ALERT = object()
+HEADING = object()
+LIST = object()
 TABLE_RULE = re.compile(r":?-{3,}:?")
+ALERT_MARKER = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\n|$)", re.I)
 
 
 def blocks(text, streaming=False):
@@ -93,7 +97,7 @@ def parse_file_link(url):
             m = LINE_FRAGMENT.match(parsed.fragment)
             if m:
                 line_suffix = f"{m[1]}-{m[2]}" if m[2] else m[1]
-    elif url.startswith(("/", "~/")):
+    elif url.startswith("/") and not url.startswith("//") or url.startswith("~/"):
         raw_path = url
         m = PATH_LINE_SUFFIX.search(raw_path)
         if m:
@@ -430,6 +434,72 @@ def markdown_blocks(text, streaming=False):
         yield from emit_prose()
 
 
+def split_prose_blocks(text):
+    """Split a prose chunk into semantic (kind, payload) blocks: HEADING, LIST, or paragraph (None)."""
+    bullets = ("•", "◦", "▪", "▪")
+    para = []
+    items = []
+
+    def flush_para():
+        if para:
+            yield None, "\n".join(para)
+            para.clear()
+
+    def flush_list():
+        if items:
+            yield LIST, tuple(items)
+            items.clear()
+
+    lines = text.split("\n")
+    for idx, line in enumerate(lines):
+        if match := HEADING_LINE.match(line):
+            yield from flush_para()
+            yield from flush_list()
+            yield HEADING, (len(match[1]), match[2])
+        elif match := TASK_LINE.match(line):
+            yield from flush_para()
+            mark = "☑" if match[2].lower() == "x" else "☐"
+            items.append((_indent_level(match[1]), "task", mark, match[3]))
+        elif match := BULLET_LINE.match(line):
+            yield from flush_para()
+            level = _indent_level(match[1])
+            items.append((level, "bullet", bullets[level], match[2]))
+        elif match := NUMBERED_LINE.match(line):
+            yield from flush_para()
+            items.append((_indent_level(match[1]), "ordered", match[2], match[3]))
+        elif not line.strip():
+            yield from flush_para()
+            # Keep a single blank line inside a list if another list item follows immediately.
+            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
+            if items and not (TASK_LINE.match(nxt) or BULLET_LINE.match(nxt) or NUMBERED_LINE.match(nxt)):
+                yield from flush_list()
+        else:
+            yield from flush_list()
+            para.append(line)
+    yield from flush_para()
+    yield from flush_list()
+
+
+def answer_blocks(source_parts, streaming=False, ends_with_newline=False):
+    """Expand raw fenced/prose parts into renderable semantic blocks."""
+    last = len(source_parts) - 1
+    for i, (lang, body) in enumerate(source_parts):
+        if lang is not None:
+            yield lang, body
+            continue
+        tail_streaming = streaming and i == last and not ends_with_newline
+        for kind, content in markdown_blocks(body, streaming=tail_streaming):
+            if kind is QUOTE:
+                if alert := ALERT_MARKER.match(content):
+                    yield ALERT, (alert[1].lower(), content[alert.end():].strip("\n"))
+                else:
+                    yield QUOTE, content
+            elif kind is None:
+                yield from split_prose_blocks(content)
+            else:
+                yield kind, content
+
+
 def markup(text):
     """Plain Pango version of the same Markdown subset for a single label."""
     return "\n".join(prose_markup(body) if lang is None else CODE + GLib.markup_escape_text(body) + "</span>"
@@ -514,10 +584,113 @@ class CopyButton(Gtk.Button):
         Gtk.Button.do_unroot(self)
 
 
+ALERT_META = {
+    "note": ("dialog-information-symbolic", "Note"),
+    "tip": ("starred-symbolic", "Tip"),
+    "important": ("emblem-important-symbolic", "Important"),
+    "warning": ("dialog-warning-symbolic", "Warning"),
+    "caution": ("dialog-error-symbolic", "Caution"),
+}
+
+_LANG_ALIASES = {
+    "py": "python", "python": "python", "python3": "python",
+    "js": "c_like", "javascript": "c_like", "jsx": "c_like",
+    "ts": "c_like", "typescript": "c_like", "tsx": "c_like",
+    "rs": "c_like", "rust": "c_like", "go": "c_like",
+    "c": "c_like", "cpp": "c_like", "h": "c_like", "hpp": "c_like",
+    "java": "c_like", "cs": "c_like", "css": "c_like",
+    "sh": "shell", "bash": "shell", "zsh": "shell", "fish": "shell", "shell": "shell",
+    "json": "json", "yaml": "shell", "yml": "shell", "toml": "shell",
+    "sql": "sql", "diff": "diff", "patch": "diff",
+}
+
+_KEYWORDS = {
+    "python": ("False|None|True|and|as|assert|async|await|break|class|continue|def|del|elif|else|"
+               "except|finally|for|from|global|if|import|in|is|lambda|nonlocal|not|or|pass|raise|"
+               "return|try|while|with|yield"),
+    "c_like": ("as|async|await|break|case|catch|class|const|continue|default|defer|do|else|enum|"
+               "export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|"
+               "let|match|mut|new|null|package|pub|return|self|static|struct|switch|this|throw|"
+               "true|try|type|typeof|undefined|use|var|void|while"),
+    "shell": ("case|do|done|elif|else|esac|export|fi|for|function|if|in|local|readonly|return|"
+              "select|then|time|until|while|true|false"),
+    "json": "true|false|null",
+    "sql": ("SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|DROP|ALTER|"
+            "JOIN|LEFT|RIGHT|INNER|ON|GROUP|BY|ORDER|LIMIT|AS|AND|OR|NOT|NULL|TRUE|FALSE"),
+}
+
+_TOKEN_REGEXES = {}
+
+
+def _token_regex(family):
+    if family not in _TOKEN_REGEXES:
+        parts = []
+        if family in ("python", "shell"):
+            parts.append(r"(?P<comment>#[^\n]*)")
+        elif family == "c_like":
+            parts.append(r"(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)")
+        elif family == "sql":
+            parts.append(r"(?P<comment>--[^\n]*)")
+        parts.append(r'(?P<string>"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')')
+        if kw := _KEYWORDS.get(family):
+            flags = re.I if family == "sql" else 0
+            parts.append(rf"(?P<keyword>\b(?:{kw})\b)")
+            parts.append(r"(?P<number>\b\d+(?:\.\d+)?\b)")
+            _TOKEN_REGEXES[family] = re.compile("|".join(parts), flags)
+        else:
+            _TOKEN_REGEXES[family] = re.compile("|".join(parts))
+    return _TOKEN_REGEXES[family]
+
+
+def highlight_code(code, language):
+    """Return Pango markup for a code block, adapting token colors to light/dark theme."""
+    family = _LANG_ALIASES.get((language or "").strip().lower())
+    if not family or len(code) > 64_000:
+        return GLib.markup_escape_text(code)
+    dark = Adw.StyleManager.get_default().get_dark()
+    palette = {
+        "comment": "#8b949e" if dark else "#57606a",
+        "string": "#a5d6ff" if dark else "#0a3069",
+        "keyword": "#ff7b72" if dark else "#cf222e",
+        "number": "#79c0ff" if dark else "#0550ae",
+        "add": "#3fb950" if dark else "#1a7f37",
+        "del": "#f85149" if dark else "#cf222e",
+        "hunk": "#d2a8ff" if dark else "#8250df",
+    }
+    if family == "diff":
+        out = []
+        for line in code.split("\n"):
+            esc = GLib.markup_escape_text(line)
+            if line.startswith("+") and not line.startswith("+++"):
+                out.append(f'<span foreground="{palette["add"]}">{esc}</span>')
+            elif line.startswith("-") and not line.startswith("---"):
+                out.append(f'<span foreground="{palette["del"]}">{esc}</span>')
+            elif line.startswith("@@"):
+                out.append(f'<span foreground="{palette["hunk"]}">{esc}</span>')
+            else:
+                out.append(esc)
+        return "\n".join(out)
+    regex = _token_regex(family)
+    out = []
+    pos = 0
+    for m in regex.finditer(code):
+        if m.start() > pos:
+            out.append(GLib.markup_escape_text(code[pos:m.start()]))
+        color = palette.get(m.lastgroup)
+        esc = GLib.markup_escape_text(m.group(0))
+        out.append(f'<span foreground="{color}">{esc}</span>' if color else esc)
+        pos = m.end()
+    if pos < len(code):
+        out.append(GLib.markup_escape_text(code[pos:]))
+    return "".join(out)
+
+
 class Visual(Gtk.Box):
     def __init__(self, kind, rows, markdown=False, on_link=None):
-        super().__init__(orientation=VERTICAL, spacing=8, css_classes=["visual"])
-        grid = Gtk.Grid(row_spacing=8 if kind == "steps" else 0, column_spacing=6)
+        is_md_table = markdown and kind == "table"
+        super().__init__(orientation=VERTICAL, spacing=4 if is_md_table else 8,
+                         css_classes=["md-table"] if is_md_table else ["visual"])
+        grid = Gtk.Grid(row_spacing=8 if kind == "steps" else 0, column_spacing=0 if is_md_table else 6)
         if kind == "table":
             scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
                                         vscrollbar_policy=Gtk.PolicyType.NEVER, child=grid)
@@ -537,6 +710,12 @@ class Visual(Gtk.Box):
                 grid.attach(bar, 1, i, 1, 1)
             for j, value in enumerate(row):
                 cell = selectable("cell" if kind != "steps" else "answer")
+                if is_md_table:
+                    cell.set_valign(Gtk.Align.START)
+                    if j == 0:
+                        cell.add_css_class("col-first")
+                    if j == len(row) - 1:
+                        cell.add_css_class("col-last")
                 if markdown:
                     if on_link:
                         cell.connect("activate-link", on_link)
@@ -561,17 +740,34 @@ class Visual(Gtk.Box):
 
 class CodeBlock(Gtk.Box):
     def __init__(self):
-        super().__init__(orientation=VERTICAL, spacing=4, css_classes=["code"])
-        bar = Gtk.Box(spacing=6, css_classes=["answer-actions"])
+        super().__init__(orientation=VERTICAL, spacing=2, css_classes=["code"])
+        bar = Gtk.Box(spacing=4, css_classes=["code-header", "answer-actions"])
         self.language = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.END,
-                                  css_classes=["caption", "dim-label"])
+                                  css_classes=["caption", "dim-label", "monospace"])
         bar.append(self.language)
-        self.body = Gtk.Label(selectable=True, wrap=False, xalign=0, css_classes=["monospace"])
-        bar.append(CopyButton("Copy code", self.body.get_text))
+        self.wrap_toggle = Gtk.ToggleButton(label="Wrap", css_classes=["flat", "caption"],
+                                            focus_on_click=False, tooltip_text="Wrap lines")
+        self.wrap_toggle.connect("toggled", self._on_wrap_toggled)
+        bar.append(self.wrap_toggle)
+        self.body = selectable("monospace", "code-body")
+        self.body.set_wrap(False)
+        bar.append(CopyButton("Copy code", self.body.get_text, "caption"))
         self.append(bar)
-        scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
-                                    vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
-        self.append(scroll)
+        self.scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                         vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
+        self.append(self.scroll)
+
+    def _on_wrap_toggled(self, button):
+        wrapped = button.get_active()
+        self.body.set_wrap(wrapped)
+        self.scroll.set_policy(
+            Gtk.PolicyType.NEVER if wrapped else Gtk.PolicyType.AUTOMATIC,
+            Gtk.PolicyType.NEVER,
+        )
+
+    def set_code(self, language, body):
+        self.language.set_text(language or "Code")
+        self.body.set_markup(highlight_code(body, language))
 
 
 # Only offer local documents and media, never arbitrary URI schemes or launchers.
@@ -620,60 +816,88 @@ def reply_files(parts):
 class AnswerView(Gtk.Box):
     def __init__(self, text, notice, host=None, replay=False):
         self.host = host
-        super().__init__(orientation=VERTICAL, spacing=9, css_classes=["arrive"] if not text else [])
+        super().__init__(orientation=VERTICAL, spacing=8,
+                         css_classes=["answer-view", "arrive"] if not text else ["answer-view"])
         self.notice = notice
         self.files = {}
         self.parts = []
         self.render(text, replay=replay)
 
+    def _linked_label(self, *styles):
+        lbl = selectable(*styles)
+        lbl.connect("activate-link", self.activate_link)
+        return lbl
+
+    def _sync_list(self, box, items):
+        while child := box.get_first_child():
+            box.remove(child)
+        for level, kind, marker, text in items:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
+                          margin_start=level * 16, css_classes=["md-li"])
+            mark = Gtk.Label(label=marker, valign=Gtk.Align.START, xalign=0,
+                             css_classes=["md-marker", f"md-marker-{kind}"])
+            body = self._linked_label("answer")
+            body.set_hexpand(True)
+            body.set_markup(inline_markup(text, links=True))
+            row.append(mark)
+            row.append(body)
+            box.append(row)
+
     def render(self, text, streaming=False, completed=False, replay=False):
         # Replies grow by appending tokens. Preserve selections and copy feedback in earlier blocks.
-        parts = list(blocks(text, streaming=streaming))
+        source_parts = list(blocks(text, streaming=streaming))
         if self.host and (completed or replay) and not streaming:
-            candidates = [i for i, (lang, _) in enumerate(parts) if lang == "hermes-ui"]
+            candidates = [i for i, (lang, _) in enumerate(source_parts) if lang == "hermes-ui"]
             if len(candidates) == 1:
                 index = candidates[0]
-                body = parts[index][1]
+                body = source_parts[index][1]
                 if self.host.eligible(body, replay):
-                    parts[index] = CARD, body
-        source_parts = parts
-        parts = [
-            part
-            for i, (lang, body) in enumerate(source_parts)
-            for part in (markdown_blocks(body, streaming and i == len(source_parts) - 1
-                                         and not text.endswith("\n"))
-                         if lang is None else [(lang, body)])
-        ]
+                    source_parts[index] = CARD, body
+        parts = list(answer_blocks(source_parts, streaming=streaming,
+                                   ends_with_newline=text.endswith("\n")))
         for i, (lang, body) in enumerate(parts):
             if i < len(self.parts):
                 widget, old = self.parts[i]
                 if old == (lang, body):
                     continue
-                if lang in ("hermes-html", CARD, TABLE, RULE) or lang != old[0]:
+                if (lang in ("hermes-html", CARD, TABLE, RULE) or lang != old[0]
+                        or (lang is HEADING and body[0] != old[1][0])
+                        or (lang is ALERT and body[0] != old[1][0])):
                     while len(self.parts) > i:
                         self.remove(self.parts.pop()[0])
             if i == len(self.parts):
                 data = visual_data(body) if lang == "hermes-html" else None
                 if lang is CARD:
                     source = CodeBlock()
-                    source.language.set_text("HTML")
-                    source.body.set_text(body)
+                    source.set_code("HTML", body)
                     widget = Card(self.host, body, source)
                 elif lang is TABLE:
                     widget = Visual("table", body, markdown=True, on_link=self.activate_link)
                 elif lang is RULE:
                     widget = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL, css_classes=["md-rule"])
                 elif lang is QUOTE:
-                    label = selectable("answer", "dim-label")
-                    label.connect("activate-link", self.activate_link)
                     widget = Gtk.Box(orientation=VERTICAL, css_classes=["md-quote"])
-                    widget.append(label)
+                    widget.append(self._linked_label("answer"))
+                elif lang is ALERT:
+                    alert_kind, _ = body
+                    icon_name, title = ALERT_META[alert_kind]
+                    widget = Gtk.Box(orientation=VERTICAL, spacing=4,
+                                     css_classes=["md-alert", f"md-alert-{alert_kind}"])
+                    head = Gtk.Box(spacing=6, css_classes=["md-alert-title"])
+                    head.append(Gtk.Image(icon_name=icon_name, pixel_size=15))
+                    head.append(Gtk.Label(label=title, xalign=0))
+                    widget.append(head)
+                    widget.append(self._linked_label("answer"))
+                elif lang is HEADING:
+                    widget = self._linked_label("answer", f"md-h{min(body[0], 6)}")
+                elif lang is LIST:
+                    widget = Gtk.Box(orientation=VERTICAL, spacing=4, css_classes=["md-list"])
                 elif data:
                     widget = Visual(*data)
-                elif lang in (None, PENDING):
+                elif lang is PENDING:
                     widget = selectable("answer")
-                    if lang is None:
-                        widget.connect("activate-link", self.activate_link)
+                elif lang is None:
+                    widget = self._linked_label("answer")
                 else:
                     widget = CodeBlock()
                 self.append(widget)
@@ -681,12 +905,20 @@ class AnswerView(Gtk.Box):
             if lang is PENDING:
                 widget.set_text("Preparing visual…")
             elif lang is None:
-                widget.set_markup(prose_markup(body, links=True))
+                widget.set_markup(inline_markup(body, links=True))
+            elif lang is HEADING:
+                widget.set_markup(inline_markup(body[1], links=True))
+            elif lang is LIST:
+                self._sync_list(widget, body)
             elif lang is QUOTE:
                 widget.get_first_child().set_markup(prose_markup(body, links=True))
+            elif lang is ALERT:
+                body_lbl = widget.get_last_child()
+                body_lbl.set_visible(bool(body[1]))
+                if body[1]:
+                    body_lbl.set_markup(prose_markup(body[1], links=True))
             elif isinstance(widget, CodeBlock):
-                widget.language.set_text(lang or "Code")
-                widget.body.set_text(body)
+                widget.set_code(lang, body)
             self.parts[i] = widget, (lang, body)
         while len(self.parts) > len(parts):
             self.remove(self.parts.pop()[0])

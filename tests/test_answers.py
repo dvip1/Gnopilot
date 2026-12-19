@@ -169,6 +169,45 @@ class AnswerWidgetTests(unittest.TestCase):
         tool.update({"rawOutput": "updated"}, False)
         self.assertFalse(tool.get_expanded())
 
+    def test_headings_lists_alerts_and_streamlined_tables(self):
+        src = (
+            "# Title\n\n"
+            "Paragraph one.\n\n"
+            "- First\n  - Nested\n\n"
+            "> [!WARNING]\n> Watch out\n\n"
+            "| A | B |\n| --- | --- |\n| 1 | 2 |"
+        )
+        view = AnswerView(src, Mock())
+        heading, para, lst, alert, table = list(view)
+        self.assertTrue(heading.has_css_class("md-h1"))
+        self.assertEqual(heading.get_text(), "Title")
+        self.assertEqual(para.get_text(), "Paragraph one.")
+        self.assertTrue(lst.has_css_class("md-list"))
+        first_row = lst.get_first_child()
+        nested_row = first_row.get_next_sibling()
+        self.assertEqual(first_row.get_margin_start(), 0)
+        self.assertEqual(nested_row.get_margin_start(), 16)
+        self.assertTrue(alert.has_css_class("md-alert-warning"))
+        self.assertEqual(alert.get_last_child().get_text(), "Watch out")
+        self.assertIsInstance(table, Visual)
+        self.assertTrue(table.has_css_class("md-table"))
+        self.assertFalse(table.has_css_class("visual"))
+        grid = table.get_first_child().get_child().get_child()
+        self.assertTrue(grid.get_child_at(0, 0).has_css_class("col-first"))
+        self.assertTrue(grid.get_child_at(1, 0).has_css_class("col-last"))
+
+    def test_code_block_highlight_and_wrap_toggle(self):
+        src = '```py\ndef hi():\n    return "<x>" # note\n```'
+        view = AnswerView(src, Mock())
+        code = view.get_first_child()
+        self.assertIsInstance(code, CodeBlock)
+        self.assertEqual(code.body.get_text(), 'def hi():\n    return "<x>" # note')
+        self.assertIn("<span foreground=", code.body.get_label())
+        self.assertFalse(code.body.get_wrap())
+        code.wrap_toggle.set_active(True)
+        self.assertTrue(code.body.get_wrap())
+        self.assertEqual(code.scroll.get_policy()[0], Gtk.PolicyType.NEVER)
+
 
 if __name__ == "__main__":
     unittest.main()

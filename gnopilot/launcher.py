@@ -80,8 +80,20 @@ CSS = """
 .thread { padding: 8px 20px 16px 20px; }
 .question { background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color);
             padding: 10px 14px; border-radius: 12px; }
-.answer { line-height: 1.45; }
-.answer-actions button { min-height: 30px; min-width: 30px; padding: 0 10px; border-radius: 8px; }
+.answer { line-height: 1.48; }
+.answer-view > .md-h1:first-child, .answer-view > .md-h2:first-child,
+.answer-view > .md-h3:first-child, .answer-view > .md-h4:first-child,
+.answer-view > .md-h5:first-child, .answer-view > .md-h6:first-child { margin-top: 0; }
+.md-h1, .md-h2, .md-h3, .md-h4, .md-h5, .md-h6 { font-weight: 600; line-height: 1.3; margin-top: 10px; }
+.md-h1 { font-size: 1.25em; }
+.md-h2 { font-size: 1.125em; }
+.md-h3 { font-size: 1.0em; }
+.md-h4, .md-h5, .md-h6 { font-size: 0.92em; }
+.md-h6 { opacity: 0.72; }
+.md-list { margin: 2px 0; }
+.md-marker { min-width: 14px; font-variant-numeric: tabular-nums; opacity: 0.78; }
+.md-marker-task { opacity: 0.9; }
+.answer-actions button { min-height: 28px; min-width: 28px; padding: 0 8px; border-radius: 7px; }
 .answer-actions button.done { color: var(--success-color); }
 .progress image { opacity: .7; }
 .progress.approval image { color: var(--warning-color); opacity: 1; }
@@ -103,12 +115,32 @@ CSS = """
 .visual .node { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color);
     min-width: 26px; min-height: 26px; border-radius: 13px; font-weight: 600; }
 .visual progressbar trough, .visual progressbar progress { min-height: 10px; border-radius: 5px; }
-.code { background: var(--view-bg-color); box-shadow: inset 0 0 0 1px var(--border-color);
-        border-radius: 10px; padding: 8px 12px 10px 12px; }
-.md-rule { margin: 4px 0; background: var(--border-color); }
-.md-quote { padding: 4px 12px; border-left: 3px solid var(--accent-color);
+.md-table { margin: 2px 0; }
+.md-table .cell { padding: 6px 10px; font-size: 0.9em;
+                  border-bottom: 1px solid color-mix(in srgb, var(--border-color) 65%, transparent); }
+.md-table .cell.col-first { padding-left: 0; }
+.md-table .cell.col-last { padding-right: 0; }
+.md-table .cell.heading { font-weight: 600; border-bottom: 1px solid var(--border-color); }
+.code { background: color-mix(in srgb, var(--card-bg-color) 70%, var(--view-bg-color));
+        box-shadow: inset 0 0 0 1px var(--border-color); border-radius: 10px; padding: 0; }
+.code-header { padding: 4px 6px 0 12px; }
+.code-body { padding: 6px 12px 10px 12px; font-size: 0.92em; line-height: 1.45; }
+.md-rule { margin: 4px 0; background: color-mix(in srgb, currentColor 16%, transparent); }
+.md-quote { padding: 1px 0 1px 12px;
+            border-left: 2px solid color-mix(in srgb, currentColor 35%, transparent); }
+.md-alert { padding: 8px 12px; border-left: 3px solid var(--accent-color);
             background: color-mix(in srgb, var(--card-bg-color) 65%, transparent);
             border-radius: 0 8px 8px 0; }
+.md-alert-title { font-weight: 600; font-size: 0.9em; }
+.md-alert-note .md-alert-title { color: var(--accent-color); }
+.md-alert-tip { border-left-color: var(--success-color); }
+.md-alert-tip .md-alert-title { color: var(--success-color); }
+.md-alert-important { border-left-color: #a371f7; }
+.md-alert-important .md-alert-title { color: #a371f7; }
+.md-alert-warning { border-left-color: var(--warning-color); }
+.md-alert-warning .md-alert-title { color: var(--warning-color); }
+.md-alert-caution { border-left-color: var(--error-color); }
+.md-alert-caution .md-alert-title { color: var(--error-color); }
 
 /* Permission card: the card shape, marked with the warning colour */
 .permission { margin: 0 14px 12px 14px; padding: 14px 16px; border-radius: 12px;
