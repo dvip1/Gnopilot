@@ -164,6 +164,8 @@ Record the permitted route and date for each integration before including it in 
 
 Exclude unresolved integrations from external builds. Never assume an API-key fallback resolves the question. Preserve all required sign-in methods, link to vendor terms and use a neutral product name.
 
+**Recorded open-source decision (2026-12-19):** Gnopilot (`io.github.Gnopilot`, GPL-3.0) is distributed solely as local open-source desktop code with no hosted service, no bundled vendor binaries, and no credential/token handling. Included v1 integrations are limited to user-installed official ACP CLIs (`hermes acp`, `agy acp`). Unmodified-CLI Claude Code and Codex integrations are deferred to [phase2.md](phase2.md).
+
 ### 2.6 Launcher MCP bridge
 
 Start with display-only visuals and cards. Supply the bridge via `mcpServers` at session creation, load or resume when supported. File operations require explicit user action outside the renderer.

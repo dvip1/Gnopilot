@@ -113,4 +113,12 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 
 The second test needs a desktop and opens a separate test window. It checks the composer, recent chats, draft restoration, file attachment, suggestions, approvals, grouping, scrolling, retry, hide/show, session replay and reset with a fake ACP server. Neither test needs a model key.
 
-To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and Hermes data intact.
+To remove, quit with Ctrl+Q and run `./setup --uninstall`. This leaves preferences, the optional voice environment, shared model caches and agent data intact.
+
+## License and third-party notices
+
+Gnopilot is licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)).
+
+- Gnopilot is an independent, unofficial open-source desktop client speaking the Agent Client Protocol (ACP). It is not affiliated with or endorsed by Nous Research, Google, Anthropic, OpenAI, or the GNOME Project.
+- Users install and authenticate their own official agent CLIs (`hermes`, `agy`) directly under each vendor’s terms. Gnopilot ships no vendor binaries and never collects, stores, or relays credentials or OAuth tokens.
+- Architecture and ACP driver patterns were informed by [T3 Code](https://github.com/pingdotgg/t3code) (MIT License). All product names and trademarks belong to their respective owners.

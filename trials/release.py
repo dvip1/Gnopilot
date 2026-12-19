@@ -20,7 +20,7 @@ import installer
 def ship_paths():
     files = list(installer.modules(ROOT))
     files.append("setup")
-    files.extend(("README.md", "docs/RECOVERY.md"))
+    files.extend(("LICENSE", "README.md", "docs/RECOVERY.md"))
     for folder in ("extension", "skills"):
         base = ROOT / folder
         if base.is_dir():
