@@ -1,5 +1,9 @@
 """GNOME-wide commands and focused-window shortcuts."""
-from gi.repository import Gdk, Gio, Gtk
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, Gtk  # noqa: E402
 
 SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
 KEY = "custom-keybindings"
@@ -26,7 +30,20 @@ LOCAL = {
     "quit": ("Ctrl+Q", "<Ctrl>q"),
     "fullscreen": ("F11", "F11"),
     "expand": ("Ctrl+E", "<Ctrl>e"),
+    "shortcuts": ("Ctrl+?", "<Ctrl><Shift>question"),
 }
+# The Keyboard Shortcuts window, in reading order. "slash" opens quick actions from the composer.
+GROUPS = (
+    ("Compose", (("quick", "Quick actions"), ("attach", "Choose files"),
+                 ("selection", "Attach selection"), ("clipboard", "Attach clipboard"),
+                 ("screen", "Capture screen"), ("window", "Attach window title"),
+                 ("voice", "Dictate while held"))),
+    ("Conversation", (("new", "New conversation"), ("history", "Previous conversations"),
+                      ("stop", "Stop response"), ("expand", "Open in a window or collapse"),
+                      ("fullscreen", "Toggle fullscreen"), ("pin", "Pin window"))),
+    ("Gnopilot", (("preferences", "Preferences"), ("shortcuts", "Keyboard shortcuts"), ("quit", "Quit"))),
+)
+QUICK = "slash"
 KEYS = {tuple(Gtk.accelerator_parse(accel)[1:]): name for name, (_, accel) in LOCAL.items()}
 
 
@@ -61,8 +78,8 @@ def binding_label(binding):
     return Gtk.accelerator_get_label(*parsed[1:]) if parsed[0] else binding
 
 
-def configured():
-    """The global Hermes shortcuts GNOME actually has, as {name: label}. Empty without the schema."""
+def global_bindings():
+    """The global shortcuts GNOME actually has, as {name: (binding, modifier)}. Empty without the schema."""
     source = Gio.SettingsSchemaSource.get_default()
     if source is None or source.lookup(SCHEMA, True) is None:
         return {}
@@ -75,10 +92,38 @@ def configured():
                 continue
             binding = Gio.Settings.new_with_path(SCHEMA + ".custom-keybinding", path).get_string("binding")
             if binding:
-                found[name] = capture_label(binding, modifier) if modifier else binding_label(binding)
+                found[name] = binding, modifier
         return found
     except Exception:  # A broken or foreign settings schema must never block the launcher.
         return {}
+
+
+def configured():
+    """The global shortcuts as {name: label}, naming the Copilot key where it is used."""
+    return {name: capture_label(binding, modifier) if modifier else binding_label(binding)
+            for name, (binding, modifier) in global_bindings().items()}
+
+
+def shortcuts_dialog():
+    """Every shortcut, read-only. Global ones are changed in GNOME Settings → Keyboard."""
+    dialog = Adw.ShortcutsDialog()
+    found = global_bindings()
+    if found:
+        section = Adw.ShortcutsSection(title="From any app")
+        titles = {"toggle": "Show Gnopilot", **{name: title for name, title, _ in CAPTURES}}
+        for name, (binding, modifier) in found.items():
+            label = capture_label(binding, modifier) if modifier else binding_label(binding)
+            copilot = "Copilot" in label
+            section.add(Adw.ShortcutsItem(title=titles[name], subtitle=label if copilot else "",
+                                          accelerator=binding))
+        dialog.add(section)
+    for title, items in GROUPS:
+        section = Adw.ShortcutsSection(title=title)
+        for name, item_title in items:
+            accelerator = QUICK if name == "quick" else LOCAL[name][1]
+            section.add(Adw.ShortcutsItem(title=item_title, accelerator=accelerator))
+        dialog.add(section)
+    return dialog
 
 
 def action_tip(title, name, found=None):

@@ -215,7 +215,7 @@ def gui():
             # A transcription that finishes after a reset never lands in the new chat.
             release = threading.Event()
 
-            def slow(_):
+            def slow(*_):
                 release.wait(5)
                 return "late words"
             with patch.object(desktop.subprocess, "Popen", return_value=FakeProc()), \

@@ -33,185 +33,153 @@ from .spaces import (
 from .spaces_ui import SpacesUI
 
 CSS = """
-/* Tokens. One accent (the system's) marks the single primary action. Everything else sits on
-   three neutral surfaces and uses four radii: 6 keycap, 8 control, 12 card, 18 window. */
-.hermes { --surface: alpha(currentColor, .075); --raised: alpha(currentColor, .045);
-          --sunken: alpha(black, .06); --hairline: alpha(currentColor, .08); }
+/* Colours come from libadwaita's named colours, so light, dark and the app themes all work.
+   Text sizes come from its type classes (.caption, .heading, .title-1); the draft is the one
+   exception. Four radii: 6 keycap, 8 control, 12 card, 18 window and composer. */
 
 /* Drag handle */
 .handle { padding: 7px 7px 2px; }
-.grip { background: alpha(currentColor, .14); border-radius: 2px; }
+.grip { background: var(--border-color); border-radius: 2px; }
 .handle:hover .grip { background: var(--accent-color); }
 .motion .pip-button:active { transform: scale(0.9); }
 
-/* Composer: one calm card. The draft on top, a quiet toolbar underneath. */
+/* Composer: the draft on top, a quiet toolbar underneath */
 .composer { padding: 2px 12px 10px 12px; }
 .composer-tools { min-height: 34px; }
-.quiet { min-width: 32px; min-height: 32px; padding: 0; border-radius: 8px; color: alpha(currentColor, .6); }
-.quiet:hover, .quiet:focus-visible { color: currentColor; background: var(--raised); }
-.pin:checked { color: var(--accent-color); background: alpha(var(--accent-color), .14); }
-.mic-button.recording { color: var(--accent-color); background: alpha(var(--accent-bg-color), .16); }
-.dropping { box-shadow: inset 0 0 0 2px var(--accent-color);
-            background: alpha(var(--accent-bg-color), .1); }
+.quiet { min-width: 32px; min-height: 32px; padding: 0; border-radius: 8px; }
+.quiet:not(:hover):not(:focus-visible):not(:checked) { color: var(--dim-fg-color, alpha(currentColor, .6)); }
+.pin:checked, .mic-button.recording { color: var(--accent-color); }
+.dropping { box-shadow: inset 0 0 0 2px var(--accent-color); }
 .composer textview, .composer text { background: transparent; }
 .motion .composer { transition: padding 240ms ease-out; }
-.motion .composer textview, .motion .hint { transition: font-size 240ms ease-out; }
 .composer textview, .hint { font-size: 1.12em; }
 /* A one-line draft must not inherit the scrollbar's minimum height, or the cursor rides above the
    placeholder. The slider still shows once a long draft scrolls. */
 .composer scrollbar.vertical slider { min-height: 12px; }
-.slash-hint { font-size: 0.9em; }
-.agent-pill > button { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; font-weight: 500;
-                       font-size: 0.92em; color: alpha(currentColor, .7); }
-.agent-pill > button:hover, .agent-pill > button:focus-visible, .agent-pill > button:checked {
-    color: currentColor; background: var(--raised); }
+.agent-pill > button, .space-pill { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; }
 .agent-pill image { opacity: .55; }
+.space-pill { box-shadow: inset 0 0 0 1px var(--border-color); margin-right: 2px; }
+.space-pill.set { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color); }
 .agent-popover > contents { padding: 6px 6px 4px 6px; }
 .agent-popover .section { margin: 8px 8px 4px 8px; }
 .agent-popover list { background: none; }
 .agent-popover row { border-radius: 8px; min-height: 34px; padding: 0 8px; }
-.agent-popover row:selected { background: none; }
-.agent-popover row:hover { background: var(--raised); }
 .agent-popover .check { color: var(--accent-color); }
 .agent-popover .empty { margin: 2px 8px 6px 8px; }
-.agent-popover .footer { margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--hairline); }
-.agent-popover .footer button { font-weight: 400; }
+.agent-popover .footer { margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--border-color); }
 .choices { margin: 0 6px 2px 6px; }
-.choices button { min-height: 28px; padding: 0 11px; border-radius: 99px; font-weight: 500; font-size: 0.92em;
-                  background: var(--raised); }
-.choices button:hover { background: var(--surface); }
-.choices button:checked { background: alpha(var(--accent-bg-color), .2); color: var(--accent-color); }
+.choices button { min-height: 28px; padding: 0 11px; border-radius: 99px; }
+.choices button:checked { color: var(--accent-color); }
 .pip-button { min-width: 34px; min-height: 34px; padding: 0; border-radius: 17px; background: none; }
-.motion .pip-button { transition: background-color 200ms ease-out; }
-.pip-button:hover { background: var(--surface); }
-.pip-button.attention { background: alpha(var(--warning-color), .2); }
-.pip-button.listening { background: alpha(var(--accent-bg-color), .16); }
-.pip-button.oops { background: alpha(var(--error-color), .12); }
-.divider { background: var(--hairline); }
+.pip-button.attention { background: color-mix(in srgb, var(--warning-color) 20%, transparent); }
+.pip-button.oops { background: color-mix(in srgb, var(--error-color) 12%, transparent); }
+.divider { background: var(--border-color); }
 .send { min-width: 34px; min-height: 34px; padding: 0; margin-left: 2px; }
 .motion .send { transition: background-color 160ms ease-out, color 160ms ease-out; }
-.send:disabled { background: var(--raised); color: alpha(currentColor, .4); }
-.send.busy { background: alpha(var(--error-color), .14); color: var(--error-color); }
-.send.busy:hover { background: alpha(var(--error-color), .22); }
+.send.busy { color: var(--error-color); }
 
 /* Thread */
 .conversation { padding: 6px 20px 6px 20px; }
 .conversation button { min-width: 32px; min-height: 32px; padding: 0; }
 .thread { padding: 8px 20px 16px 20px; }
-.question { background: alpha(var(--accent-bg-color), .14); padding: 10px 14px; border-radius: 12px; }
-.question-files { font-size: 0.85em; opacity: 0.75; }
-.answer { line-height: 1.4; }
-.answer-actions button { min-height: 30px; min-width: 30px; padding: 0 10px; border-radius: 8px; font-size: 0.9em; }
+.question { background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color);
+            padding: 10px 14px; border-radius: 12px; }
+.answer { line-height: 1.45; }
+.answer-actions button { min-height: 30px; min-width: 30px; padding: 0 10px; border-radius: 8px; }
 .answer-actions button.done { color: var(--success-color); }
-.status { font-size: 0.92em; }
 .progress image { opacity: .7; }
 .progress.approval image { color: var(--warning-color); opacity: 1; }
 .jump.pill { padding: 0 14px; min-height: 32px; }
 .undo { padding: 2px 14px 2px 20px; }
 .undo button { min-height: 28px; padding: 0 10px; border-radius: 8px; }
-.failure { color: var(--error-color); background: alpha(var(--error-color), .09);
+.failure { color: var(--error-color); background: color-mix(in srgb, var(--error-color) 9%, transparent);
            padding: 10px 14px; border-radius: 12px; }
-.tool { background: var(--raised); box-shadow: inset 0 0 0 1px var(--hairline); border-radius: 12px; padding: 0; }
+.tool, .visual { background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color);
+                 border-radius: 12px; }
+.tool { padding: 0; }
 .tool title { padding: 8px 12px; border-radius: 12px; }
-.tool title:hover { background: var(--raised); }
 .tool .tool { box-shadow: none; background: none; }
-.tool .tool-body { padding: 2px 12px 10px 12px; font-size: 0.85em; }
+.tool .tool-body { padding: 2px 12px 10px 12px; }
 .tool .tool-state.completed { color: var(--success-color); }
 .tool .tool-state.failed { color: var(--error-color); }
-.visual { padding: 14px 16px; border-radius: 12px; background: var(--raised);
-          box-shadow: inset 0 0 0 1px var(--hairline); }
-.visual .cell { padding: 7px 9px; border-bottom: 1px solid var(--hairline); }
-.visual .node { background: alpha(var(--accent-color), .14); color: var(--accent-color);
+.visual { padding: 14px 16px; }
+.visual .cell { padding: 7px 9px; border-bottom: 1px solid var(--border-color); }
+.visual .node { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color);
     min-width: 26px; min-height: 26px; border-radius: 13px; font-weight: 600; }
 .visual progressbar trough, .visual progressbar progress { min-height: 10px; border-radius: 5px; }
-.code { background: var(--surface); border-radius: 8px; padding: 8px 10px; }
+.code { background: var(--view-bg-color); box-shadow: inset 0 0 0 1px var(--border-color);
+        border-radius: 8px; padding: 8px 10px; }
 
-/* Permission card: the same card shape, tinted with the system warning colour */
+/* Permission card: the card shape, marked with the warning colour */
 .permission { margin: 0 14px 12px 14px; padding: 14px 16px; border-radius: 12px;
-              background: color-mix(in srgb, var(--warning-color) 10%, var(--window-bg-color));
-              box-shadow: inset 0 0 0 1px alpha(var(--warning-color), .4); }
+              background: color-mix(in srgb, var(--warning-color) 10%, var(--card-bg-color));
+              box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning-color) 40%, transparent); }
 .permission .warning-icon { color: var(--warning-color); }
 .permission button { border-radius: 8px; padding: 0 14px; min-height: 34px; }
 
 /* Palette */
 .palette list { background: transparent; }
 .palette row { border-radius: 10px; margin: 1px 8px; }
-.motion .palette row { transition: background-color 110ms ease-out; }
-.palette row:selected { background: alpha(var(--accent-bg-color), .14); }
 .palette row:selected .row-icon { color: var(--accent-color); opacity: 1; }
 .palette .row-icon { opacity: 0.75; }
 .palette .row-title { font-weight: 600; }
-.palette .row-sub { font-size: 0.88em; }
-.keycap { font-size: 0.8em; font-weight: 600; padding: 1px 6px; border-radius: 6px; background: var(--surface);
-          box-shadow: inset 0 -1px alpha(currentColor, .12); }
-.palette-footer { padding: 8px 20px; margin-top: 6px; background: var(--sunken);
-                  box-shadow: inset 0 1px var(--hairline); font-size: 0.82em; }
+.keycap { font-size: 0.8em; font-weight: 600; padding: 1px 6px; border-radius: 6px;
+          background: var(--card-bg-color); box-shadow: inset 0 -1px var(--border-color),
+          inset 0 0 0 1px var(--border-color); }
+.palette-footer { padding: 8px 20px; margin-top: 6px; border-top: 1px solid var(--border-color); }
 .note { padding: 2px 0; }
 
 /* Attachments and suggestions */
-.chip { font-weight: normal; padding: 0 4px 0 10px; min-height: 30px; border-radius: 99px; font-size: 0.9em;
-        background: var(--surface); }
-.motion .chip { transition: background-color 130ms ease-out; }
-.chip:hover { background: alpha(currentColor, .11); }
+.chip { font-weight: normal; padding: 0 4px 0 10px; min-height: 30px; border-radius: 99px;
+        background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color); }
 .chip .chip-close { opacity: 0.55; }
-.motion .chip .chip-close { transition: opacity 130ms ease-out, color 130ms ease-out; }
 .chip button { padding: 0 4px; min-width: 22px; min-height: 26px; font-weight: normal; border-radius: 99px; }
 .chip .chip-close:hover { opacity: 1; color: var(--error-color); }
-.suggestion { border-radius: 8px; padding: 0 12px; min-height: 30px; background: var(--raised); font-weight: 500; }
-.suggestion:hover { background: var(--surface); }
+.suggestion { border-radius: 8px; padding: 0 12px; min-height: 30px; }
 
-/* App window: the same pieces, laid out as a reading column with a floating composer */
+/* App window: a reading column with a floating composer */
 .app .thread { padding: 18px 24px 24px 24px; }
 .app .composer { margin: 0 16px 14px 16px; padding: 8px 10px 8px 10px; border-radius: 18px;
-                 background: var(--raised); box-shadow: inset 0 0 0 1px var(--hairline); }
-.app .composer:focus-within { box-shadow: inset 0 0 0 1px alpha(var(--accent-color), .45); }
+                 background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color),
+                 0 2px 8px var(--shade-color); }
+.app .composer:focus-within { box-shadow: inset 0 0 0 1px var(--accent-color), 0 2px 8px var(--shade-color); }
 .app .permission { margin: 0 16px 12px 16px; }
-.app .palette-footer { background: none; }
-.side-heading { margin: 14px 6px 4px 6px; font-size: .86em; }
-.chat-day { margin: 14px 14px 4px 14px; }
+.side-heading { margin: 14px 6px 4px 6px; }
+.chat-day { margin: 16px 14px 6px 14px; }
 .chats { padding: 0 0 18px 0; }
-.chat-row { padding-top: 2px; padding-bottom: 2px; }
+.chat-row { padding-top: 6px; padding-bottom: 6px; }
 .chat-count { padding: 8px 18px 12px 18px; }
 .context { padding: 4px 14px 18px 14px; }
 .context row { min-height: 48px; }
 
-/* Spaces: Topics sidebar, breadcrumb, composer pill, filing badge, and README layers */
-.sidebar-switch { border-radius: 9px; }
-.sidebar-switch button { min-height: 28px; font-size: 0.88em; font-weight: 600; padding: 0 8px; }
+/* Empty chat: Pip, a question and a few starting points */
+.empty-chat { padding: 24px; }
+.empty-chat .pip-hero { min-width: 140px; min-height: 140px; padding: 0; border-radius: 70px; background: none; }
+.empty-chat .speech { padding: 8px 14px; border-radius: 12px; background: var(--card-bg-color);
+                      box-shadow: inset 0 0 0 1px var(--border-color); }
+.empty-chat .suggestion { min-height: 40px; padding: 0 14px; border-radius: 12px; }
+
+/* Spaces: Topics sidebar, breadcrumb, filing badge, and README layers */
 .topic-header { margin: 8px 6px 2px 6px; }
 .topic-header-btn { padding: 2px 6px; min-height: 28px; border-radius: 8px; }
-.topic-name { font-weight: 700; font-size: 0.92em; }
 .topic-add { min-width: 26px; min-height: 26px; padding: 0; border-radius: 7px; opacity: 0.55; }
 .topic-add:hover, .topic-add:focus-visible { opacity: 1; }
 .topic-chat-row { padding-left: 16px; }
 row.collapsed-anchor { min-height: 0; padding: 0; margin: 0; }
-.app-titlebox .title { font-weight: 700; font-size: 0.96em; }
-.space-crumb button { min-height: 20px; min-width: 20px; padding: 0 6px; font-size: 0.82em;
-                      color: alpha(currentColor, .62); border-radius: 99px; }
+.space-crumb button { min-height: 20px; min-width: 20px; padding: 0 6px; border-radius: 99px; }
 .space-crumb .crumb-main { border-radius: 99px 0 0 99px; padding-right: 4px; }
 .space-crumb .crumb-drop { border-radius: 0 99px 99px 0; padding-left: 3px; padding-right: 6px; }
-.space-crumb button:hover { color: currentColor; background: var(--surface); }
-.space-pill { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; font-weight: 500;
-              font-size: 0.88em; color: alpha(currentColor, .7);
-              box-shadow: inset 0 0 0 1px var(--hairline); margin-right: 2px; }
-.space-pill:hover { color: currentColor; background: var(--raised); }
-.space-pill.set { color: var(--accent-color); background: alpha(var(--accent-bg-color), .12);
-                  box-shadow: inset 0 0 0 1px alpha(var(--accent-color), .35); }
-.filed { padding: 3px 6px 3px 10px; border-radius: 99px; background: var(--raised);
-         box-shadow: inset 0 0 0 1px var(--hairline); font-size: 0.86em; color: alpha(currentColor, .72); }
-.filed-icon { color: var(--accent-color); }
-.filed-act { min-height: 24px; min-width: 24px; padding: 0 8px; border-radius: 99px; font-size: 0.95em;
-             font-weight: 600; }
-.space-tag { font-size: 0.72em; font-weight: 700; padding: 2px 7px; border-radius: 99px;
-             background: var(--surface); color: alpha(currentColor, .7); }
-.space-tag.accent { background: alpha(var(--accent-bg-color), .18); color: var(--accent-color); }
-.space-accent-icon { color: var(--accent-color); }
-.space-action { min-height: 32px; font-size: 0.9em; }
-.space-empty-card { padding: 14px 12px; border-radius: 12px; background: var(--raised); }
-.layer-num { min-width: 22px; min-height: 22px; border-radius: 11px; font-size: 0.78em; font-weight: 700;
-             background: var(--surface); color: alpha(currentColor, .75); }
-.readme-view { font-size: 0.86em; border-radius: 8px; background: var(--sunken); }
-.readme-view.editing { box-shadow: inset 0 0 0 1px alpha(var(--accent-color), .45); }
+.filed { padding: 3px 6px 3px 10px; border-radius: 99px; background: var(--card-bg-color);
+         box-shadow: inset 0 0 0 1px var(--border-color); }
+.filed-icon, .space-accent-icon { color: var(--accent-color); }
+.filed-act { min-height: 24px; min-width: 24px; padding: 0 8px; border-radius: 99px; }
+.space-tag { padding: 2px 7px; border-radius: 99px; box-shadow: inset 0 0 0 1px var(--border-color); }
+.space-tag.accent { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color); }
+.space-action { min-height: 32px; }
+.space-empty-card { padding: 14px 12px; border-radius: 12px; background: var(--card-bg-color); }
+.layer-num { min-width: 22px; min-height: 22px; border-radius: 11px; box-shadow: inset 0 0 0 1px var(--border-color); }
+.readme-view { border-radius: 8px; }
+.readme-view.editing { box-shadow: inset 0 0 0 1px var(--accent-color); }
 
 /* Motion */
 @keyframes float-in {
@@ -250,6 +218,7 @@ row.collapsed-anchor { min-height: 0; padding: 0; margin: 0; }
 .motion .stagger.d4 { animation-delay: 100ms; }
 .motion .stagger.d5 { animation-delay: 125ms; }
 """
+INSTRUCTIONS = "\n\n[Standing instructions from the user's Gnopilot settings:\n"
 VERTICAL = Gtk.Orientation.VERTICAL
 CENTER = Gtk.Align.CENTER
 END = Gtk.Align.END
@@ -284,6 +253,16 @@ def scroll(child, limit):
 
 def keycap(text):
     return Gtk.Label(label=text, css_classes=["keycap", "dim-label"], valign=CENTER)
+
+
+def instructions_hint(text):
+    """Custom instructions for agents that take no system prompt: sent once, with the first message."""
+    return f"{INSTRUCTIONS}{text}]"
+
+
+def strip_instructions(text):
+    head, found, _ = text.rpartition(INSTRUCTIONS)
+    return head if found else text
 
 
 class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, SpacesUI):
@@ -400,6 +379,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         self.mark.set_tooltip_text(label + " · Quick actions (/) · Hold Ctrl+Space to dictate")
         self.mark.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
                                   [label, "Quick actions (/) · Hold Ctrl+Space to dictate"])
+        self.draw_hero()
 
     def update_pip(self):
         if getattr(self, "mic_button", None) is not None:
@@ -440,6 +420,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
     def perk_pip(self, *_):
         if self.buffer.get_char_count() and self.window.pip_state == "idle":
             self.mark.get_child().perk()
+            self.perk_hero()
 
     def present_launcher(self):
         if self.window.get_visible() and not self.window.is_active():
@@ -473,7 +454,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         return False
 
     def update_motion(self, *_):
-        enabled = (self.get_setting("animate") and
+        enabled = (self.settings.appearance.animate and
                    self.window.get_settings().get_property("gtk-enable-animations"))
         if enabled:
             self.root.add_css_class("motion")
@@ -616,7 +597,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                               css_classes=["hint", "dim-label"])
         placeholder.append(self.hint)
         self.slash = Gtk.Box(spacing=6, valign=CENTER, hexpand=True, halign=END,
-                             css_classes=["slash-hint", "dim-label"], margin_end=4)
+                             css_classes=["slash-hint", "caption", "dim-label"], margin_end=4)
         self.slash.append(keycap("/"))
         self.slash.append(Gtk.Label(label="actions", css_classes=["caption"]))
         placeholder.append(self.slash)
@@ -750,6 +731,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
             self.hint.set_visible(show_hint)
         if start != self.root.has_css_class("starting"):
             (self.root.add_css_class if start else self.root.remove_css_class)("starting")
+        if getattr(self, "empty_chat", None) is not None:
+            self.sync_empty_chat(start)
 
     def hidden(self, *_):
         if getattr(self, "raising", False):
@@ -773,7 +756,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
               and not (getattr(self, "agent_button", None) and self.agent_button.get_active())
               and not (self.card_host.active and self.card_host.active.dialog)):
             self.voice_end(True)
-            if not self.pinned and not self.app_mode and self.get_setting("dismiss"):
+            if not self.pinned and not self.app_mode and self.settings.general.dismiss:
                 window.hide()
 
     def key(self, controller, key, code, mods):
@@ -1086,7 +1069,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
         self.buffer.set_text("")
         self.hint.set_label("Ask a follow-up…")
         self.editor.grab_focus()
-        visuals = not text.startswith("/") and self.get_setting("visuals")
+        visuals = not text.startswith("/") and self.settings.replies.visuals
         self._space_snapshot = snapshot_scratch(self.scratch_dir())
         space_ctx = ""
         if not text.startswith("/"):
@@ -1096,19 +1079,23 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
                 space_ctx = space_prompt_context(self.scratch_dir(), self.active_space)
             elif not self._space_context_sent and self.active_space:
                 space_ctx = space_prompt_context(self.scratch_dir(), self.active_space)
+        instructions = self.settings.replies.instructions.strip() if not self.backend.session else ""
         if not self.backend.session:
             self.prepare_bridge()
             # Agents that accept a system prompt addition carry the visual hint for the whole
             # session, so it stays out of the visible prompt. Others get it with each message.
-            self.system_hint = bool(visuals and self.backend.initialized
-                                    and self.backend.status.system_prompt_append)
+            system_append = self.backend.initialized and self.backend.status.system_prompt_append
+            self.system_hint = bool(visuals and system_append)
             sys_parts = [VISUAL_HINT.strip()] if self.system_hint else []
+            if instructions and system_append:
+                sys_parts.insert(0, instructions)
+                instructions = ""
             if space_ctx and self.backend.initialized and self.backend.status.system_prompt_append:
                 sys_parts.append(space_ctx.strip())
                 space_ctx = ""
                 self._space_context_sent = True
             self.backend.system_prompt_append = "\n\n".join(sys_parts)
-        prompt = text
+        prompt = text + instructions_hint(instructions) if instructions and not text.startswith("/") else text
         if visuals:
             if not self.system_hint:
                 prompt += VISUAL_HINT
@@ -1124,7 +1111,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
     def prepare_bridge(self):
         self.backend.mcp_servers = []
         # This opt-in stays off for unverified live drivers during the fixture phase.
-        if self.get_setting("display-bridge", False) and self.get_setting("visuals"):
+        if self.settings.replies.display_bridge and self.settings.replies.visuals:
             try:
                 if self.visual_bridge is None:
                     self.visual_bridge = Bridge()
@@ -1135,7 +1122,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
     def bubble(self, text, names=()):
         box = Gtk.Box(orientation=VERTICAL, spacing=3, halign=END, css_classes=["question", "arrive"])
         if names:
-            files = Gtk.Box(spacing=5, css_classes=["question-files"])
+            files = Gtk.Box(spacing=5, css_classes=["question-files", "caption", "dim-label"])
             files.append(Gtk.Image(icon_name="mail-attachment-symbolic", pixel_size=12))
             files.append(Gtk.Label(label=" · ".join(names), ellipsize=Pango.EllipsizeMode.END,
                                    max_width_chars=44, xalign=0))
@@ -1291,7 +1278,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Onboarding, 
             if self.last_answer:
                 self.add(self.copy_bar(self.last_answer))
                 self.last_answer = ""
-            message = self.bubble(strip_hint(strip_space_hint(text)).removesuffix(CARD_HINT).removesuffix(LEGACY_HINT).removesuffix(VISUAL_HINT).removesuffix(VISUAL_HINT.replace("Launcher GUI", "Hermes GUI")))
+            message = self.bubble(strip_instructions(strip_hint(strip_space_hint(text)).removesuffix(CARD_HINT).removesuffix(LEGACY_HINT).removesuffix(VISUAL_HINT).removesuffix(VISUAL_HINT.replace("Launcher GUI", "Hermes GUI"))))
         else:
             message = self.answer_view(text, replay=True)
             self.last_answer = text

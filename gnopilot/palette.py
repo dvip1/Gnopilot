@@ -10,6 +10,7 @@ from .agents import driver_name
 from .desktop import background
 from .history import History, local_time
 import sqlite3
+from .const import CHATS_LISTED
 from .shortcuts import LOCAL, local_action
 
 ACTIONS = {
@@ -21,7 +22,7 @@ ACTIONS = {
     'replace': 'Paste answer into previous window…', 'preferences': 'Preferences',
     'context': 'Show Hermes context', 'tools': 'List Hermes tools',
     'compress': 'Compress this conversation', 'help': 'Hermes commands',
-    'expand': 'Open in a window or collapse',
+    'expand': 'Open in a window or collapse', 'shortcuts': 'Keyboard shortcuts',
 }
 ICONS = {
     'selection': 'edit-select-all-symbolic', 'clipboard': 'edit-paste-symbolic',
@@ -33,6 +34,7 @@ ICONS = {
     'preferences': 'preferences-system-symbolic', 'context': 'dialog-information-symbolic',
     'tools': 'applications-utilities-symbolic', 'compress': 'package-x-generic-symbolic',
     'help': 'help-browser-symbolic', 'expand': 'focus-windows-symbolic',
+    'shortcuts': 'preferences-desktop-keyboard-shortcuts-symbolic',
 }
 HERMES_COMMANDS = {'context', 'tools', 'compress', 'help'}
 SEARCH = {'find', 'open', 'calc', 'history', 'skill'}
@@ -40,7 +42,7 @@ VERBS = {
     'selection': 'Attach', 'clipboard': 'Attach', 'attach': 'Choose files',
     'screen': 'Capture', 'window': 'Attach', 'new': 'New chat', 'pin': 'Toggle pin',
     'copy': 'Copy', 'replace': 'Review paste', 'preferences': 'Open',
-    'calc': 'Calculate', 'skill': 'Choose skill', 'expand': 'Switch',
+    'calc': 'Calculate', 'skill': 'Choose skill', 'expand': 'Switch', 'shortcuts': 'Open',
 }
 
 
@@ -110,7 +112,7 @@ class Palette:
         self.empty_result = Gtk.Label(xalign=0, wrap=True, margin_start=18, margin_end=18,
                                       margin_top=14, margin_bottom=8, css_classes=['dim-label'])
         drawer.append(self.empty_result)
-        footer = Gtk.Box(spacing=5, css_classes=['palette-footer', 'dim-label'])
+        footer = Gtk.Box(spacing=5, css_classes=['palette-footer', 'dim-label', 'caption'])
         self.controls = Gtk.Box(spacing=5)
         footer.append(self.controls)
         self.enter_label = Gtk.Label(margin_end=8)
@@ -241,7 +243,7 @@ class Palette:
             {'attach': self.choose_files, 'selection': self.selection,
              'clipboard': lambda: self.selection(True), 'screen': self.screenshot,
              'window': self.context, 'pin': self.pin, 'preferences': self.preferences,
-             'copy': self.copy_answer, 'replace': self.replace,
+             'shortcuts': self.show_shortcuts, 'copy': self.copy_answer, 'replace': self.replace,
              'expand': lambda: self.set_app_mode(not self.app_mode)}[name]()
 
     def palette_button(self):
@@ -285,7 +287,7 @@ class Palette:
             box.append(Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END, xalign=0,
                                  max_width_chars=40, css_classes=['row-title']))
             box.append(Gtk.Label(label=sub, ellipsize=Pango.EllipsizeMode.START, xalign=1, hexpand=True,
-                                 max_width_chars=32, css_classes=['dim-label', 'row-sub']))
+                                 max_width_chars=32, css_classes=['dim-label', 'row-sub', 'caption']))
             if keys:
                 box.append(Gtk.Label(label=keys, css_classes=['keycap', 'dim-label'], valign=Gtk.Align.CENTER))
             self.results.append(box)
@@ -420,7 +422,8 @@ class Palette:
         def failed(error):
             if self.search_id == token:
                 self.show_rows([], empty=error)
-        background(lambda: files(query), found, failed)
+        root = self.settings.capture.files_root or None
+        background(lambda: files(query, root), found, failed)
 
     def open_path(self, path):
         executable = path.is_file() and os.access(path, os.X_OK)
@@ -466,7 +469,7 @@ class Palette:
                 self.imported.add(instance)
                 self.update_index(instance, rows)
                 if force:
-                    self.notice("Showing the latest 500 chats from this agent."
+                    self.notice(f"Showing the latest {CHATS_LISTED} chats from this agent."
                                 if backend.list_truncated else "Conversations refreshed.")
             elif force:
                 self.notice(rows)
@@ -531,6 +534,7 @@ class Palette:
             self.new_chat()
         elif action:
             callbacks = {'stop': self.stop, 'quit': self.quit, 'preferences': self.preferences,
+                         'shortcuts': self.show_shortcuts,
                          'pin': self.pin, 'attach': self.choose_files, 'selection': self.selection,
                          'clipboard': lambda: self.selection(True), 'screen': self.screenshot,
                          'window': self.context, 'expand': lambda: self.set_app_mode(not self.app_mode)}

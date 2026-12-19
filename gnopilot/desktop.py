@@ -3,7 +3,6 @@ from array import array
 import base64
 import mimetypes
 import os
-import re
 from pathlib import Path
 import signal
 import subprocess
@@ -15,8 +14,11 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from .actions import attachment, transcribe
 from .answers import CopyButton, export_file
-from .doctor import VERSION
-from .shortcuts import LOCAL, CAPTURES, configured
+from .const import VOICE_SAMPLE_RATE
+from .preferences import Preferences
+from .settings import Settings, settings_path
+from .shortcuts import shortcuts_dialog
+from .theme import Themes
 
 BRIDGE = 'io.github.Gnopilot.Bridge'
 OBJECT = '/io/github/Gnopilot/Bridge'
@@ -24,12 +26,6 @@ LEGACY_BRIDGE = 'io.github.HermesLauncher.Bridge'
 LEGACY_OBJECT = '/io/github/HermesLauncher/Bridge'
 PORTAL = 'org.freedesktop.portal.Desktop'
 
-
-# Advisory check for older Shell extensions which return only the WM class.
-BLOCKED_TARGET = re.compile(
-    r'terminal|ptyxis|console|kgx|konsole|kitty|alacritty|wezterm|ghostty|xterm|tilix|'
-    r'terminator|urxvt|foot|warp|tabby|password|keepass|bitwarden|vaultwarden|enpass|authy|world\.secrets',
-    re.I)
 
 
 def attachment_path(block):
@@ -162,18 +158,9 @@ class Desktop:
         self.pinned = self.recording = False
         self.capture = None
         self.mic_timer = self.record_timer = None
-        self.preferences_path = Path(GLib.get_user_config_dir()) / 'gnopilot/settings.ini'
-        self.config = GLib.KeyFile()
-        source = self.preferences_path
-        if not source.exists():
-            legacy = Path(GLib.get_user_config_dir()) / 'hermes-launcher/settings.ini'
-            if legacy.exists():
-                source = legacy
-        if source.exists():
-            try:
-                self.config.load_from_file(str(source), GLib.KeyFileFlags.NONE)
-            except GLib.Error:
-                pass
+        self.preferences_path = settings_path()
+        self.settings = Settings.load(self.preferences_path)
+        self.themes = None
         self.style()
 
     @property
@@ -189,148 +176,36 @@ class Desktop:
         else:
             self._modals.discard(token)
 
-    def get_setting(self, name, default=True):
-        try:
-            return self.config.get_boolean('settings', name)
-        except GLib.Error:
-            return default
-
     def style(self):
-        self.get_style_manager().set_color_scheme(
-            Adw.ColorScheme.FORCE_DARK if self.get_setting('dark', False)
-            else Adw.ColorScheme.DEFAULT)
+        """Apply the light or dark choice and the app theme to every Gnopilot window."""
+        if self.themes is None:
+            self.themes = Themes(Gdk.Display.get_default())
+        self.themes.apply(self.settings.appearance.style, self.settings.appearance.theme)
+
+    def protected(self, app_name):
+        """Whether to refuse direct paste into this app. Advisory: older Shell extensions
+        report only a window class."""
+        name = app_name.casefold()
+        return any(word in name for word in self.settings.capture.protected_apps)
 
     def preferences(self):
-        prefs = Adw.PreferencesDialog(title='Preferences', content_width=500, content_height=520)
-        page = Adw.PreferencesPage(title='Preferences', icon_name='preferences-system-symbolic')
-        prefs.add(page)
-        group = Adw.PreferencesGroup(title='Launcher')
-        page.add(group)
-        switches = {}
-        checking = None
-        open_setup = False
+        Preferences(self).present(self.window)
 
-        def setup(_):
-            nonlocal open_setup
-            open_setup = True
-            prefs.close()
+    def show_shortcuts(self):
+        dialog = shortcuts_dialog()
+        self.open_modal(dialog)
+        dialog.connect('closed', self.dialog_closed)
+        dialog.present(self.window)
 
-        def closed(dialog):
-            nonlocal checking
-            if checking is not None:
-                GLib.source_remove(checking)
-                checking = None
-            self.dialog_closed(dialog)
-            if open_setup:
-                self.show_setup()
-
-        agents = Adw.ActionRow(title='Agents and models', activatable=True,
-                               subtitle='Configure agents and choose a default model')
-        agents.add_suffix(Gtk.Image(icon_name='go-next-symbolic'))
-        agents.connect('activated', setup)
-        group.add(agents)
-
-        def refresh():
-            nonlocal checking
-            host = self.card_host
-            interactive = switches['interactive']
-            visuals = switches['visuals'].get_active()
-            interactive.set_sensitive(visuals)
-            if not visuals:
-                subtitle = 'Requires Request visual replies'
-            elif not interactive.get_active():
-                subtitle = 'Run illustrations only when you choose'
-            elif host.checking:
-                subtitle = 'Checking interactive sandbox…'
-                if checking is None:
-                    checking = GLib.timeout_add(300, poll)
-            elif not host.ready:
-                subtitle = 'Unavailable until the WebKit sandbox passes its checks'
-            elif host.advertised():
-                subtitle = 'Run sandboxed illustrations only when you choose'
-            else:
-                subtitle = 'Sandbox ready. This agent cannot supply new illustrations.'
-            interactive.set_subtitle(subtitle)
-
-        def poll():
-            nonlocal checking
-            checking = None
-            refresh()
+    def save_settings(self, failure='Could not save preferences. Changes apply this session only.'):
+        """Write settings.ini. On failure, say so once unless the caller reports it itself."""
+        try:
+            self.settings.save(self.preferences_path)
+            return True
+        except OSError:
+            if failure:
+                self.notice(failure)
             return False
-
-        def switch(row, _, field):
-            self.config.set_boolean('settings', field, row.get_active())
-            try:
-                self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
-                self.config.save_to_file(str(self.preferences_path))
-            except (OSError, GLib.Error):
-                prefs.add_toast(Adw.Toast(title='Could not save preferences. Changes apply this session only.'))
-            self.style()
-            if field in ('visuals', 'interactive'):
-                if not self.card_host.enabled():
-                    self.card_host.stop()
-                elif not self.card_host.ready:
-                    self.card_host.probe()
-                refresh()
-            self.update_motion()
-
-        motion = Gtk.Settings.get_default().get_property('gtk-enable-animations')
-        for field, title, subtitle in [
-                ('notify', 'Notify when hidden', 'Show a notification when a reply finishes while hidden'),
-                ('dismiss', 'Hide on focus loss', 'Hide the compact launcher unless it is pinned'),
-                ('dark', 'Always use dark appearance', 'Override the GNOME appearance setting'),
-                ('visuals', 'Request visual replies', 'Ask for native tables, bar charts and steps'),
-                ('interactive', 'Allow interactive illustrations', ''),
-                ('animate', 'Launcher animations', 'Opening transitions, message motion and Pip'
-                 if motion else 'Disabled in GNOME Accessibility settings')]:
-            row = Adw.SwitchRow(title=title, subtitle=subtitle,
-                                active=self.get_setting(field, field != 'dark'))
-            row.connect('notify::active', switch, field)
-            switches[field] = row
-            group.add(row)
-        refresh()
-
-        def keyboard(_):
-            try:
-                subprocess.Popen(['gnome-control-center', 'keyboard'])
-            except OSError:
-                prefs.add_toast(Adw.Toast(title='Could not open GNOME Keyboard settings.'))
-
-        def shortcut(title, key):
-            row = Adw.ActionRow(title=title, use_markup=False)
-            row.add_suffix(Gtk.Label(label=key, css_classes=['keycap'], valign=Gtk.Align.CENTER))
-            return row
-
-        shortcuts = Adw.PreferencesGroup(title='Keyboard')
-        page.add(shortcuts)
-        row = Adw.ActionRow(title='Global shortcuts', subtitle='GNOME Settings → Custom Shortcuts',
-                            activatable=True)
-        row.add_suffix(Gtk.Image(icon_name='go-next-symbolic'))
-        row.connect('activated', keyboard)
-        shortcuts.add(row)
-        bindings = configured()
-        if 'toggle' in bindings:
-            shortcuts.add(shortcut('Show launcher', bindings['toggle']))
-        for name, title, _ in CAPTURES:
-            if name in bindings:
-                shortcuts.add(shortcut(title + ' from any app', bindings[name]))
-        local = Adw.PreferencesGroup(title='While the launcher is focused')
-        page.add(local)
-        local.add(shortcut('Quick actions', '/'))
-        for name, title in [('selection', 'Attach selection'), ('screen', 'Capture screen'),
-                            ('window', 'Attach window title'), ('clipboard', 'Attach clipboard'),
-                            ('attach', 'Choose files'), ('voice', 'Dictate while held'),
-                            ('history', 'Previous conversations'), ('new', 'New conversation'),
-                            ('pin', 'Pin window'), ('expand', 'Open in a window or collapse'),
-                            ('fullscreen', 'Toggle fullscreen'), ('stop', 'Stop response'),
-                            ('preferences', 'Preferences'), ('quit', 'Quit')]:
-            local.add(shortcut(title, LOCAL[name][0]))
-        about = Adw.PreferencesGroup(title='About')
-        about.add(Adw.ActionRow(title='Launcher version', subtitle=VERSION, use_markup=False))
-        page.add(about)
-        self.open_modal(prefs)
-        prefs.connect('closed', closed)
-        prefs.present(self.window)
 
     def dialog_closed(self, token=None):
         self.close_modal(token)
@@ -339,7 +214,7 @@ class Desktop:
         return False
 
     def inform(self, title, state):
-        if not self.window.get_visible() and self.get_setting('notify'):
+        if not self.window.get_visible() and self.settings.general.notify:
             note = Gio.Notification.new(title)
             icon = Path(__file__).resolve().parents[1] / 'icons/hicolor/scalable/status' / f'hermes-pip-{state}.svg'
             note.set_icon(Gio.FileIcon.new(Gio.File.new_for_path(str(icon))))
@@ -444,7 +319,7 @@ class Desktop:
         else:
             choices = []
         for title, prompt in choices:
-            button = Gtk.Button(label=title, tooltip_text=prompt, css_classes=['flat', 'suggestion'])
+            button = Gtk.Button(label=title, tooltip_text=prompt, css_classes=['suggestion'])
             button.connect('clicked', lambda _, text=prompt: self.fill(text))
             self.suggestions.append(button)
         self.update_suggestions()
@@ -767,7 +642,8 @@ class Desktop:
         tmp = tempfile.TemporaryDirectory()
         wav = str(Path(tmp.name) / 'voice.wav')
         try:
-            proc = subprocess.Popen(['pw-record', '--format', 's16', '--rate', '16000', '--channels', '1', wav],
+            proc = subprocess.Popen(['pw-record', '--format', 's16', '--rate', str(VOICE_SAMPLE_RATE),
+                                     '--channels', '1', wav],
                                     stderr=subprocess.DEVNULL)
         except OSError:
             tmp.cleanup()
@@ -780,7 +656,7 @@ class Desktop:
         self.mic.set_value(0)
         self.mic.show()
         self.mic_timer = GLib.timeout_add(100, self.voice_level)
-        self.record_timer = GLib.timeout_add_seconds(60, self.voice_timeout)
+        self.record_timer = GLib.timeout_add_seconds(self.settings.voice.max_seconds, self.voice_timeout)
 
     def voice_timeout(self):
         self.record_timer = None
@@ -814,7 +690,9 @@ class Desktop:
         self.mic.hide()
         proc, tmp, wav, generation = self.capture
         proc.send_signal(signal.SIGINT)
-        self.notice('' if discard else 'Transcribing locally…')
+        voice = self.settings.voice.model_copy()
+        hosted = voice.engine == 'hosted'
+        self.notice('' if discard else 'Transcribing with your service…' if hosted else 'Transcribing locally…')
 
         def work():
             try:
@@ -823,7 +701,7 @@ class Desktop:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-                return '' if discard else transcribe(wav)
+                return '' if discard else transcribe(wav, voice)
             finally:
                 tmp.cleanup()
 
@@ -926,7 +804,7 @@ class Desktop:
             if not target:
                 self.notice('Switch to the destination, select text and reopen Hermes.')
                 return
-            if target == 'blocked' or (' — ' in title and BLOCKED_TARGET.search(title.partition(' — ')[0])):
+            if target == 'blocked' or (' — ' in title and self.protected(title.partition(' — ')[0])):
                 def copy():
                     self.window.get_clipboard().set(text)
                     self.notice('Copied answer')

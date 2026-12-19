@@ -11,16 +11,17 @@ import socket
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
+from . import companion
 from .agents import driver_name
 from .answers import AnswerView, export_file
+from .const import (CHATS_LISTED, CHATS_SHOWN, CHATS_SIDEBAR_WIDTH, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW,
+                    WINDOW_MIN_SIZE)
 from .desktop import chip_icon
 from .palette import clear, ranked
 from .history import identity, local_time
 from .spaces import humanize, list_spaces, split_space
 
 VERTICAL = Gtk.Orientation.VERTICAL
-SIZE = (1220, 810)
-COLUMN = 780
 
 
 def home(path):
@@ -162,7 +163,7 @@ class AppMode:
         topics_content.append(Gtk.Image(icon_name="folder-symbolic", pixel_size=13))
         topics_content.append(Gtk.Label(label="Topics"))
         self.topics_toggle = Gtk.ToggleButton(child=topics_content,
-                                              active=self.get_setting("sidebar-topics", True))
+                                              active=self.settings.layout.sidebar_topics)
         recent_content = Gtk.Box(spacing=5, halign=Gtk.Align.CENTER)
         recent_content.append(Gtk.Image(icon_name="document-open-recent-symbolic", pixel_size=13))
         recent_content.append(Gtk.Label(label="Recent"))
@@ -172,7 +173,7 @@ class AppMode:
         def on_sidebar_mode(btn):
             if not btn.get_active():
                 return
-            self.config.set_boolean("settings", "sidebar-topics", self.topics_toggle.get_active())
+            self.settings.layout.sidebar_topics = self.topics_toggle.get_active()
             self._chat_row_ids = ()
             self.draw_chats()
 
@@ -210,7 +211,7 @@ class AppMode:
                                            max_width_chars=34)
         crumb_box.append(self.space_crumb_icon)
         crumb_box.append(self.space_crumb_label)
-        self.space_crumb = Gtk.Box(spacing=0, halign=Gtk.Align.CENTER, css_classes=["space-crumb"])
+        self.space_crumb = Gtk.Box(spacing=0, halign=Gtk.Align.CENTER, css_classes=["space-crumb", "caption"])
         crumb_main = Gtk.Button(child=crumb_box, css_classes=["flat", "crumb-main"], focus_on_click=False)
         crumb_main.connect("clicked", lambda *_: self.focus_space_panel())
         crumb_drop = Gtk.Button(icon_name="pan-down-symbolic", css_classes=["flat", "crumb-drop"],
@@ -231,7 +232,8 @@ class AppMode:
         self.center_bar.pack_start(self.fullscreen_button)
         self.window.connect("notify::fullscreened", self.sync_fullscreen)
         self.sync_fullscreen()
-        self.clamp = Adw.Clamp(maximum_size=COLUMN, tightening_threshold=560)
+        self.clamp = Adw.Clamp(maximum_size=self.settings.layout.reading_width,
+                               tightening_threshold=TIGHTEN_BELOW)
         center = Adw.ToolbarView(content=self.clamp)
         center.add_top_bar(self.center_bar)
 
@@ -245,14 +247,16 @@ class AppMode:
 
         self.inner = Adw.OverlaySplitView(content=center, sidebar=panel, collapsed=False,
                                           sidebar_position=Gtk.PackType.END,
-                                          min_sidebar_width=260, max_sidebar_width=320)
+                                          min_sidebar_width=CONTEXT_PANEL_WIDTH[0],
+                                          max_sidebar_width=CONTEXT_PANEL_WIDTH[1])
         self.panel_toggle.bind_property("active", self.inner, "show-sidebar",
                                         GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
         # Window controls belong at the far right, on whichever pane is outermost.
         self.inner.connect("notify::show-sidebar", lambda split, _: self.center_bar.set_show_end_title_buttons(
             not split.get_show_sidebar()))
         self.app_layout = Adw.OverlaySplitView(sidebar=sidebar, content=self.inner, collapsed=False,
-                                               min_sidebar_width=240, max_sidebar_width=300)
+                                               min_sidebar_width=CHATS_SIDEBAR_WIDTH[0],
+                                               max_sidebar_width=CHATS_SIDEBAR_WIDTH[1])
         chats_button = Gtk.ToggleButton(icon_name="sidebar-show-symbolic",
                                          tooltip_text="Recent chats (Ctrl+H)")
         self.center_bar.pack_start(chats_button)
@@ -276,6 +280,64 @@ class AppMode:
                 point.add_setter(split, "collapsed", True)
             self.window.add_breakpoint(point)
         self.window.connect("close-request", self.closing)
+        self.build_empty_chat()
+
+    # The empty chat: Pip, a question, and a few ways to start
+
+    def build_empty_chat(self):
+        self.empty_chat = Gtk.Box(orientation=VERTICAL, spacing=12, vexpand=True, valign=Gtk.Align.CENTER,
+                                  visible=False, css_classes=["empty-chat"])
+        speech = Gtk.Label(label="Drop files on me, or press Alt+A for a screenshot.", halign=Gtk.Align.CENTER,
+                           css_classes=["speech", "caption", "arrive"])
+        self.hero = Gtk.Button(halign=Gtk.Align.CENTER, css_classes=["flat", "pip-hero"], focus_on_click=False,
+                               tooltip_text="Hi, I’m Pip")
+        self.hero.connect("clicked", lambda button: button.get_child().perk())
+        self.empty_title = Gtk.Label(label="What should we work on?", css_classes=["title-1"], wrap=True,
+                                     justify=Gtk.Justification.CENTER)
+        self.empty_detail = Gtk.Label(css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER)
+        starts = Adw.WrapBox(child_spacing=8, line_spacing=8, halign=Gtk.Align.CENTER, margin_top=8)
+        for icon, title, action in (
+                ("edit-select-all-symbolic", "Attach what’s selected", lambda: self.run_action("selection")),
+                ("applets-screenshooter-symbolic", "Ask about a screenshot", lambda: self.run_action("screen")),
+                ("system-search-symbolic", "Find a local file", lambda: self.fill("/find ")),
+                ("view-paged-symbolic", "Compare numbers in a chart",
+                 lambda: self.fill("Compare these numbers in a bar chart: "))):
+            content = Adw.ButtonContent(icon_name=icon, label=title)
+            button = Gtk.Button(child=content, css_classes=["suggestion"])
+            button.connect("clicked", lambda _, act=action: (act(), self.editor.grab_focus()))
+            starts.append(button)
+        for widget in (speech, self.hero, self.empty_title, self.empty_detail, starts):
+            self.empty_chat.append(widget)
+        self.root.insert_child_after(self.empty_chat, self.heading)
+        self.draw_hero()
+
+    def draw_hero(self, *_):
+        if getattr(self, "hero", None) is not None:
+            self.hero.set_child(companion.Pip(self.window.pip_state, 128))
+
+    def sync_empty_chat(self, start):
+        shown = self.app_mode and start
+        self.empty_chat.set_visible(shown)
+        self.history.get_parent().set_vexpand(self.app_mode and not shown)
+        if not shown:
+            return
+        if self.local_only:
+            detail = ["Local actions only"]
+        elif self.backend.unavailable and not self.backend.command:
+            detail = ["Set up an agent to start chatting"]
+        else:
+            detail = [self.backend.driver.name]
+            model = self.agent_label.get_label()
+            if model not in (self.backend.driver.name, "Set up", "Sign in"):
+                detail.append(model)
+        info = self.current_space_info()
+        if info:
+            detail.append("in " + info.breadcrumb)
+        self.empty_detail.set_label(" · ".join(detail))
+
+    def perk_hero(self):
+        if self.empty_chat.get_visible() and self.window.pip_state == "idle":
+            self.hero.get_child().perk()
 
     # Switching
 
@@ -350,12 +412,13 @@ class AppMode:
             self.root.add_css_class("app")
             self.window.set_content(self.app_layout)
             target_w, target_h = self.app_size()
-            self.window.set_size_request(640, 480)
+            self.window.set_size_request(*WINDOW_MIN_SIZE)
             self.window.set_resizable(True)
             self.window.set_default_size(target_w, target_h)
             has_context = bool(self.items or self.chat_items)
-            self.inner.set_show_sidebar(self.get_setting("context-panel", has_context))
-            if self.get_window_setting("maximized", False):
+            panel = self.settings.layout.context_panel
+            self.inner.set_show_sidebar(has_context if panel is None else panel)
+            if self.settings.layout.maximized:
                 self.window.maximize()
             self.history.set_max_content_height(self.room)
             self.load_sessions()
@@ -371,6 +434,7 @@ class AppMode:
             self.window.set_default_size(self.launcher_width, 0)
             self.window.set_resizable(False)
         self.history.get_parent().set_vexpand(on)
+        self.sync_empty_chat(self.root.has_css_class("starting"))
         self.handle.set_visible(not on)
         self.heading.set_visible(not on and bool(self.title_label.get_label()))
         for widget in (self.recent, self.expand, self.pin_icon):
@@ -414,32 +478,22 @@ class AppMode:
             self.set_app_mode(False, closing=True)
         return False
 
-    def get_window_setting(self, name, default):
-        try:
-            return self.config.get_boolean("window", name)
-        except GLib.Error:
-            return default
-
     def app_size(self):
-        try:
-            width = self.config.get_integer("window", "width")
-            height = self.config.get_integer("window", "height")
-        except GLib.Error:
-            width, height = SIZE
-        return min(max(width, 640), self.screen_width - 48), min(max(height, 480), self.room)
+        layout = self.settings.layout
+        return min(layout.width, self.screen_width - 48), min(layout.height, self.room)
 
     def save_app_size(self):
+        layout = self.settings.layout
         maximized = self.window.is_maximized()
         if not maximized and not self.window.is_fullscreen() and self.window.get_width() > self.launcher_width:
-            self.config.set_integer("window", "width", self.window.get_width())
-            self.config.set_integer("window", "height", self.window.get_height())
-        self.config.set_boolean("window", "maximized", maximized)
-        self.config.set_boolean("settings", "context-panel", self.inner.get_show_sidebar())
-        try:
-            self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
-            self.config.save_to_file(str(self.preferences_path))
-        except (OSError, GLib.Error):
-            pass
+            layout.width = max(self.window.get_width(), WINDOW_MIN_SIZE[0])
+            layout.height = max(self.window.get_height(), WINDOW_MIN_SIZE[1])
+        layout.maximized = maximized
+        layout.context_panel = self.inner.get_show_sidebar()
+        self.save_settings(failure=None)
+
+    def set_reading_width(self, width):
+        self.clamp.set_maximum_size(width)
 
     # Recent chats
 
@@ -470,15 +524,15 @@ class AppMode:
             )
 
         sessions = ranked(self.sessions, query, search_fields)
-        truncated = len(sessions) > 80 or getattr(self.backend, "list_truncated", False)
+        truncated = len(sessions) > CHATS_SHOWN or getattr(self.backend, "list_truncated", False)
         self.chat_count.set_visible(truncated)
-        if len(sessions) > 80:
-            self.chat_count.set_label(f"Showing 80 of {len(sessions)} chats · Search to filter")
+        if len(sessions) > CHATS_SHOWN:
+            self.chat_count.set_label(f"Showing {CHATS_SHOWN} of {len(sessions)} chats · Search to filter")
         elif getattr(self.backend, "list_truncated", False):
-            self.chat_count.set_label("Showing the latest 500 chats from this agent")
+            self.chat_count.set_label(f"Showing the latest {CHATS_LISTED} chats from this agent")
         self.chats_status.set_label("No matching chats." if self.sessions else "No conversations yet.")
         today = datetime.date.today()
-        visible = sessions[:80]
+        visible = sessions[:CHATS_SHOWN]
         mixed = len({s["instance"] for s in self.sessions}) > 1
         active = (self.backend.instance_id, self.backend.session)
 
@@ -627,7 +681,7 @@ class AppMode:
             )
             tb.append(chev)
             tb.append(Gtk.Label(label=row.group_title, xalign=0, ellipsize=Pango.EllipsizeMode.END,
-                                css_classes=["topic-name"]))
+                                css_classes=["topic-name", "heading"]))
             if row.group_is_project:
                 tb.append(Gtk.Image(icon_name="emblem-symbolic-link-symbolic", pixel_size=12,
                                     css_classes=["dim-label"], tooltip_text="Linked local repository"))

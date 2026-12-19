@@ -9,6 +9,7 @@ from itertools import groupby
 
 from gi.repository import Adw, Gtk, GLib, Pango, Gio
 
+from .const import TOOL_OUTPUT_LIMIT, TOOL_PANEL_HEIGHT
 from .interactive import Card
 
 VERTICAL = Gtk.Orientation.VERTICAL
@@ -24,7 +25,6 @@ PENDING = object()
 CARD = object()
 TABLE = object()
 TABLE_RULE = re.compile(r":?-{3,}:?")
-TOOL_OUTPUT_LIMIT = 16000
 
 
 def blocks(text, streaming=False):
@@ -453,7 +453,8 @@ def tool_text(call):
 
 
 class Tool(Gtk.Expander):
-    def __init__(self):
+    def __init__(self, limit=TOOL_OUTPUT_LIMIT):
+        self.limit = limit
         head = Gtk.Box(spacing=8)
         self.state = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
                               css_classes=["tool-state"], valign=Gtk.Align.CENTER)
@@ -465,9 +466,9 @@ class Tool(Gtk.Expander):
                                css_classes=["dim-label"])
         head.append(self.state)
         head.append(self.title)
-        self.body = selectable("monospace", "tool-body")
+        self.body = selectable("monospace", "tool-body", "caption")
         output = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.NEVER,
-                                    max_content_height=240, propagate_natural_height=True)
+                                    max_content_height=TOOL_PANEL_HEIGHT, propagate_natural_height=True)
         super().__init__(label_widget=head, child=output, css_classes=["tool"])
         self.data = {}
 
@@ -483,8 +484,8 @@ class Tool(Gtk.Expander):
         self.title.set_text(title)
         self.title.set_tooltip_text(title + " · " + status.replace("_", " "))
         output = tool_text(self.data) or title
-        if len(output) > TOOL_OUTPUT_LIMIT:
-            half = TOOL_OUTPUT_LIMIT // 2
+        if len(output) > self.limit:
+            half = self.limit // 2
             output = output[:half] + "\n… Output truncated …\n" + output[-half:]
         self.body.set_text(output)
         if status == "failed" and not was_failed:
@@ -539,7 +540,7 @@ class Answers:
             if not isinstance(run, ToolRun):
                 run = ToolRun()
                 self.add(run)
-            card = Tool()
+            card = Tool(self.settings.replies.tool_output_limit)
             run.cards.append(card)
             run.append(card)
             self.tools[ident] = run, card

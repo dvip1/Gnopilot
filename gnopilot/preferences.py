@@ -1,0 +1,646 @@
+"""Preferences: a sidebar of pages, each row bound to one field of the typed settings.
+
+Every change is validated by the settings model, saved at once, and applied without a restart.
+Keyboard shortcuts have their own window (shortcuts.py); API keys go to the keyring only.
+"""
+import re
+import subprocess
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from pydantic import ValidationError
+
+from . import credentials, doctor
+from .agents import PROVIDER_PREFIX, register_providers
+from .const import PROVIDER_KINDS, THEMES, WINDOW_SIZE
+from .settings import Provider, SLUG
+from .theme import palette
+
+SAVE_FAILED = "Could not save preferences. Changes apply this session only."
+CSS = """
+.theme-card { padding: 6px; border-radius: 14px; }
+.theme-card .preview { border-radius: 10px; min-width: 132px; min-height: 80px;
+                       box-shadow: inset 0 0 0 1px var(--border-color); }
+.theme-card:selected { background: none; }
+.theme-card:selected .preview { box-shadow: 0 0 0 3px var(--accent-color); }
+.theme-card .side { min-width: 28px; border-radius: 10px 0 0 10px; }
+.theme-card .window { border-radius: 0 10px 10px 0; padding: 10px; }
+.theme-card .bubble { min-height: 18px; min-width: 64px; border-radius: 6px; }
+.theme-card .link { min-height: 5px; min-width: 40px; border-radius: 3px; }
+.theme-card .code { min-height: 5px; min-width: 76px; border-radius: 3px; background: alpha(currentColor, .15); }
+.instructions { border-radius: 12px; padding: 10px 12px; }
+"""
+
+
+def theme_css(dark):
+    rules = []
+    for ident in THEMES:
+        window, side, card, accent = palette(ident, dark)
+        rules.append(f".theme-{ident} .window {{ background: {window}; }}\n"
+                     f".theme-{ident} .side {{ background: {side}; }}\n"
+                     f".theme-{ident} .bubble {{ background: {card}; }}\n"
+                     f".theme-{ident} .link {{ background: {accent}; }}")
+    return CSS + "\n".join(rules)
+
+
+def bounds(model, field):
+    low = high = None
+    for rule in type(model).model_fields[field].metadata:
+        low = getattr(rule, "ge", low)
+        high = getattr(rule, "le", high)
+    return low, high
+
+
+def first_error(error):
+    return error.errors()[0]["msg"].removeprefix("Value error, ")
+
+
+def words(text):
+    return [word.strip() for word in text.split(",") if word.strip()]
+
+
+class Preferences(Adw.Dialog):
+    def __init__(self, app):
+        super().__init__(title="Preferences", content_width=900, content_height=660,
+                         width_request=360, height_request=360)
+        self.app = app
+        self.settings = app.settings
+        self.manager = Adw.StyleManager.get_default()
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+        dark_handler = self.manager.connect("notify::dark", lambda *_: self.refresh_css())
+        self.refresh_css()
+        self.after_close = None
+        self.toasts = Adw.ToastOverlay()
+
+        self.stack = Adw.ViewStack()
+        for name, title, icon, build in (
+                ("general", "General", "preferences-system-symbolic", self.general),
+                ("appearance", "Appearance", "applications-graphics-symbolic", self.appearance),
+                ("layout", "Window & Layout", "view-dual-symbolic", self.layout),
+                ("agents", "Agents", "system-run-symbolic", self.agents),
+                ("providers", "API Providers", "network-server-symbolic", self.providers),
+                ("replies", "Replies", "chat-message-new-symbolic", self.replies),
+                ("voice", "Voice", "audio-input-microphone-symbolic", self.voice),
+                ("privacy", "Capture & Privacy", "security-medium-symbolic", self.privacy),
+                ("about", "About", "help-about-symbolic", self.about)):
+            page = Adw.PreferencesPage(title=title, icon_name=icon)
+            build(page)
+            self.stack.add_titled_with_icon(page, name, title, icon)
+
+        sidebar = Adw.ToolbarView(content=Adw.ViewSwitcherSidebar(stack=self.stack))
+        sidebar.add_top_bar(Adw.HeaderBar())
+        content_title = Adw.WindowTitle()
+        content = Adw.ToolbarView(content=self.stack)
+        content.add_top_bar(Adw.HeaderBar(title_widget=content_title))
+        self.toasts.set_child(content)
+        self.content = Adw.NavigationPage(title="General", child=self.toasts)
+        split = Adw.NavigationSplitView(sidebar=Adw.NavigationPage(title="Preferences", child=sidebar),
+                                        content=self.content, min_sidebar_width=200, max_sidebar_width=240)
+
+        def page_changed(*_):
+            title = self.stack.get_page(self.stack.get_visible_child()).get_title()
+            self.content.set_title(title)
+            content_title.set_title(title)
+            split.set_show_content(True)
+        self.stack.connect("notify::visible-child", page_changed)
+        page_changed()
+        split.set_show_content(False)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 640sp"))
+        narrow.add_setter(split, "collapsed", True)
+        self.add_breakpoint(narrow)
+        self.set_child(split)
+
+        def closed(_):
+            self.manager.disconnect(dark_handler)
+            Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(), self.css)
+            app.dialog_closed(self)
+            if self.after_close:
+                self.after_close()
+        app.open_modal(self)
+        self.connect("closed", closed)
+
+    def refresh_css(self):
+        self.css.load_from_string(theme_css(self.manager.get_dark()))
+
+    def toast(self, title):
+        self.toasts.add_toast(Adw.Toast(title=title))
+
+    def close_then(self, action):
+        self.after_close = action
+        self.close()
+
+    # Binding rows to settings
+
+    def update(self, section, field, value, then=None):
+        model = getattr(self.settings, section)
+        if getattr(model, field) == value:
+            return True
+        try:
+            setattr(model, field, value)
+        except ValidationError as error:
+            self.toast(first_error(error))
+            return False
+        if not self.app.save_settings(failure=None):
+            self.toast(SAVE_FAILED)
+        if then:
+            then()
+        return True
+
+    def switch(self, group, section, field, title, subtitle="", then=None):
+        row = Adw.SwitchRow(title=title, subtitle=subtitle, active=getattr(getattr(self.settings, section), field))
+        row.connect("notify::active", lambda row, _: self.update(section, field, row.get_active(), then))
+        group.add(row)
+        return row
+
+    def spin(self, group, section, field, title, subtitle="", step=1, then=None):
+        model = getattr(self.settings, section)
+        low, high = bounds(model, field)
+        row = Adw.SpinRow.new_with_range(low, high, step)
+        row.set_title(title)
+        row.set_subtitle(subtitle)
+        row.set_value(getattr(model, field))
+        row.connect("notify::value", lambda row, _: self.update(section, field, int(row.get_value()), then))
+        group.add(row)
+        return row
+
+    def combo(self, group, section, field, title, options, subtitle="", then=None):
+        values = list(options)
+        row = Adw.ComboRow(title=title, subtitle=subtitle, model=Gtk.StringList.new(list(options.values())))
+        current = getattr(getattr(self.settings, section), field)
+        row.set_selected(values.index(current) if current in values else 0)
+
+        def changed(row, _):
+            if not self.update(section, field, values[row.get_selected()], then):
+                row.set_selected(values.index(getattr(getattr(self.settings, section), field)))
+        row.connect("notify::selected", changed)
+        group.add(row)
+        return row
+
+    def entry(self, group, section, field, title, parse=str, show=str, then=None):
+        """A text row that saves when applied. A value the model refuses is marked, not saved."""
+        row = Adw.EntryRow(title=title, text=show(getattr(getattr(self.settings, section), field)),
+                           show_apply_button=True)
+
+        def apply(row):
+            ok = self.update(section, field, parse(row.get_text()), then)
+            (row.remove_css_class if ok else row.add_css_class)("error")
+            if ok:
+                row.set_text(show(getattr(getattr(self.settings, section), field)))
+        row.connect("apply", apply)
+        group.add(row)
+        return row
+
+    def link(self, group, title, subtitle, action, icon="go-next-symbolic"):
+        row = Adw.ActionRow(title=title, subtitle=subtitle, activatable=True, use_markup=False)
+        row.add_suffix(Gtk.Image(icon_name=icon))
+        row.connect("activated", lambda *_: action())
+        group.add(row)
+        return row
+
+    def key_rows(self, add, ident, label):
+        """Save, replace or remove one API key. The window never reads a key back."""
+        status = Adw.ActionRow(title="API key", subtitle="Checking the keyring…", use_markup=False)
+        remove = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER, visible=False,
+                            css_classes=["flat", "destructive-action"])
+        status.add_suffix(remove)
+        entry = Adw.PasswordEntryRow(title="New API key", show_apply_button=True,
+                                     sensitive=credentials.available())
+
+        def show(saved):
+            status.set_subtitle("Saved in GNOME Keyring" if saved else
+                                "No key saved" if credentials.available() else
+                                "Install libsecret and GNOME Keyring to save keys")
+            remove.set_visible(saved)
+
+        def stored(error):
+            if error:
+                self.toast(error)
+            else:
+                self.toast("Key saved in GNOME Keyring")
+                show(True)
+
+        def apply(row):
+            secret = row.get_text()
+            row.set_text("")
+            credentials.store(ident, label, secret, stored)
+
+        def removed(error):
+            self.toast(error or "Key removed")
+            show(bool(error))
+
+        entry.connect("apply", apply)
+        remove.connect("clicked", lambda *_: credentials.clear(ident, removed))
+        credentials.has(ident, show)
+        add(status)
+        add(entry)
+
+    # Pages
+
+    def general(self, page):
+        group = Adw.PreferencesGroup(title="Behaviour")
+        page.add(group)
+        self.switch(group, "general", "notify", "Notify when hidden",
+                    "Show a notification when a reply finishes while Gnopilot is hidden")
+        self.switch(group, "general", "dismiss", "Hide on focus loss",
+                    "Hide the compact launcher unless it is pinned")
+        agents = Adw.PreferencesGroup(title="Agent")
+        page.add(agents)
+        self.link(agents, "Agents and models", "Choose an agent, sign in and pick a default model",
+                  lambda: self.close_then(self.app.show_setup))
+
+    def appearance(self, page):
+        style = Adw.PreferencesGroup(title="Style")
+        page.add(style)
+        toggles = Adw.ToggleGroup(valign=Gtk.Align.CENTER, homogeneous=True)
+        for name, label in (("system", "Follow system"), ("light", "Light"), ("dark", "Dark")):
+            toggles.add(Adw.Toggle(name=name, label=label))
+        toggles.set_active_name(self.settings.appearance.style)
+        toggles.connect("notify::active-name", lambda group, _: self.update(
+            "appearance", "style", group.get_active_name(), self.app.style))
+        style.add(toggles)
+
+        themes = Adw.PreferencesGroup(title="Theme", description="Applies to Gnopilot only")
+        page.add(themes)
+        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.SINGLE, homogeneous=True,
+                           max_children_per_line=4, min_children_per_line=2,
+                           column_spacing=8, row_spacing=8)
+        for ident, (name, _, _) in THEMES.items():
+            card = self.theme_card(ident, name)
+            grid.append(card)
+            if ident == self.settings.appearance.theme:
+                grid.select_child(card)
+        grid.connect("child-activated", lambda _, card: self.update(
+            "appearance", "theme", card.theme, self.app.style))
+        themes.add(grid)
+
+        motion = Adw.PreferencesGroup(title="Motion")
+        page.add(motion)
+        system_motion = Gtk.Settings.get_default().get_property("gtk-enable-animations")
+        self.switch(motion, "appearance", "animate", "Animations",
+                    "Opening transitions, message motion and Pip" if system_motion
+                    else "Turned off in GNOME Accessibility settings", self.app.update_motion)
+
+    def theme_card(self, ident, name):
+        preview = Gtk.Box(css_classes=["preview"], overflow=Gtk.Overflow.HIDDEN)
+        preview.append(Gtk.Box(css_classes=["side"]))
+        window = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True, css_classes=["window"])
+        window.append(Gtk.Box(css_classes=["bubble"], halign=Gtk.Align.END))
+        window.append(Gtk.Box(css_classes=["link"], halign=Gtk.Align.START))
+        window.append(Gtk.Box(css_classes=["code"], halign=Gtk.Align.START))
+        preview.append(window)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.append(preview)
+        box.append(Gtk.Label(label=name))
+        card = Gtk.FlowBoxChild(child=box, css_classes=["theme-card", f"theme-{ident}"])
+        card.update_property([Gtk.AccessibleProperty.LABEL], [f"{name} theme"])
+        card.theme = ident
+        return card
+
+    def layout(self, page):
+        column = Adw.PreferencesGroup(title="Conversation")
+        page.add(column)
+        self.spin(column, "layout", "reading_width", "Reading width",
+                  "Widest the conversation column grows, in pixels", step=20,
+                  then=lambda: self.app.set_reading_width(self.settings.layout.reading_width))
+
+        sides = Adw.PreferencesGroup(title="Side panels")
+        page.add(sides)
+
+        def regroup():
+            self.app._chat_row_ids = ()
+            self.app.topics_toggle.set_active(self.settings.layout.sidebar_topics)
+        self.switch(sides, "layout", "sidebar_topics", "Group chats by topic",
+                    "Otherwise list them by day", regroup)
+        self.combo(sides, "layout", "context_panel", "“In this chat” panel",
+                   {None: "Show when the chat has attachments", True: "Always show", False: "Hide"})
+
+        window = Adw.PreferencesGroup(title="Window")
+        page.add(window)
+
+        def reset_size():
+            layout = self.settings.layout
+            layout.width, layout.height = WINDOW_SIZE
+            layout.maximized = False
+            self.toast("The window opens at its default size next time" if self.app.save_settings(failure=None)
+                       else SAVE_FAILED)
+        self.link(window, "Reset window size", f"{WINDOW_SIZE[0]} × {WINDOW_SIZE[1]}", reset_size,
+                  "view-refresh-symbolic")
+
+    def agents(self, page):
+        setup = Adw.PreferencesGroup(title="Agents")
+        page.add(setup)
+        self.link(setup, "Account and setup", "Install, sign in, choose a model and a working folder",
+                  lambda: self.close_then(self.app.show_setup))
+
+        connection = Adw.PreferencesGroup(title="Connection",
+                                          description="Applies to the next request")
+
+        def apply():
+            agents = self.settings.agents
+            self.app.backend.timeout, self.app.backend.stop_grace = agents.timeout, agents.stop_grace
+        page.add(connection)
+        self.spin(connection, "agents", "timeout", "Response timeout",
+                  "Seconds to wait for an agent to start or answer a request", then=apply)
+        self.spin(connection, "agents", "stop_grace", "Stop grace period",
+                  "Seconds an agent gets to stop before it is closed", then=apply)
+
+    def providers(self, page):
+        self.provider_page = page
+        self.provider_groups = []
+        self.fill_providers()
+
+    def fill_providers(self):
+        page = self.provider_page
+        for group in self.provider_groups:
+            page.remove(group)
+        intro = Adw.PreferencesGroup(
+            title="Your providers",
+            description="Each provider appears as an agent. Chat only: API providers can't run tools. "
+                        "Keys are stored in GNOME Keyring and never shown again.")
+        self.provider_groups = [intro]
+        page.add(intro)
+        if not self.settings.provider:
+            intro.add(Adw.ActionRow(title="No providers yet", subtitle="Add one below", use_markup=False))
+        for ident, provider in self.settings.provider.items():
+            row = Adw.ExpanderRow(title=provider.name, subtitle=f"{PROVIDER_KINDS[provider.kind][0]} · "
+                                  f"{', '.join(provider.models)}", use_markup=False)
+            intro.add(row)
+            self.provider_rows(row, ident, provider)
+        add = Adw.PreferencesGroup(title="Add a provider")
+        self.provider_groups.append(add)
+        page.add(add)
+        self.provider_form(add)
+
+    def provider_rows(self, row, ident, provider):
+        def save(field, value):
+            data = provider.model_dump() | {field: value}
+            try:
+                self.settings.provider[ident] = Provider.model_validate(data)
+            except ValidationError as error:
+                self.toast(first_error(error))
+                return
+            register_providers(self.settings.provider)
+            if not self.app.save_settings(failure=None):
+                self.toast(SAVE_FAILED)
+            self.fill_providers()
+
+        for field, title, show, parse in (("name", "Name", str, str),
+                                          ("base_url", "Address", str, str),
+                                          ("models", "Models, first is the default", ", ".join, words)):
+            entry = Adw.EntryRow(title=title, text=show(getattr(provider, field)), show_apply_button=True)
+            entry.connect("apply", lambda e, f=field, p=parse: save(f, p(e.get_text())))
+            row.add_row(entry)
+        self.key_rows(row.add_row, credentials.provider_id(ident), provider.name)
+        remove = Adw.ButtonRow(title="Remove provider", css_classes=["destructive-action"])
+        remove.connect("activated", lambda *_: self.remove_provider(ident))
+        row.add_row(remove)
+
+    def provider_form(self, group):
+        kinds = list(PROVIDER_KINDS)
+        kind = Adw.ComboRow(title="Kind", model=Gtk.StringList.new([PROVIDER_KINDS[k][0] for k in kinds]))
+        name = Adw.EntryRow(title="Name")
+        address = Adw.EntryRow(title="Address")
+        models = Adw.EntryRow(title="Models, first is the default")
+        secret = Adw.PasswordEntryRow(title="API key", sensitive=credentials.available())
+
+        def kind_changed(*_):
+            label, url, model = PROVIDER_KINDS[kinds[kind.get_selected()]]
+            name.set_text(label if not name.get_text() or name.get_text() in
+                          (v[0] for v in PROVIDER_KINDS.values()) else name.get_text())
+            address.set_text(url)
+            models.set_text(model)
+        kind.connect("notify::selected", kind_changed)
+        kind_changed()
+        for row in (kind, name, address, models, secret):
+            group.add(row)
+
+        def add(*_):
+            ident = self.provider_ident(name.get_text())
+            try:
+                provider = Provider(name=name.get_text().strip(), kind=kinds[kind.get_selected()],
+                                    base_url=address.get_text(), models=words(models.get_text()))
+            except ValidationError as error:
+                self.toast(first_error(error))
+                return
+            key = secret.get_text()
+            secret.set_text("")
+            self.settings.provider[ident] = provider
+            register_providers(self.settings.provider)
+            if not self.app.save_settings(failure=None):
+                self.toast(SAVE_FAILED)
+            if key:
+                credentials.store(credentials.provider_id(ident), provider.name, key,
+                                  lambda error: self.toast(error or f"{provider.name} added. Key saved."))
+            else:
+                self.toast(f"{provider.name} added. Add its API key before chatting.")
+            self.fill_providers()
+        button = Adw.ButtonRow(title="Add provider", css_classes=["suggested-action"])
+        button.connect("activated", add)
+        group.add(button)
+
+    def provider_ident(self, name):
+        base = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:30] or "provider"
+        base = base if SLUG.match(base) else "provider"
+        ident, n = base, 2
+        while ident in self.settings.provider:
+            ident, n = f"{base}-{n}", n + 1
+        return ident
+
+    def remove_provider(self, ident):
+        if self.app.backend.instance_id == PROVIDER_PREFIX + ident and not self.app.local_only:
+            self.toast("Switch to another agent before removing the one in use.")
+            return
+        provider = self.settings.provider.pop(ident)
+        self.settings.agent.pop(f"api-{ident}", None)
+        register_providers(self.settings.provider)
+        if not self.app.save_settings(failure=None):
+            self.toast(SAVE_FAILED)
+        credentials.clear(credentials.provider_id(ident),
+                          lambda error: self.toast(error or f"{provider.name} and its key removed"))
+        self.fill_providers()
+
+    def replies(self, page):
+        visuals = Adw.PreferencesGroup(title="Visual replies")
+        page.add(visuals)
+        checking = None
+
+        def refresh():
+            nonlocal checking
+            host = self.app.card_host
+            interactive.set_sensitive(self.settings.replies.visuals)
+            if not self.settings.replies.visuals:
+                subtitle = "Requires visual replies"
+            elif not self.settings.replies.interactive:
+                subtitle = "Run illustrations only when you choose"
+            elif host.checking:
+                subtitle = "Checking the interactive sandbox…"
+                if checking is None:
+                    checking = GLib.timeout_add(300, poll)
+            elif not host.ready:
+                subtitle = "Unavailable until the WebKit sandbox passes its checks"
+            elif host.advertised():
+                subtitle = "Run sandboxed illustrations only when you choose"
+            else:
+                subtitle = "Sandbox ready. This agent cannot supply new illustrations."
+            interactive.set_subtitle(subtitle)
+
+        def poll():
+            nonlocal checking
+            checking = None
+            refresh()
+            return False
+
+        def changed():
+            host = self.app.card_host
+            if not host.enabled():
+                host.stop()
+            elif not host.ready:
+                host.probe()
+            refresh()
+
+        self.switch(visuals, "replies", "visuals", "Request visual replies",
+                    "Ask for native tables, bar charts and steps", changed)
+        interactive = self.switch(visuals, "replies", "interactive", "Allow interactive illustrations",
+                                  then=changed)
+        self.switch(visuals, "replies", "display_bridge", "Local visuals bridge",
+                    "Experimental: lets supported agents draw visuals through a local server")
+        refresh()
+        self.connect("closed", lambda *_: checking and GLib.source_remove(checking))
+
+        instructions = Adw.PreferencesGroup(
+            title="Custom instructions",
+            description="Sent to the agent at the start of each new chat")
+        page.add(instructions)
+        text = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=10,
+                            left_margin=12, right_margin=12, accepts_tab=False, height_request=110,
+                            css_classes=["card", "instructions"])
+        text.get_buffer().set_text(self.settings.replies.instructions)
+        save = Gtk.Button(label="Save", valign=Gtk.Align.CENTER, css_classes=["flat"])
+        save.connect("clicked", lambda *_: self.update("replies", "instructions", buffer_text(text))
+                     and self.toast("Instructions saved. New chats use them."))
+        instructions.set_header_suffix(save)
+        instructions.add(text)
+
+        tools = Adw.PreferencesGroup(title="Tool output")
+        page.add(tools)
+        self.spin(tools, "replies", "tool_output_limit", "Characters kept per tool",
+                  "Longer output keeps its start and end", step=1000)
+
+    def voice(self, page):
+        engine = Adw.PreferencesGroup(title="Transcribe with",
+                                      description="Recordings stay on this computer unless you choose a service")
+        page.add(engine)
+        toggles = Adw.ToggleGroup(valign=Gtk.Align.CENTER, homogeneous=True)
+        toggles.add(Adw.Toggle(name="local", label="This computer"))
+        toggles.add(Adw.Toggle(name="hosted", label="Hosted service"))
+        toggles.set_active_name(self.settings.voice.engine)
+        engine.add(toggles)
+
+        local = Adw.PreferencesGroup(title="On this computer",
+                                     description="Uses the Whisper model installed by ./setup --voice")
+        page.add(local)
+        self.entry(local, "voice", "model", "Model")
+        self.combo(local, "voice", "device", "Device", {"cpu": "Processor", "cuda": "NVIDIA GPU", "auto": "Automatic"})
+        self.combo(local, "voice", "precision", "Precision",
+                   {"int8": "int8 (fastest)", "int8_float16": "int8 + float16",
+                    "float16": "float16", "float32": "float32"})
+        self.spin(local, "voice", "beam_size", "Beam size", "Higher is slower and a little more accurate")
+
+        hosted = Adw.PreferencesGroup(title="Hosted service",
+                                      description="Any OpenAI-compatible /audio/transcriptions endpoint. "
+                                                  "Use https, or http only for a service on this computer.")
+        page.add(hosted)
+        self.entry(hosted, "voice", "endpoint", "Endpoint URL")
+        self.entry(hosted, "voice", "hosted_model", "Model")
+        self.key_rows(hosted.add, credentials.VOICE, "Dictation")
+
+        common = Adw.PreferencesGroup(title="Recording")
+        page.add(common)
+        self.entry(common, "voice", "language", "Language code, empty to detect", parse=str.strip)
+        self.spin(common, "voice", "max_seconds", "Maximum length", "Seconds before recording stops", step=5)
+
+        def show(*_):
+            hosted_on = self.settings.voice.engine == "hosted"
+            local.set_visible(not hosted_on)
+            hosted.set_visible(hosted_on)
+        toggles.connect("notify::active-name", lambda group, _: self.update(
+            "voice", "engine", group.get_active_name(), show))
+        show()
+
+    def privacy(self, page):
+        paste = Adw.PreferencesGroup(title="Paste protection",
+                                     description="Gnopilot won’t paste answers straight into these apps. "
+                                                 "It offers to copy instead.")
+        page.add(paste)
+        self.entry(paste, "capture", "protected_apps", "Apps, by name, separated by commas",
+                   parse=words, show=", ".join)
+
+        files = Adw.PreferencesGroup(title="Find files")
+        page.add(files)
+        folder = Adw.ActionRow(title="Search in", use_markup=False,
+                               subtitle=self.settings.capture.files_root or "Home folder")
+        choose = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+        reset = Gtk.Button(label="Reset", valign=Gtk.Align.CENTER, css_classes=["flat"],
+                           visible=bool(self.settings.capture.files_root))
+
+        def set_root(path):
+            self.update("capture", "files_root", path)
+            folder.set_subtitle(path or "Home folder")
+            reset.set_visible(bool(path))
+
+        def chosen(dialog, result):
+            try:
+                picked = dialog.select_folder_finish(result)
+            except GLib.Error:
+                return
+            if picked and picked.get_path():
+                set_root(picked.get_path())
+        choose.connect("clicked", lambda *_: Gtk.FileDialog(title="Search in").select_folder(
+            self.app.window, None, chosen))
+        reset.connect("clicked", lambda *_: set_root(""))
+        folder.add_suffix(choose)
+        folder.add_suffix(reset)
+        files.add(folder)
+
+        stored = Adw.PreferencesGroup(title="What Gnopilot keeps")
+        page.add(stored)
+        settings_row = Adw.ActionRow(title="Settings", subtitle=str(self.app.preferences_path),
+                                     use_markup=False, subtitle_selectable=True)
+        open_folder = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
+                                 tooltip_text="Open folder", css_classes=["flat"])
+        open_folder.connect("clicked", lambda *_: Gtk.FileLauncher.new(
+            Gio.File.new_for_path(str(self.app.preferences_path))).open_containing_folder(self.app.window, None, None))
+        settings_row.add_suffix(open_folder)
+        stored.add(settings_row)
+        stored.add(Adw.ActionRow(title="Chats", use_markup=False,
+                                 subtitle="Each agent keeps its own conversations. Gnopilot keeps a local "
+                                          "index of chat titles and Spaces, not messages."))
+        stored.add(Adw.ActionRow(title="API keys", use_markup=False,
+                                 subtitle="In GNOME Keyring only, never in settings or logs"))
+
+    def about(self, page):
+        about = Adw.PreferencesGroup(title="Gnopilot")
+        page.add(about)
+        about.add(Adw.ActionRow(title="Version", subtitle=doctor.VERSION, use_markup=False))
+        self.link(about, "Keyboard shortcuts", "Ctrl+?", lambda: self.close_then(self.app.show_shortcuts))
+
+        def keyboard():
+            try:
+                subprocess.Popen(["gnome-control-center", "keyboard"])
+            except OSError:
+                self.toast("Could not open GNOME Keyboard settings.")
+        self.link(about, "Global shortcuts", "GNOME Settings → Keyboard → Custom Shortcuts", keyboard)
+        checks = doctor.report().get("checks", [])
+        health = Adw.PreferencesGroup(title="Diagnostics")
+        page.add(health)
+        if not checks:
+            health.add(Adw.ActionRow(title="No problems found", subtitle="Desktop libraries and portals are in place"))
+        for code in checks:
+            health.add(Adw.ActionRow(title=code.replace("_", " ").capitalize(), use_markup=False,
+                                     subtitle=doctor.FIXES.get(code, "Check your installation.")))
+
+
+def buffer_text(view):
+    buffer = view.get_buffer()
+    return buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False).strip()

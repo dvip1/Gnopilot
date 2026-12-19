@@ -47,7 +47,8 @@ class CardHost:
             self.probe()
 
     def enabled(self):
-        return self.app.get_setting('visuals') and self.app.get_setting('interactive')
+        replies = self.app.settings.replies
+        return replies.visuals and replies.interactive
 
     def probe(self):
         if self.checking:

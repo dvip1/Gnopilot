@@ -199,13 +199,13 @@ class Shortcuts(unittest.TestCase):
 
     def test_reduced_motion(self):
         app = Mock()
-        app.get_setting.return_value = True
+        app.settings.appearance.animate = True
         app.window.get_settings.return_value.get_property.return_value = False
         Launcher.update_motion(app)
         app.root.remove_css_class.assert_called_once_with("motion")
         app.reveal.set_transition_duration.assert_called_once_with(0)
         app.window.get_settings.return_value.get_property.return_value = True
-        app.get_setting.return_value = False
+        app.settings.appearance.animate = False
         Launcher.update_motion(app)
         self.assertEqual(app.root.remove_css_class.call_count, 2)
 
@@ -447,7 +447,7 @@ class Tests(unittest.TestCase):
                 self.assertTrue(host.eligible(body, True))
             self.client.loading = "other"
             self.assertFalse(host.eligible(body, True))
-            host.app.get_setting.return_value = False
+            host.app.settings.replies.visuals = False
             self.assertFalse(host.eligible(body, False))
 
     def test_streaming_markdown(self):
@@ -648,7 +648,7 @@ def gui():
             while app.root.get_opacity() <= 0.95:
                 yield
             assert app.root.has_css_class("motion") == bool(
-                app.get_setting("animate") and app.window.get_settings().get_property("gtk-enable-animations"))
+                app.settings.appearance.animate and app.window.get_settings().get_property("gtk-enable-animations"))
             app.fill("")  # Clear any keystrokes received while the test window took focus.
             assert not hasattr(app, "starters") and not hasattr(app, "key_hint")
             assert app.hint.get_label() == "Ask anything…" and app.hint.get_visible()
@@ -921,14 +921,14 @@ def gui():
             while app.busy:
                 yield
             assert app.window.pip_state == "done"
-            if app.get_setting("notify"):
+            if app.settings.general.notify:
                 app.send_notification.assert_called_once()
             app.present_launcher()
             assert app.window.pip_state == "idle"
             app.reset()
             yield
             assert 110 <= app.window.get_height() <= 160, app.window.get_height()
-            with unittest.mock.patch.object(app, "get_setting", return_value=True):
+            with unittest.mock.patch.object(app.settings.replies, "visuals", True):
                 app.fill("visual example")
                 app.action()
                 while app.busy:

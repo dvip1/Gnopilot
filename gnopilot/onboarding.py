@@ -1,6 +1,5 @@
 """Desktop agent selection and setup. Agents handle all credential entry."""
 import json
-import os
 from pathlib import Path
 import shlex
 import shutil
@@ -9,8 +8,9 @@ import threading
 
 from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
-from .agents import DRIVERS, auth_method_kind, driver_name, environment
+from .agents import DRIVERS, PROVIDER_PREFIX, auth_method_kind, driver_name, environment, register_providers
 from .backend import Hermes
+from .settings import AgentPrefs, write_private
 from . import doctor
 
 
@@ -33,7 +33,11 @@ def terminal_wrap(argv):
 # Per-agent chat preferences, saved under [agent:<id>] and applied when a chat starts.
 PREFERENCES = (("model", "Model"), ("thought_level", "Thinking"), ("mode", "Mode"))
 PLURAL = {"model": "models", "thought_level": "thought_levels", "mode": "modes"}
-AGENTS = (("hermes", "Hermes"), ("agy", "Antigravity"), ("local", "Local"))
+
+
+def agent_catalog():
+    """What the person can choose, in order: agent CLIs, API providers, then local actions only."""
+    return {**{key: driver.name for key, driver in DRIVERS.items() if key != "fake"}, "local": "Local"}
 
 
 def catalog_path():
@@ -70,14 +74,7 @@ def load_catalogs(path):
 
 def save_catalogs(path, catalogs):
     """Write the model lists privately and atomically. They never hold credentials or chats."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temp = path.with_name(path.name + ".tmp")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        json.dump(catalogs, handle, indent=1, sort_keys=True)
-    os.chmod(temp, 0o600)
-    os.replace(temp, path)
+    write_private(path, json.dumps(catalogs, indent=1, sort_keys=True))
 
 
 def spawn_reaped(argv, env=None, cwd=None):
@@ -97,54 +94,43 @@ class Onboarding:
         self._cwd_row = None
         self._cwd_reset_button = None
         self.catalogs = load_catalogs(catalog_path())
-        self.local_only = self.get_setting("local-only", False)
-        try:
-            default = self.config.get_string("settings", "agent")
-        except GLib.Error:
-            default = "hermes"
-        if default in ("hermes", "agy") and default != self.backend.instance_id and not self.backend.command:
+        register_providers(self.settings.provider)
+        self.local_only = self.settings.general.local_only
+        default = self.settings.general.agent
+        if default in DRIVERS and default != self.backend.instance_id and not self.backend.command:
             self.backend = self.make_backend(default)
         self.backend.terminal = bool(terminal_command(self.backend.driver))
+        self.backend.timeout = self.backend.timeout if self.backend.command else self.settings.agents.timeout
+        self.backend.stop_grace = self.settings.agents.stop_grace
         self.backend.preferred_config = self.agent_preferences(self.backend.instance_id)
 
     def make_backend(self, agent):
-        backend = Hermes(self.event, driver=agent, terminal=bool(terminal_command(DRIVERS[agent])))
+        agents = self.settings.agents
+        backend = Hermes(self.event, driver=agent, terminal=bool(terminal_command(DRIVERS[agent])),
+                         timeout=agents.timeout, stop_grace=agents.stop_grace)
         backend.preferred_config = self.agent_preferences(agent)
         return backend
 
     def agent_preferences(self, agent):
-        prefs = {}
-        for key, _ in PREFERENCES:
-            try:
-                value = self.config.get_string(f"agent:{agent}", key)
-            except GLib.Error:
-                continue
-            if value:
-                prefs[key] = value
-        return prefs
+        prefs = self.settings.agent.get(agent.replace(":", "-"), AgentPrefs())
+        return {key: value for key, value in prefs.model_dump().items() if value}
 
     def save_preference(self, category, value):
         """Remember a chat setting for this agent; it applies to every new chat."""
         self.backend.preferred_config[category] = value
-        self.config.set_string(f"agent:{self.backend.instance_id}", category, value)
-        self.save_config("Could not save this setting. It applies to this session only.")
-
-    def save_config(self, failure):
-        try:
-            self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
-            self.config.save_to_file(str(self.preferences_path))
-        except (OSError, GLib.Error):
-            self.notice(failure)
+        prefs = self.settings.agent.setdefault(self.backend.instance_id.replace(":", "-"), AgentPrefs())
+        setattr(prefs, category, value)
+        self.save_settings("Could not save this setting. It applies to this session only.")
 
     def persist_agent(self):
-        self.config.set_boolean("settings", "local-only", self.local_only)
-        self.config.set_string("settings", "agent", self.backend.instance_id)
-        self.save_config("Could not save the agent preference. It applies to this session only.")
+        self.settings.general.local_only = self.local_only
+        self.settings.general.agent = self.backend.instance_id
+        self.save_settings("Could not save the agent preference. It applies to this session only.")
 
     def select_agent(self, agent, restoring=False):
         if self.navigation_blocked("switching agents"):
             return False
-        if agent not in ("hermes", "agy", "local"):
+        if agent not in agent_catalog():
             if restoring:
                 self.offer_action(f"{driver_name(agent)} is no longer available. Start a new chat to continue.",
                                   "Start new chat", self.new_chat)
@@ -357,7 +343,7 @@ class Onboarding:
         busy = self.busy or bool(backend.pending and not backend.warming)
         heading("Agent")
         current = "local" if self.local_only else self.backend.instance_id
-        agent_chips = self.choice_chips("agent", dict(AGENTS), current, self.pick_agent)
+        agent_chips = self.choice_chips("agent", agent_catalog(), current, self.pick_agent)
         agent_chips.set_sensitive(not busy)
         box.append(agent_chips)
         choices = None
@@ -587,7 +573,7 @@ class Onboarding:
         agents = Adw.PreferencesGroup(title="Agent",
                                       description="Switching starts a new chat. Your draft stays.")
         page.add(agents)
-        for key in ("hermes", "agy", "local"):
+        for key in agent_catalog():
             agents.add(self.agent_row(key))
         if not self.local_only:
             self.agent_options(page)
@@ -601,7 +587,8 @@ class Onboarding:
         if not driver:
             subtitle = "Capture, find files and calculate without an agent"
         elif available:
-            subtitle = "In use" if current else "Installed"
+            kind = "API provider" if key.startswith(PROVIDER_PREFIX) else "Installed"
+            subtitle = "In use" if current else kind
         else:
             subtitle = driver.install_hint or f"Install {driver.name} using its official instructions, then retry."
         row = Adw.ActionRow(title=driver.name if driver else "Local actions only", subtitle=subtitle,
@@ -762,6 +749,8 @@ class Onboarding:
                                   subtitle="Credentials stay with the agent’s CLI.",
                                   expanded=signed_out, use_markup=False)
 
+        options = []
+
         def option(title, subtitle, action=None, command=None):
             row = Adw.ActionRow(title=title, subtitle=subtitle, use_markup=False, subtitle_lines=3)
             if action:
@@ -775,6 +764,7 @@ class Onboarding:
                                                         Adw.Toast(title="Command copied. Run it in a terminal."))))
                 row.add_suffix(copy)
             sign_in.add_row(row)
+            options.append(row)
 
         def terminal_hint(command, can_open):
             if can_open:
@@ -809,7 +799,8 @@ class Onboarding:
             # API keys and cloud projects are read from the agent's environment, never typed here.
             option("Credential fields unavailable",
                    f"Set up {', '.join(cli_only)} in the {backend.driver.name} CLI, then retry.")
-        account.add(sign_in)
+        if options:
+            account.add(sign_in)
         retry = Adw.ActionRow(title="Retry connection", subtitle="After installing or signing in.",
                               use_markup=False, activatable=True)
         retry.add_suffix(Gtk.Image(icon_name="view-refresh-symbolic"))

@@ -11,24 +11,23 @@ import threading
 from gi.repository import GLib
 
 from .agents import DRIVERS, Status, auth_method_kind, environment, mapping, records
+from .const import AGENT_STOP_GRACE, CHATS_LISTED, MAX_BUFFER, MAX_LINE, MAX_MESSAGES, MAX_OUTGOING
 from .doctor import VERSION
 
-
-# Bound both byte count and message count. An outgoing prompt can contain eight
-# 4 MiB images encoded as base64. Incoming replies should be streamed in chunks.
-MAX_LINE = 8 << 20
-MAX_BUFFER = 16 << 20
-MAX_MESSAGES = 2048
-MAX_OUTGOING = 64
+# MAX_LINE and MAX_BUFFER bound byte counts, MAX_MESSAGES and MAX_OUTGOING message counts.
+# An outgoing prompt can contain eight 4 MiB images encoded as base64.
 AUTH_URL_PREFIX = b"Open the following link to authenticate the ACP server: "
 
 
 class Hermes:
-    def __init__(self, event, command=None, *, driver="hermes", instance_id=None, terminal=False):
+    def __init__(self, event, command=None, *, driver="hermes", instance_id=None, terminal=False,
+                 timeout=None, stop_grace=AGENT_STOP_GRACE):
         self.event = event
         self.command = command
         self.driver = DRIVERS[driver] if isinstance(driver, str) else driver
         self.instance_id = instance_id or self.driver.id
+        self.timeout = timeout or self.driver.timeout
+        self.stop_grace = stop_grace
         self.terminal = terminal
         self.status = Status(installed=bool(command or self.driver.resolve()))
         self.unavailable = not self.status.installed
@@ -175,11 +174,11 @@ class Hermes:
             self.pending = method
         timer = None
         if method not in ("session/prompt", "authenticate"):
-            timer = GLib.timeout_add_seconds(self.driver.timeout, self.timeout, self.serial)
+            timer = GLib.timeout_add_seconds(self.timeout, self.timed_out, self.serial)
         self._requests[self.serial] = (method, timer)
         self.send(id=self.serial, method=method, params=params)
 
-    def timeout(self, serial):
+    def timed_out(self, serial):
         # IDs increase across restarts and close() drops the old generation.
         entry = self._requests.pop(serial, None)
         if entry:
@@ -508,14 +507,14 @@ class Hermes:
                              if isinstance(row.get("sessionId"), str))
             cursor = result.get("nextCursor")
             if (isinstance(cursor, str) and cursor and cursor not in self._cursors
-                    and len(self.rows) < 500 and len(self._cursors) < 100):
+                    and len(self.rows) < CHATS_LISTED and len(self._cursors) < 100):
                 self._cursors.add(cursor)
                 self.request("session/list", cursor=cursor)
             else:
                 self.list_truncated = bool(
-                    (isinstance(cursor, str) and cursor) or len(self.rows) > 500
+                    (isinstance(cursor, str) and cursor) or len(self.rows) > CHATS_LISTED
                 )
-                self._listed("sessions", self.rows[:500])
+                self._listed("sessions", self.rows[:CHATS_LISTED])
             return
         if method == "session/prompt" and not isinstance(result.get("stopReason"), str):
             self.disconnected(proc, "Missing stop reason.")
@@ -633,7 +632,7 @@ class Hermes:
             self.fail("Stopped.")
             return
         self.stopping = True
-        self._cancel_timer = GLib.timeout_add_seconds(5, self._cancel_timeout, self.process, self.turn_id)
+        self._cancel_timer = GLib.timeout_add_seconds(self.stop_grace, self._cancel_timeout, self.process, self.turn_id)
         for _, ident in list(self.permissions):
             self.send(id=ident, result={"outcome": {"outcome": "cancelled"}})
             if not self.process:

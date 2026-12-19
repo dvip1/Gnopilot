@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import shutil
 
+from .const import AGENT_TIMEOUT, ENV_ALLOWLIST
+
 
 @dataclass(frozen=True)
 class Driver:
@@ -14,7 +16,7 @@ class Driver:
     login: tuple[str, ...] = ()
     install: tuple[str, ...] = ()
     install_hint: str = ""
-    timeout: int = 60
+    timeout: int = AGENT_TIMEOUT
 
     def resolve(self):
         if not self.command:
@@ -33,6 +35,19 @@ DRIVERS = {
 }
 
 
+PROVIDER_PREFIX = "api:"
+
+
+def register_providers(providers):
+    """Offer each configured API provider as an agent, replacing earlier registrations."""
+    from . import api_agent  # Imported here: the doctor reads DRIVERS without GObject.
+    for ident in [i for i in DRIVERS if i.startswith(PROVIDER_PREFIX)]:
+        del DRIVERS[ident]
+    for ident, provider in providers.items():
+        DRIVERS[PROVIDER_PREFIX + ident] = Driver(PROVIDER_PREFIX + ident, provider.name,
+                                                  api_agent.command(ident))
+
+
 def driver_name(instance_id):
     driver = DRIVERS.get(instance_id)
     return driver.name if driver else str(instance_id)
@@ -40,12 +55,7 @@ def driver_name(instance_id):
 
 def environment():
     # Keep the desktop bus and display available. Pass no provider credentials.
-    keep = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM",
-            "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
-            "SSH_AUTH_SOCK", "TMPDIR", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
-            "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_CACHE_HOME",
-            "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_CURRENT_DESKTOP"}
-    return {k: v for k, v in os.environ.items() if k in keep or k.startswith("LC_")}
+    return {k: v for k, v in os.environ.items() if k in ENV_ALLOWLIST or k.startswith("LC_")}
 
 
 def records(items):

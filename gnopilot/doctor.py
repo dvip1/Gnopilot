@@ -14,6 +14,8 @@ FIXES = {
     'broken_release': 'Re-run the installer with --rollback or reinstall from a complete archive.',
     'interrupted': 'Re-run the installer with --recover before upgrading.',
     'missing_cli': 'Install the selected agent with its vendor instructions or use local actions.',
+    'missing_pydantic': 'Install Pydantic 2 for the system Python (python3-pydantic).',
+    'missing_libsecret': 'Install libsecret introspection data to save API keys in GNOME Keyring.',
 }
 
 
@@ -31,8 +33,18 @@ def report():
             gi.require_version('Adw', '1')
         except ValueError:
             result['checks'].append('missing_typelib')
+        try:
+            gi.require_version('Secret', '1')
+        except ValueError:
+            result['checks'].append('missing_libsecret')
     except (ImportError, ValueError):
         result['checks'].append('missing_gi')
+    try:
+        import pydantic
+        if not pydantic.VERSION.startswith('2.'):
+            raise ImportError
+    except ImportError:
+        result['checks'].append('missing_pydantic')
 
     data = Path(os.getenv('XDG_DATA_HOME') or Path.home() / '.local/share')
     root = data / 'gnopilot'

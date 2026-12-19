@@ -17,11 +17,14 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Adw, Gtk, GLib, Gio, Gdk
 from gnopilot.desktop import Desktop
+from gnopilot.preferences import Preferences
+from gnopilot.settings import Settings
 
 
 class DesktopTests(unittest.TestCase):
     def setUp(self):
         self.app = app = Desktop()
+        app.settings = Settings()
         app.window = Mock()
         app.generation = 0
         app._modals = set()
@@ -205,6 +208,7 @@ for (const scenario of ['changed', 'locked', 'clipboard', 'success']) {
 class DesktopGuiTests(unittest.TestCase):
     def test_unsupported_image_stays_in_draft(self):
         app = Desktop()
+        app.settings = Settings()
         app.chips = Adw.WrapBox()
         app.items = []
         app.backend = Mock(initialized=True)
@@ -223,6 +227,7 @@ class DesktopGuiTests(unittest.TestCase):
 
     def test_preview_reopens_and_removes(self):
         app = Desktop()
+        app.settings = Settings()
         app._modals = set()
         app.editor = Gtk.TextView()
         app.chips = Adw.WrapBox()
@@ -258,29 +263,33 @@ class DesktopGuiTests(unittest.TestCase):
 
     def test_preferences(self):
         app = Desktop()
+        app.settings = Settings()
         app._modals = set()
         app.window = Adw.Window()
         app.editor = Gtk.TextView()
         app.window.set_content(app.editor)
         app.window.present()
-        app.config = GLib.KeyFile()
         app.card_host = Mock(ready=False, checking=False)
-        app.card_host.enabled.side_effect = lambda: app.get_setting('visuals')
-        app.style = app.update_motion = Mock()
+        app.card_host.enabled.side_effect = lambda: app.settings.replies.visuals
+        app.style = app.update_motion = app.set_reading_width = Mock()
         app.show_setup = Mock()
         def rows(widget):
-            for child in widget:
-                if isinstance(child, Adw.ActionRow):
+            child = widget.get_first_child()
+            while child:
+                if isinstance(child, Adw.PreferencesRow):
                     yield child
                 yield from rows(child)
+                child = child.get_next_sibling()
         try:
             with tempfile.TemporaryDirectory() as folder:
                 app.preferences_path = Path(folder) / 'settings.ini'
                 app.preferences()
                 dialog = app.window.get_visible_dialog()
-                self.assertIsInstance(dialog, Adw.PreferencesDialog)
+                self.assertIsInstance(dialog, Preferences)
                 self.assertTrue(app.modal)
                 controls = {row.get_title(): row for row in rows(dialog)}
+                # Shortcuts have their own window; Preferences only links to it.
+                self.assertNotIn('Quit', controls)
                 visuals = controls['Request visual replies']
                 interactive = controls['Allow interactive illustrations']
                 visuals.set_active(False)
@@ -290,12 +299,22 @@ class DesktopGuiTests(unittest.TestCase):
                 self.assertTrue(interactive.get_sensitive())
                 app.card_host.probe.assert_called_once()
                 self.assertTrue(app.preferences_path.is_file())
+                self.assertEqual(oct(app.preferences_path.stat().st_mode & 0o777), '0o600')
+                self.assertTrue(Settings.load(app.preferences_path).replies.visuals)
+                # A value the model refuses is marked and never saved.
+                endpoint = controls['Endpoint URL']
+                endpoint.set_text('http://example.com/transcribe')
+                endpoint.emit('apply')
+                self.assertTrue(endpoint.has_css_class('error'))
+                self.assertTrue(app.settings.voice.endpoint.startswith('https://'))
+                controls['Reading width'].set_value(900)
+                app.set_reading_width.assert_called_with(900)
                 app.preferences_path = Path(folder)
-                with patch('gnopilot.desktop.subprocess.Popen', side_effect=OSError), \
-                        patch.object(dialog, 'add_toast') as add:
+                with patch('gnopilot.preferences.subprocess.Popen', side_effect=OSError), \
+                        patch.object(dialog, 'toast') as toast:
                     controls['Global shortcuts'].emit('activated')
                     visuals.set_active(False)
-                    self.assertEqual(add.call_count, 2)
+                    self.assertEqual(toast.call_count, 2)
                 controls['Agents and models'].emit('activated')
                 loop = GLib.MainLoop()
                 GLib.timeout_add(600, loop.quit)
@@ -307,6 +326,7 @@ class DesktopGuiTests(unittest.TestCase):
 
     def test_notice_action_dismissal(self):
         app = Desktop()
+        app.settings = Settings()
         app.generation = 0
         app.reveal = Gtk.Revealer()
         app.note = Gtk.Label()

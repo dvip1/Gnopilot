@@ -73,7 +73,7 @@ While Hermes works, the send button becomes a red stop button. Consecutive compl
 
 Use **Copy code** for a single fenced block or **Copy** for the full answer. With the extension, **Paste…** offers a preview and destination confirmation. **Edit prompt** restores the latest prompt and attachments. **Retry** sends them again as a new turn and asks for confirmation if the previous turn used tools. Neither action overwrites a different draft.
 
-The launcher follows GNOME's animation setting. You can also turn off **Launcher animations** in Preferences. This turns off all launcher motion, including the opening transition, message entrances and Pip’s wing motion.
+The launcher follows GNOME's animation setting. You can also turn off **Animations** in Preferences → Appearance. This turns off all launcher motion, including the opening transition, message entrances and Pip’s wing motion.
 
 | Shortcut or action | What happens |
 | --- | --- |
@@ -88,7 +88,8 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 | F11 | Enter or leave fullscreen |
 | Ctrl+E | Open the app window, or collapse it back to the launcher |
 | Ctrl+P | Keep the launcher visible on focus loss. The extension also keeps it above other windows. |
-| Ctrl+, | Preferences for appearance, motion, dismissal, notifications and shortcut settings |
+| Ctrl+, | Preferences: appearance and app themes, layout, agents, API providers, replies, voice, capture and privacy |
+| Ctrl+? | Keyboard shortcuts |
 | Ctrl+Q | Quit the launcher and close the session |
 | `= (45 + 5) * 3` | Calculate locally. Enter copies the result. |
 | `/open firefox` | Launch a matching application locally |
@@ -96,6 +97,14 @@ The launcher follows GNOME's animation setting. You can also turn off **Launcher
 | `/skill` | Choose an installed skill to insert a request into the prompt |
 | `/tools`, `/context`, `/compress`, `/help` | Run a Hermes command |
 | `/copy`, `/replace` | Copy the latest answer or confirm a paste back into the previous window with the extension |
+
+## API providers and keys
+
+Besides ACP agents, you can chat with an API provider: Anthropic, or any OpenAI-compatible service, including a local one such as Ollama. Add it in **Preferences → API Providers**. It then appears as an agent. API providers answer in text only and can't run tools. Anthropic providers need the Anthropic Python SDK (`python3-anthropic` or `pip install anthropic`).
+
+API keys for providers and hosted dictation live only in GNOME Keyring, through libsecret. Gnopilot never writes them to `settings.ini`, command lines, the environment or logs. It never shows a saved key again, and it never follows a redirect with a key. Provider and dictation addresses must use https, or http for a service on this computer. Without a keyring, keys can't be saved.
+
+Settings are in `~/.config/gnopilot/settings.ini`, readable only by you. Earlier settings files are migrated when Gnopilot starts.
 
 ## Context and permissions
 

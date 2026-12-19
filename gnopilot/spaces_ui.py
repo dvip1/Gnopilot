@@ -32,7 +32,7 @@ def _heading(title, aside=None):
 
 
 def _tag(text, accent=False):
-    classes = ["space-tag"]
+    classes = ["space-tag", "caption-heading"]
     if accent:
         classes.append("accent")
     return Gtk.Label(label=text, valign=CENTER, css_classes=classes)
@@ -201,7 +201,7 @@ class SpacesUI:
 
     def append_filed_pill(self, markup, *, icon_name="folder-symbolic", on_view=True,
                           on_change=False, on_undo=None):
-        pill = Gtk.Box(spacing=6, halign=Gtk.Align.START, css_classes=["filed", "arrive"])
+        pill = Gtk.Box(spacing=6, halign=Gtk.Align.START, css_classes=["filed", "arrive", "caption"])
         pill.append(Gtk.Image(icon_name=icon_name, pixel_size=14, css_classes=["filed-icon"]))
         lbl = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, max_width_chars=52)
         lbl.set_markup(markup)
@@ -587,7 +587,7 @@ class SpacesUI:
                 use_markup=False,
                 expanded=(idx == len(layers) - 1),
             )
-            badge = Gtk.Label(label=str(idx + 1), valign=CENTER, css_classes=["layer-num"])
+            badge = Gtk.Label(label=str(idx + 1), valign=CENTER, css_classes=["layer-num", "caption-heading"])
             exp.add_prefix(badge)
 
             body = Gtk.Box(orientation=VERTICAL, spacing=6, margin_top=6, margin_bottom=8,
@@ -601,7 +601,7 @@ class SpacesUI:
                 bottom_margin=6,
                 left_margin=8,
                 right_margin=8,
-                css_classes=["readme-view"],
+                css_classes=["readme-view", "caption"],
             )
             tv.get_buffer().set_text(text or "(empty)")
             sc = Gtk.ScrolledWindow(child=tv, hscrollbar_policy=Gtk.PolicyType.NEVER,

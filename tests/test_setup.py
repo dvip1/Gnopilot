@@ -9,6 +9,7 @@ from gnopilot import doctor
 from gnopilot.launcher import Launcher, GLib, Gdk, Adw, VISUAL_HINT
 from gnopilot.agents import DRIVERS, Driver
 from gnopilot.onboarding import catalog_path, load_catalogs
+from gnopilot.settings import Settings
 
 
 def action_rows(widget):
@@ -50,8 +51,7 @@ def run():
             yield
         assert app.local_only and app.input() == "Synthetic draft"
         assert app.agent_label.get_label() == "Local", app.agent_label.get_label()
-        app.config = GLib.KeyFile()
-        app.config.load_from_file(str(app.preferences_path), GLib.KeyFileFlags.NONE)
+        app.settings = Settings.load(app.preferences_path)
         app.local_only = False
         app.init_agents()
         assert app.local_only and not app.backend.process
@@ -136,7 +136,7 @@ def run():
         rows = list(app.popover_rows["model"])
         app.popover_rows["model"].emit("row-activated", rows[1])
         assert app.backend.preferred_config["model"] == "b" and pill_text(app) == "Second · High"
-        assert app.config.get_string("agent:agy", "model") == "b"
+        assert Settings.load(app.preferences_path).agent["agy"].model == "b"
         app.popover_rows["mode"].buttons["plan"].set_active(True)
         assert app.backend.preferred_config["mode"] == "plan" and "Mode: Plan" in app.agent_button.get_tooltip_text()
         app.popover_rows["mode"].buttons["default"].set_active(True)
@@ -152,7 +152,7 @@ def run():
         assert app.chips.get_first_child().image_warning.get_visible()
         app.remove_item(None, app.items[0])
         # 4.4 Bridge OSError fallback completes turn with text without resending.
-        app.config.set_boolean("settings", "display-bridge", True)
+        app.settings.replies.display_bridge = True
         with patch("gnopilot.launcher.Bridge", side_effect=OSError("no socket")):
             app.prepare_bridge()
             assert not app.backend.mcp_servers
@@ -180,7 +180,7 @@ def run():
         while app.backend.pending:
             yield
         assert app.backend.status.thought_level == "low" and pill_text(app) == "First · Low"
-        assert app.config.get_string("agent:agy", "thought_level") == "low"
+        assert Settings.load(app.preferences_path).agent["agy"].thought_level == "low"
         app.popover_rows["thought_level"].buttons["high"].set_active(True)
         while app.backend.pending:
             yield

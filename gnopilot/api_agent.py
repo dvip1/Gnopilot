@@ -1,0 +1,273 @@
+"""A minimal ACP agent that chats with an API provider: Anthropic, or any OpenAI-compatible service.
+
+The launcher starts it like any other agent, with only the provider's id as an argument. It reads
+the provider's address and models from settings.ini and its key from the keyring when it sends a
+request, so the key never appears in argv, the environment, settings or the protocol stream.
+It answers in text and runs no tools.
+"""
+import json
+from pathlib import Path
+import sys
+import threading
+import urllib.error
+import urllib.request
+import uuid
+
+from . import const, credentials
+from .settings import Settings
+
+# Started as `python -c BOOT <package root> <provider id>`, so it needs no PYTHONPATH.
+BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from gnopilot.api_agent import main; main(sys.argv[2])"
+PACKAGE_ROOT = str(Path(__file__).resolve().parents[1])
+
+
+def command(ident):
+    return (sys.executable, "-c", BOOT, PACKAGE_ROOT, ident)
+
+
+class ProviderError(Exception):
+    """A message that is safe to show: it never contains the key or a full response body."""
+
+
+def status_message(status, detail=""):
+    if status in (401, 403):
+        return "The provider refused the API key. Replace it in Preferences → API Providers."
+    if status == 429:
+        return "The provider is rate limiting requests. Try again shortly."
+    if status == 404:
+        return "The provider doesn't know this model or address. Check them in Preferences."
+    return f"Provider error {status}. {detail[:200]}".strip()
+
+
+def content_blocks(prompt, kind):
+    """ACP prompt blocks as provider content: text, small text files inline, images."""
+    blocks = []
+    for block in prompt:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            blocks.append({"type": "text", "text": block["text"]})
+        elif block.get("type") == "resource_link" and isinstance(block.get("uri"), str):
+            blocks.append({"type": "text", "text": linked_file(block["uri"])})
+        elif block.get("type") == "image" and isinstance(block.get("data"), str):
+            mime = block.get("mimeType", "image/png")
+            if kind == "anthropic":
+                blocks.append({"type": "image", "source": {"type": "base64", "media_type": mime,
+                                                           "data": block["data"]}})
+            else:
+                blocks.append({"type": "image_url",
+                               "image_url": {"url": f"data:{mime};base64,{block['data']}"}})
+    return blocks
+
+
+def linked_file(uri):
+    path = Path(urllib.request.url2pathname(uri.removeprefix("file://")))
+    try:
+        text = path.read_bytes()[:512 * 1024].decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return f"Attached file path: {path}"
+    return f"Attached file {path}:\n```\n{text}\n```"
+
+
+def stream_anthropic(provider, key, model, system, history, cancelled):
+    try:
+        import anthropic
+    except ImportError:
+        raise ProviderError("Install the Anthropic Python SDK (python3-anthropic or pip install anthropic).")
+    client = anthropic.Anthropic(api_key=key, base_url=provider.base_url,
+                                 timeout=const.PROVIDER_TIMEOUT, max_retries=2)
+    request = dict(model=model, max_tokens=const.PROVIDER_MAX_TOKENS, messages=history)
+    if system:
+        request["system"] = system
+    if model in const.ANTHROPIC_FALLBACK_MODELS:
+        stream = client.beta.messages.stream(betas=[const.ANTHROPIC_FALLBACK_BETA], fallbacks="default",
+                                             **request)
+    else:
+        stream = client.messages.stream(**request)
+    try:
+        with stream as events:
+            for text in events.text_stream:
+                if cancelled.is_set():
+                    return
+                yield text
+            if events.get_final_message().stop_reason == "refusal":
+                yield "\n\n_The model declined this request._"
+    except anthropic.AuthenticationError:
+        raise ProviderError(status_message(401))
+    except anthropic.PermissionDeniedError:
+        raise ProviderError(status_message(403))
+    except anthropic.RateLimitError:
+        raise ProviderError(status_message(429))
+    except anthropic.APIStatusError as error:
+        raise ProviderError(status_message(error.status_code, error.message))
+    except anthropic.APIConnectionError:
+        raise ProviderError("Can't reach the provider. Check your connection and its address.")
+
+
+def stream_openai(provider, key, model, system, history, cancelled):
+    messages = ([{"role": "system", "content": system}] if system else []) + history
+    body = json.dumps({"model": model, "messages": messages, "stream": True}).encode()
+    request = urllib.request.Request(provider.base_url + "/chat/completions", data=body, method="POST",
+                                     headers={"Authorization": f"Bearer {key}",
+                                              "Content-Type": "application/json",
+                                              "Accept": "text/event-stream"})
+    try:
+        response = credentials.open_with_key(request, timeout=const.PROVIDER_TIMEOUT)
+    except urllib.error.HTTPError as error:
+        raise ProviderError(status_message(error.code, error_detail(error)))
+    except (urllib.error.URLError, OSError):
+        raise ProviderError("Can't reach the provider. Check your connection and its address.")
+    with response:
+        for raw in response:
+            if cancelled.is_set():
+                return
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                return
+            try:
+                choice = json.loads(data)["choices"][0]
+            except (ValueError, KeyError, IndexError, TypeError):
+                continue
+            text = (choice.get("delta") or {}).get("content")
+            if isinstance(text, str) and text:
+                yield text
+
+
+def error_detail(error):
+    try:
+        message = json.loads(error.read(4096))["error"]["message"]
+        return message if isinstance(message, str) else ""
+    except (ValueError, KeyError, TypeError, OSError):
+        return ""
+
+
+STREAMS = {"anthropic": stream_anthropic, "openai": stream_openai}
+
+
+def system_prompt(params):
+    meta = params.get("_meta")
+    try:
+        text = meta["antigravity"]["systemPrompt"]["append"]
+    except (KeyError, TypeError):
+        return ""
+    return text if isinstance(text, str) else ""
+
+
+class Session:
+    def __init__(self, model, system=""):
+        self.model = model
+        self.system = system
+        self.history = []
+        self.cancelled = threading.Event()
+        self.worker = None
+
+
+class Agent:
+    def __init__(self, ident, output=sys.stdout):
+        self.ident = ident
+        self.output = output
+        self.lock = threading.Lock()
+        self.sessions = {}
+        settings = Settings.load()
+        self.provider = settings.provider.get(ident)
+
+    def send(self, **message):
+        line = json.dumps({"jsonrpc": "2.0", **message}) + "\n"
+        with self.lock:
+            self.output.write(line)
+            self.output.flush()
+
+    def reply(self, ident, result=None, error=None):
+        if error is not None:
+            self.send(id=ident, error={"code": -32000 if "API key" in error else -32603, "message": error})
+        else:
+            self.send(id=ident, result=result or {})
+
+    def models(self, session):
+        return {"availableModels": [{"modelId": m, "name": m} for m in self.provider.models],
+                "currentModelId": session.model}
+
+    def handle(self, message):
+        method, ident = message.get("method"), message.get("id")
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        session = self.sessions.get(params.get("sessionId"))
+        if method == "initialize":
+            self.reply(ident, {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "gnopilot-api", "version": "1"},
+                "agentCapabilities": {"loadSession": False,
+                                      "promptCapabilities": {"image": True, "embeddedContext": False},
+                                      "sessionCapabilities": {"close": {}},
+                                      # The launcher's system prompt channel, shared with Antigravity.
+                                      "_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
+                "authMethods": [],
+            })
+        elif method == "session/new":
+            if self.provider is None:
+                self.reply(ident, error="This provider was removed. Choose another agent.")
+                return
+            session_id = uuid.uuid4().hex
+            session = self.sessions[session_id] = Session(self.provider.models[0], system_prompt(params))
+            self.reply(ident, {"sessionId": session_id, "models": self.models(session)})
+        elif method == "session/set_model" and session and params.get("modelId") in self.provider.models:
+            session.model = params["modelId"]
+            self.reply(ident)
+        elif method == "session/prompt" and session and not session.worker:
+            session.cancelled.clear()
+            session.worker = threading.Thread(target=self.prompt, daemon=True,
+                                              args=(ident, params["sessionId"], session, params.get("prompt")))
+            session.worker.start()
+        elif method == "session/cancel" and session:
+            session.cancelled.set()
+        elif method == "session/close" and session:
+            session.cancelled.set()
+            self.sessions.pop(params["sessionId"], None)
+            self.reply(ident)
+        elif ident is not None:
+            self.send(id=ident, error={"code": -32601, "message": "Unsupported method"})
+
+    def prompt(self, ident, session_id, session, prompt):
+        provider = self.provider
+        content = content_blocks(prompt if isinstance(prompt, list) else [], provider.kind)
+        session.history.append({"role": "user", "content": content})
+        del session.history[:-const.PROVIDER_MAX_HISTORY]
+        while session.history and session.history[0]["role"] != "user":
+            session.history.pop(0)
+        answer = []
+        try:
+            key = credentials.lookup(credentials.provider_id(self.ident))
+            for text in STREAMS[provider.kind](provider, key, session.model, session.system,
+                                               session.history, session.cancelled):
+                answer.append(text)
+                self.send(method="session/update", params={
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
+                })
+        except (ProviderError, LookupError, credentials.KeyringUnavailable) as error:
+            session.history.pop()
+            session.worker = None
+            self.reply(ident, error=str(error))
+            return
+        if answer:
+            session.history.append({"role": "assistant", "content": "".join(answer)})
+        else:
+            session.history.pop()
+        session.worker = None
+        self.reply(ident, {"stopReason": "cancelled" if session.cancelled.is_set() else "end_turn"})
+
+    def run(self, lines):
+        for line in lines:
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                self.handle(message)
+
+
+def main(ident):
+    Agent(ident).run(sys.stdin)
+
