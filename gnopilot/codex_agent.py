@@ -37,7 +37,8 @@ class CodexAgent(NativeAgent):
                                                        "capabilities": {"experimentalApi": True}})
         await self.wire.send({"method": "initialized"})
         await self.check_account()
-        return self.capabilities(str(init.get("userAgent", "")).split("/")[-1].split(" ")[0], self.auth)
+        return self.capabilities(str(init.get("userAgent", "")).split("/")[-1].split(" ")[0], self.auth,
+                                 subagents=True)
 
     async def check_account(self):
         account = await self.wire.request("account/read", {})
@@ -140,12 +141,85 @@ class CodexAgent(NativeAgent):
             self.update("session_info_update", title=thread.get("name") or thread.get("preview"))
         return {"sessionId": self.session, **self.options()}
 
+    def emit_subagent(self, item, *, replay=False):
+        """Translate verified Codex collabAgentToolCall / subAgentActivity items without polluting parent chat."""
+        if not self.session:
+            return
+        kind = item.get("type")
+        if kind == "collabAgentToolCall":
+            sender = item.get("senderThreadId")
+            if isinstance(sender, str) and sender and sender != self.session:
+                return
+            tool = str(item.get("tool") or "")
+            call_id = str(item.get("id") or "")
+            call_status = str(item.get("status") or "")
+            receivers = [r for r in (item.get("receiverThreadIds") or []) if isinstance(r, str) and r]
+            states = mapping(item.get("agentsStates"))
+            prompt = item.get("prompt") if isinstance(item.get("prompt"), str) else ""
+            model = item.get("model") if isinstance(item.get("model"), str) else ""
+            targets = list(dict.fromkeys([*receivers, *(k for k in states if isinstance(k, str) and k)]))
+            if not targets:
+                if tool == "spawnAgent" and call_id:
+                    self.update(
+                        "subagent_update",
+                        provider="codex",
+                        parentSessionId=self.session,
+                        subagentId=f"pending:{call_id}",
+                        callId=call_id,
+                        itemType="collabAgentToolCall",
+                        tool=tool,
+                        callStatus=call_status,
+                        agentStatus="",
+                        prompt=prompt[:4000],
+                        model=model[:120],
+                        message="",
+                        replay=bool(replay),
+                    )
+                return
+            for child_id in targets:
+                agent_state = mapping(states.get(child_id))
+                agent_status = agent_state.get("status") if isinstance(agent_state.get("status"), str) else ""
+                message = agent_state.get("message") if isinstance(agent_state.get("message"), str) else ""
+                self.update(
+                    "subagent_update",
+                    provider="codex",
+                    parentSessionId=self.session,
+                    subagentId=child_id,
+                    callId=call_id,
+                    itemType="collabAgentToolCall",
+                    tool=tool,
+                    callStatus=call_status,
+                    agentStatus=agent_status,
+                    prompt=prompt[:4000],
+                    model=model[:120],
+                    message=message[:8000],
+                    replay=bool(replay),
+                )
+        elif kind == "subAgentActivity":
+            agent_id = item.get("agentThreadId")
+            if not isinstance(agent_id, str) or not agent_id:
+                return
+            self.update(
+                "subagent_update",
+                provider="codex",
+                parentSessionId=self.session,
+                subagentId=agent_id,
+                callId=str(item.get("id") or ""),
+                itemType="subAgentActivity",
+                activityKind=str(item.get("kind") or ""),
+                agentPath=str(item.get("agentPath") or "")[:160],
+                model=str(item.get("model") or "")[:120],
+                replay=bool(replay),
+            )
+
     def replay_item(self, item):
         if item.get("type") == "userMessage":
             self.text("\n".join(str(x.get("text", "")) for x in records(item.get("content"))
                                 if x.get("type") == "text"), "user_message_chunk")
         elif item.get("type") == "agentMessage":
             self.text(item.get("text", ""))
+        elif item.get("type") in ("collabAgentToolCall", "subAgentActivity"):
+            self.emit_subagent(item, replay=True)
 
     async def replay(self, thread):
         # Modern app servers paginate history; older releases may return all turns at resume.
@@ -270,9 +344,19 @@ class CodexAgent(NativeAgent):
         status = "failed" if item.get("status") in ("failed", "declined", "error") else "completed" if complete else "in_progress"
         initial = ident not in self.tools
         self.tools.add(ident)
+        raw = item.get("arguments") or item.get("changes")
+        tool_kind = None
+        locations = []
+        if kind == "commandExecution":
+            raw = {key: item[key] for key in ("cwd", "command", "exitCode") if key in item}
+            tool_kind = "execute"
+        elif kind == "fileChange":
+            tool_kind = "edit"
+            locations = [{"path": change["path"]} for change in records(item.get("changes"))[:2]
+                         if isinstance(change.get("path"), str)]
         self.tool(ident, title, status, initial=initial,
                   output=item.get("aggregatedOutput") or self.tool_outputs.get(ident) or item.get("result") or item.get("error"),
-                  raw=item.get("arguments") or item.get("changes"))
+                  raw=raw, kind=tool_kind, locations=locations)
         if complete:
             self.tool_outputs.pop(ident, None)
             self.tool_output_times.pop(ident, None)
@@ -290,7 +374,15 @@ class CodexAgent(NativeAgent):
                 self.launch(self.wire.send({"id": message["id"], "error": {
                     "code": -32601, "message": "Operation not supported by this client."}}))
             return
-        if params.get("threadId") != self.session or self.prompt_id is None:
+        if not self.session or params.get("threadId") != self.session:
+            return
+        item = mapping(params.get("item"))
+        if method in ("item/started", "item/completed") and item.get("type") in (
+                "collabAgentToolCall", "subAgentActivity"):
+            # Child activity can outlive the prompt. Only accept parent-scoped activity here.
+            self.emit_subagent(item)
+            return
+        if self.prompt_id is None:
             return
         turn = params.get("turnId")
         if self.turn and turn and turn != self.turn:
@@ -312,7 +404,7 @@ class CodexAgent(NativeAgent):
                         self.tool_output_times[ident] = now
                         self.tool(ident, output=output)
         elif method in ("item/started", "item/completed"):
-            self.item(mapping(params.get("item")), method.endswith("completed"))
+            self.item(item, method.endswith("completed"))
         elif method == "turn/completed":
             finished = mapping(params.get("turn"))
             if self.turn and finished.get("id") != self.turn:

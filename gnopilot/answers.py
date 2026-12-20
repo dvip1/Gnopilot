@@ -187,10 +187,17 @@ def parse_file_link(url, base_dir=None):
     elif (url.startswith("/") and not url.startswith("//") or url.startswith("~/")
           or (base_dir is not None and not url.startswith(("/", "#")) and "://" not in url)):
         raw_path = url
-        m = PATH_LINE_SUFFIX.search(raw_path)
-        if m:
-            line_suffix = m[1]
-            raw_path = raw_path[:m.start()]
+        if "#" in raw_path:
+            head, frag = raw_path.split("#", 1)
+            m = LINE_FRAGMENT.match(frag)
+            if m:
+                line_suffix = f"{m[1]}-{m[2]}" if m[2] else m[1]
+                raw_path = head
+        if not line_suffix:
+            m = PATH_LINE_SUFFIX.search(raw_path)
+            if m:
+                line_suffix = m[1]
+                raw_path = raw_path[:m.start()]
     else:
         return None
     if not raw_path or "\x00" in raw_path:
@@ -1790,14 +1797,16 @@ class SelectionManager:
 
 
 class AnswerView(Gtk.Box):
-    def __init__(self, text, notice, host=None, replay=False, base_dir=None):
+    def __init__(self, text, notice, host=None, replay=False, base_dir=None, on_open_file=None):
         self.host = host
         super().__init__(orientation=VERTICAL, spacing=8,
                          css_classes=["answer-view", "arrive"] if not text else ["answer-view"])
         self.notice = notice
         self.base_dir = base_dir
+        self.on_open_file = on_open_file
         self._file_lookup = lru_cache(maxsize=128)(existing_local_path)
         self._pending_file_links = WeakKeyDictionary()
+        self._file_link_sources = WeakKeyDictionary()
         self._streaming = False
         self.files = {}
         self.parts = []
@@ -1825,14 +1834,26 @@ class AnswerView(Gtk.Box):
 
     def _set_inline(self, label, text, flow=False):
         self._pending_file_links.pop(label, None)
+        self._file_link_sources.pop(label, None)
 
-        def defer_file_lookup(_path):
-            self._pending_file_links[label] = (text, flow)
-            return None
+        def lookup(path):
+            self._file_link_sources[label] = (text, flow)
+            if self._streaming:
+                self._pending_file_links[label] = (text, flow)
+                return None
+            return self._file_lookup(path)
 
-        lookup = defer_file_lookup if self._streaming else self._file_lookup
         label.set_markup(inline_markup(text, links=True, flow=flow, file_lookup=lookup,
                                        base_dir=self.base_dir))
+
+    def set_link_base(self, directory):
+        if self.base_dir == directory:
+            return
+        self.base_dir = directory
+        self._file_lookup.cache_clear()
+        for label, (text, flow) in list(self._file_link_sources.items()):
+            if label.is_ancestor(self):
+                self._set_inline(label, text, flow)
 
     def _fragment(self, *, spacing=6):
         box = Gtk.Box(orientation=VERTICAL, spacing=spacing, hexpand=True)
@@ -2011,12 +2032,20 @@ class AnswerView(Gtk.Box):
     def activate_link(self, widget, uri):
         if not uri.startswith(FILE_SCHEME):
             return False
-        raw = unquote(urlsplit(uri).path)
+        parsed = urlsplit(uri)
+        raw = unquote(parsed.path)
         if not raw or "\x00" in raw or any(ord(c) < 32 for c in raw):
             return True
+        line = 1
+        if parsed.fragment:
+            m = LINE_FRAGMENT.match(parsed.fragment)
+            if m:
+                line = max(1, int(m.group(1)))
         path = existing_local_path(Path(raw))
         if path is None:
             self.notice(f"File not found: {Path(raw).name}")
+            return True
+        if path.is_file() and self.on_open_file is not None and self.on_open_file(path, line):
             return True
         context = widget.get_display().get_app_launch_context()
         try:
@@ -2156,8 +2185,11 @@ class ToolRun(Gtk.Box):
 
 class Answers:
     def answer_view(self, text="", replay=False):
+        base_dir = (self.workspace_base_dir(replay=replay) if hasattr(self, "workspace_base_dir")
+                    else (None if replay else self.backend.cwd))
+        on_open_file = getattr(self, "open_workspace_file_link", None)
         return AnswerView(text, self.notice, self.card_host, replay,
-                          base_dir=None if replay else self.backend.cwd)
+                          base_dir=base_dir, on_open_file=on_open_file)
 
     def update_tool(self, call):
         ident = call["toolCallId"]
@@ -2176,3 +2208,4 @@ class Answers:
         status = card.update(call, self.root.has_css_class("motion"))
         if len(run.cards) > 1 and card.completed() != was_done:
             run.regroup()
+        return card.data

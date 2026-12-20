@@ -507,24 +507,33 @@ class Palette:
         self.hint.set_label('Ask a follow-up…')
         self.changed()
         self.prepare_bridge()
+        raw_cwd = item.get('cwd')
+        project = item.get('workspace')
+        self._agent_workspace = Path(project) if isinstance(project, str) and Path(project).is_absolute() else None
+        explicit_cwd = isinstance(raw_cwd, str) and bool(raw_cwd.strip())
+        if hasattr(self, "sync_workspace"):
+            self.sync_workspace(cwd=raw_cwd if explicit_cwd else None, is_replay=True, explicit_cwd=explicit_cwd)
+        if getattr(self, "workspace", None) is not None:
+            self.workspace.reset_subagent_session(item['instance'], item['sessionId'])
         self.backend.browse(item['sessionId'], item.get('cwd'))
         return True
 
     def quick_key(self, key, mods):
         action = local_action(key, mods)
         modifiers = mods & Gtk.accelerator_get_default_mod_mask()
+        in_workspace = hasattr(self, "focus_in_workspace") and self.focus_in_workspace()
         if key == Gdk.KEY_Escape and self.recording:
             self.voice_end(True)
         elif key == Gdk.KEY_Escape and self.reveal.get_reveal_child():
             self.leave_search()
-        elif (self.paths and modifiers == Gdk.ModifierType.CONTROL_MASK
+        elif (not in_workspace and self.paths and modifiers == Gdk.ModifierType.CONTROL_MASK
               and key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)):
             selected = self.results.get_selected_row()
             path = self.paths[selected.get_index() if selected else 0]
             if self.add_file(Gio.File.new_for_path(str(path))):
                 self.recent_actions.appendleft('find')
                 self.leave_search()
-        elif (self.rows and not modifiers
+        elif (not in_workspace and self.rows and not modifiers
               and key in (Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Return, Gdk.KEY_KP_Enter)):
             self.navigate(key)
         elif action == 'voice':
@@ -537,6 +546,8 @@ class Palette:
             self.run_action('history')
         elif action == 'new':
             self.new_chat()
+        elif action == 'pin' and self.app_mode and hasattr(self, "workspace_browse"):
+            self.workspace_browse()
         elif action:
             callbacks = {'stop': self.stop, 'quit': self.quit, 'preferences': self.preferences,
                          'shortcuts': self.show_shortcuts,

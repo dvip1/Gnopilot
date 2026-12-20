@@ -142,12 +142,16 @@ class SpacesUI:
         # Header breadcrumb (Adw.SplitButton) in expanded app mode
         crumb = getattr(self, "space_crumb", None)
         if crumb is not None:
+            project = getattr(self, "_agent_workspace", None)
             if info:
                 if info.is_project:
                     text = f"{info.key} → {shorten_home(info.linked_repo)}"
                 else:
                     text = info.breadcrumb
                 icon = "emblem-symbolic-link-symbolic" if info.is_project else "folder-symbolic"
+            elif project is not None:
+                text = project.name
+                icon = "folder-symbolic"
             elif in_session:
                 text = "General"
                 icon = "user-home-symbolic"
@@ -156,7 +160,10 @@ class SpacesUI:
                 icon = "folder-symbolic"
             self.space_crumb_icon.set_from_icon_name(icon)
             self.space_crumb_label.set_label(text)
-            crumb.set_tooltip_text(f"Space: {text} — click to inspect context, arrow to change")
+            crumb.set_tooltip_text(
+                f"Working folder: {shorten_home(project)}" if project is not None
+                else f"Space: {text} — click to inspect context, arrow to change"
+            )
 
         # The expanded header already provides a space selector. Keep the composer chip
         # for compact new chats assigned to a topic.
@@ -191,6 +198,8 @@ class SpacesUI:
         if not self.backend.session:
             self.backend.set_cwd(effective_cwd(scratch, normalized) if normalized else None)
             self._space_context_sent = False
+            if hasattr(self, "sync_workspace"):
+                self.sync_workspace(cwd=self.backend.cwd, is_replay=False, explicit_cwd=True)
         else:
             if normalized != previous:
                 self._space_context_sent = False
@@ -249,7 +258,10 @@ class SpacesUI:
         if not getattr(self, "app_mode", False):
             self.set_app_mode(True)
         if getattr(self, "app_mode", False):
-            self.inner.set_show_sidebar(True)
+            if getattr(self, "workspace", None) is not None:
+                self.workspace.show_page("context")
+            else:
+                self.inner.set_show_sidebar(True)
             self.draw_context()
 
     # Inline quiet filing / context-updated pill in the thread
@@ -619,6 +631,10 @@ class SpacesUI:
                 )
                 repo_row.add_prefix(Gtk.Image(icon_name="folder-open-symbolic"))
                 repo_row.add_suffix(_tag("CWD"))
+                if getattr(self, "workspace", None) is not None and self.workspace.root.available:
+                    repo_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", css_classes=["dim-label"]))
+                    repo_row.set_activatable(True)
+                    repo_row.connect("activated", lambda *_: self.workspace.browse_files())
                 card.append(repo_row)
         else:
             row = Adw.ActionRow(

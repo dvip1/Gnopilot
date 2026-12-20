@@ -16,6 +16,7 @@ FIXES = {
     'missing_cli': 'Install the selected agent with its vendor instructions or use local actions.',
     'missing_pydantic': 'Install Pydantic 2 for the system Python (python3-pydantic).',
     'missing_libsecret': 'Install libsecret introspection data to save API keys in GNOME Keyring.',
+    'missing_gtksource': 'Install GtkSourceView 5 introspection data (gtksourceview5) for syntax-highlighted workspace file and diff views.',
 }
 
 
@@ -37,6 +38,10 @@ def report():
             gi.require_version('Secret', '1')
         except ValueError:
             result['checks'].append('missing_libsecret')
+        try:
+            gi.require_version('GtkSource', '5')
+        except ValueError:
+            result['checks'].append('missing_gtksource')
     except (ImportError, ValueError):
         result['checks'].append('missing_gi')
     try:

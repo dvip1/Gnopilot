@@ -130,7 +130,7 @@ doctor: ## Run offline diagnostics
 
 test: ## Run headless unit tests
 	"$(PYTHON)" tests/test_launcher.py
-	"$(PYTHON)" -m unittest tests.test_backend tests.test_native_agents tests.test_history tests.test_bridge tests.test_installer tests.test_spaces tests.test_settings tests.test_review_fixes
+	"$(PYTHON)" -m unittest tests.test_backend tests.test_native_agents tests.test_history tests.test_bridge tests.test_installer tests.test_spaces tests.test_settings tests.test_review_fixes tests.test_workspace
 	"$(PYTHON)" tests/test_interactions.py
 
 test-gui: ## Run GTK GUI regression tests on the current desktop

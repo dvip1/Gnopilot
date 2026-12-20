@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from gnopilot.actions import calculate, files, attachment, skills, hermes_home
+from gnopilot.spaces import strip_space_hint
 
 
 def fake():
@@ -53,7 +54,21 @@ def fake():
             emit(id=ident, result={})
         elif method == "session/prompt":
             prompt_id = ident
-            text = msg["params"]["prompt"][0]["text"].partition("\n\n[Launcher GUI formatting preference")[0]
+            body = msg["params"]["prompt"][0]["text"]
+            text = strip_space_hint(body).partition("\n\n[Launcher GUI formatting preference")[0]
+            if len(sys.argv) > 4 and text in ("hi", "work on Gnopilot", "check project changes", "switch to Sample"):
+                project = sys.argv[4] if text == "switch to Sample" else sys.argv[3]
+                if text in ("work on Gnopilot", "switch to Sample"):
+                    update("tool_call", title="pwd -P", toolCallId="pwd", status="in_progress",
+                           rawInput={"command": "pwd -P"})
+                    update("tool_call_update", toolCallId="pwd", status="completed", rawOutput=project)
+                elif text == "check project changes":
+                    assert project in body
+                    update("tool_call", title="git status", toolCallId="status", status="completed",
+                           rawInput={"command": "git status", "cwd": project})
+                chunk("Ready. [Project](project.py#L1)" if text == "work on Gnopilot" else "Ready.")
+                emit(id=ident, result=dict(stopReason="end_turn"))
+                continue
             if text == "visual example":
                 assert "hermes-html" in msg["params"]["prompt"][0]["text"]
                 chunk("```hermes-html\n<table data-view=\"bars\"><tr><th>Name</th><th>Hours</th></tr>")

@@ -334,6 +334,8 @@ class ClaudeAgent(NativeAgent):
             return
         if self.prompt_id is None:
             return
+        if message.get("parent_tool_use_id") is not None:
+            return
         if kind == "stream_event":
             event = mapping(message.get("event"))
             if event.get("type") == "message_start":
@@ -368,7 +370,14 @@ class ClaudeAgent(NativeAgent):
                     ident = block.get("id")
                     self.tools.add(ident)
                     raw = mapping(block.get("input"))
-                    self.tool(ident, str(raw.get("command") or block.get("name") or "Tool"), initial=True, raw=raw)
+                    name = block.get("name")
+                    locations = []
+                    kind = "execute" if name == "Bash" else None
+                    if name in ("Edit", "Write", "MultiEdit") and isinstance(raw.get("file_path"), str):
+                        kind = "edit"
+                        locations = [{"path": raw["file_path"]}]
+                    self.tool(ident, str(raw.get("command") or name or "Tool"), initial=True,
+                              raw=raw, kind=kind, locations=locations)
         elif kind == "user":
             for block in records(mapping(message.get("message")).get("content")):
                 if block.get("type") == "tool_result":

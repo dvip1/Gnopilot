@@ -8,16 +8,20 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
 from . import companion
-from .answers import AnswerView, export_file
-from .const import (CHATS_SIDEBAR_WIDTH, COMPACT_MIN_HEIGHT, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW, WINDOW_MIN_SIZE,
-                    WINDOW_SIZE)
-from .desktop import chip_icon, keycap
+from .answers import AnswerView, export_file, tool_text
+from .const import (CHATS_SIDEBAR_WIDTH, COMPACT_MIN_HEIGHT, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW,
+                    WINDOW_MIN_SIZE, WINDOW_SIZE, WORKSPACE_SIDEBAR_FRACTION)
+from .desktop import background, chip_icon, keycap
 from .palette import clear
 from .shortcuts import LOCAL
+from .workspace_files import is_external_document, resolve_within_root
+from .workspace_ui import WorkspacePane
+from .workspace_tracking import locate_project, tool_workspace
 
 VERTICAL = Gtk.Orientation.VERTICAL
 
@@ -110,6 +114,8 @@ class AppMode:
         self._chat_row_ids = ()
         self._context_key = None
         self._size_reset = False
+        self._workspace_is_replay = False
+        self._workspace_explicit_cwd = True
 
         sidebar = self.build_sidebar()
 
@@ -133,7 +139,7 @@ class AppMode:
         self.center_bar = Adw.HeaderBar(show_start_title_buttons=False, title_widget=self.app_title)
         self.panel_toggle = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic",
                                              valign=Gtk.Align.CENTER,
-                                             tooltip_text="What’s in this chat")
+                                             tooltip_text="Workspace")
         collapse = Gtk.Button(icon_name="focus-windows-symbolic", valign=Gtk.Align.CENTER,
                               tooltip_text="Collapse to launcher (Ctrl+E)")
         collapse.connect("clicked", lambda *_: self.set_app_mode(False))
@@ -149,23 +155,26 @@ class AppMode:
         center = Adw.ToolbarView(content=self.clamp)
         center.add_top_bar(self.center_bar)
 
-        # In this chat
+        # Workspace utility pane: Context, Files, Diff, Subagents
         self.context_box = Gtk.Box(orientation=VERTICAL, spacing=8, css_classes=["context"])
-        context_bar = Adw.HeaderBar(show_start_title_buttons=False,
-                                    title_widget=Adw.WindowTitle(title="In this chat"))
-        panel = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.context_box, vexpand=True,
-                                                           hscrollbar_policy=Gtk.PolicyType.NEVER))
-        panel.add_top_bar(context_bar)
+        self.workspace = WorkspacePane(self, self.context_box)
+        self.workspace_panel = self.workspace.widget
 
-        self.inner = Adw.OverlaySplitView(content=center, sidebar=panel, collapsed=False,
+        self.inner = Adw.OverlaySplitView(content=center, sidebar=self.workspace_panel, collapsed=False,
                                           sidebar_position=Gtk.PackType.END,
                                           min_sidebar_width=CONTEXT_PANEL_WIDTH[0],
-                                          max_sidebar_width=CONTEXT_PANEL_WIDTH[1])
+                                          max_sidebar_width=CONTEXT_PANEL_WIDTH[1],
+                                          sidebar_width_fraction=WORKSPACE_SIDEBAR_FRACTION)
         self.panel_toggle.bind_property("active", self.inner, "show-sidebar",
                                         GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
         # Window controls belong at the far right, on whichever pane is outermost.
-        self.inner.connect("notify::show-sidebar", lambda split, _: self.center_bar.set_show_end_title_buttons(
-            not split.get_show_sidebar()))
+        def sync_inner_sidebar(split, *_):
+            shown = split.get_show_sidebar()
+            self.center_bar.set_show_end_title_buttons(not shown)
+            if shown:
+                self.workspace.on_sidebar_shown()
+        self.inner.connect("notify::show-sidebar", sync_inner_sidebar)
+        sync_inner_sidebar(self.inner)
         self.app_layout = Adw.OverlaySplitView(sidebar=sidebar, content=self.inner, collapsed=False,
                                                min_sidebar_width=CHATS_SIDEBAR_WIDTH[0],
                                                max_sidebar_width=CHATS_SIDEBAR_WIDTH[1])
@@ -186,7 +195,7 @@ class AppMode:
         self.inner.connect("notify::show-sidebar", lambda *_: sync_overlays(self.inner, self.app_layout))
         # Narrow or tiled windows fold the side panes over the conversation instead of squeezing it.
         # This also covers the first frames of expanding, before the window has its new size.
-        for width, splits in ((1100, (self.inner,)), (820, (self.inner, self.app_layout))):
+        for width, splits in ((1140, (self.inner,)), (820, (self.inner, self.app_layout))):
             point = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(f"max-width: {width}sp"))
             for split in splits:
                 point.add_setter(split, "collapsed", True)
@@ -337,13 +346,105 @@ class AppMode:
             return
         self.editor.grab_focus()
 
+    def focus_in_workspace(self, widget=None):
+        panel = getattr(self, "workspace_panel", None)
+        if panel is None:
+            return False
+        target = widget if widget is not None else (self.window.get_focus() if self.window else None)
+        return target is panel or bool(target and target.is_ancestor(panel))
+
+    def sync_workspace(self, *, cwd=None, is_replay=None, explicit_cwd=None):
+        if is_replay is not None:
+            self._workspace_is_replay = bool(is_replay)
+        if explicit_cwd is not None:
+            self._workspace_explicit_cwd = bool(explicit_cwd)
+        if getattr(self, "workspace", None) is None:
+            return
+        if self._agent_workspace is not None:
+            target_cwd = str(self._agent_workspace)
+        elif cwd is None:
+            target_cwd = self.backend.cwd if self._workspace_explicit_cwd else None
+        else:
+            target_cwd = cwd
+        self.workspace.set_workspace(
+            target_cwd,
+            is_replay=self._workspace_is_replay,
+            explicit_cwd=self._workspace_explicit_cwd or self._agent_workspace is not None,
+        )
+
+    def follow_workspace_tool(self, call):
+        if not self.backend.session:
+            return
+        evidence = tool_workspace(call, self.backend.cwd, tool_text(call))
+        if evidence is None or (self._workspace_confirmed and not evidence.explicit):
+            return
+        backend = self.backend
+        session, turn = backend.session, backend.turn_id
+        probe = (backend, session, turn, evidence)
+        if probe == self._workspace_probe:
+            return
+        # Prefer a project report to incidental commands while its path is being resolved.
+        if self._workspace_probe and self._workspace_probe[-1].explicit and not evidence.explicit:
+            return
+        self._workspace_probe = probe
+        scratch = backend._scratch
+
+        def found(path):
+            if (self._workspace_probe != probe or self.backend is not backend
+                    or backend.session != session or backend.turn_id != turn):
+                return
+            if path is None:
+                self._workspace_probe = None
+                return
+            self._workspace_confirmed = self._workspace_confirmed or evidence.explicit
+            if self._agent_workspace == path:
+                return
+            self._agent_workspace = path
+            self.sync_workspace()
+            if self.response is not None:
+                self.response.set_link_base(str(path))
+            try:
+                self.index.set_workspace(backend.instance_id, session, path)
+                self.sessions = self.index.recent()
+            except (OSError, sqlite3.Error):
+                pass
+            self.update_space_ui()
+            self.draw_context()
+
+        background(lambda: locate_project(evidence, scratch), found, lambda _message: found(None))
+
+    def workspace_base_dir(self, *, replay=False):
+        workspace = getattr(self, "workspace", None)
+        if workspace is not None and workspace.root.available and workspace.root.resolved is not None:
+            return str(workspace.root.resolved)
+        if replay:
+            return None
+        return self.backend.cwd
+
+    def workspace_browse(self):
+        if getattr(self, "app_mode", False) and getattr(self, "workspace", None) is not None:
+            self.workspace.browse_files()
+
+    def open_workspace_file_link(self, path, line=1):
+        """Open workspace-contained text/code files in the Files tab; keep docs/media external."""
+        workspace = getattr(self, "workspace", None)
+        if workspace is None or not workspace.root.available or workspace.root.resolved is None:
+            return False
+        if is_external_document(path):
+            return False
+        if resolve_within_root(workspace.root.resolved, path, allow_dir=False) is None:
+            return False
+        if not self.app_mode:
+            self.set_app_mode(True)
+        return workspace.open_file(path, line=line, reveal=True)
+
     def _settle_editor_focus(self):
         """Re-assert editor focus after reparenting/layout ticks if GTK handed it to a button."""
         def restore():
             if (self.window and self.window.get_visible() and not self.modal
                     and not self.window.get_visible_dialog()):
                 focus = self.window.get_focus()
-                if focus is None or not isinstance(focus, (Gtk.TextView, Gtk.Editable)):
+                if (focus is None or not isinstance(focus, (Gtk.TextView, Gtk.Editable))) and not self.focus_in_workspace(focus):
                     self.window.set_focus(self.editor)
                     self.editor.grab_focus()
             return False
@@ -379,6 +480,7 @@ class AppMode:
             self.window.set_resizable(True)
             self.window.set_default_size(target_w, target_h)
             self._size_reset = False
+            self.sync_workspace()
             self.apply_context_panel()
             if self.settings.layout.maximized:
                 self.window.maximize()
@@ -496,9 +598,10 @@ class AppMode:
             # Reopening a chat replays it and ends with "done" too. Only a turn sent here makes
             # the chat newer, so opening an old chat never moves it to the top of the sidebar.
             stamp = datetime.datetime.now(datetime.timezone.utc).isoformat() if self.sent else ""
+            recorded_cwd = self.backend.cwd if (getattr(self, "_workspace_explicit_cwd", True) or self.sent) else None
             self.update_index(self.backend.instance_id, [{
                 "sessionId": self.backend.session, "title": getattr(self.backend, "title", None),
-                "cwd": self.backend.cwd, "space": self.active_space, "updatedAt": stamp
+                "cwd": recorded_cwd, "space": self.active_space, "updatedAt": stamp
             }])
         self.refresh_chats()
 
@@ -530,6 +633,7 @@ class AppMode:
                 sub_mtime = None
         key = (
             self.active_space,
+            self._agent_workspace,
             sub_mtime,
             bool(self.backend.session),
             space_fp,
@@ -543,6 +647,16 @@ class AppMode:
         if hasattr(self, "close_space_popover"):
             self.close_space_popover()
         clear(self.context_box)
+        if self._agent_workspace is not None:
+            self.context_box.append(header("Working folder"))
+            rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+            path = self._agent_workspace
+            row = Adw.ActionRow(title=path.name, subtitle=home(path), use_markup=False,
+                                title_lines=1, subtitle_lines=2)
+            row.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
+            self.add_folder_action(row, path)
+            rows.append(row)
+            self.context_box.append(rows)
         self.draw_space_context(self.context_box)
         groups = [("In draft", self.items), ("Sent", self.chat_items)]
         for title, items in groups:
@@ -574,6 +688,8 @@ class AppMode:
     def open_mentioned(self, button, path):
         if export_file(str(path)) != path:
             self.notice(f"File moved or unavailable: {path.name}")
+            return
+        if not is_external_document(path) and self.open_workspace_file_link(path, 1):
             return
         try:
             Gio.AppInfo.launch_default_for_uri(path.as_uri(), button.get_display().get_app_launch_context())

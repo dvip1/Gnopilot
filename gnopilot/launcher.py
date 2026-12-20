@@ -36,6 +36,7 @@ from .spaces import (
 )
 from .sidebar import Sidebar
 from .spaces_ui import SpacesUI
+from .workspace_tracking import workspace_prompt
 
 CSS = """
 /* Colours come from libadwaita's named colours, so light, dark and the app themes all work.
@@ -367,6 +368,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.local_only = False
         self.system_hint = False
         self._instructions_sent = False
+        self._agent_workspace = None
+        self._workspace_probe = None
+        self._workspace_confirmed = False
         self.backend = Hermes(self.event)
 
     def install_launch_options(self):
@@ -843,6 +847,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
                 if self.pinned and not getattr(self, "app_mode", False):
                     self.bridge("Pin", GLib.Variant("(b)", (True,)), lambda *_: None, quiet=True)
             self.consume_selection()
+            if getattr(self, "workspace", None) is not None and getattr(self, "app_mode", False):
+                self.workspace.queue_refresh()
         elif (self.was_active and not getattr(self, "raising", False) and not self.modal
               and not window.get_visible_dialog()
               and not (getattr(self, "_space_popover", None) and self._space_popover.get_visible())
@@ -873,7 +879,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             elif isinstance(focus, Gtk.Editable):
                 ok, s, e = focus.get_selection_bounds()
                 has_editable_sel = bool(ok and s != e)
-            if not has_editable_sel and getattr(self, "thread_selection", None) is not None:
+            if not has_editable_sel and not self.focus_in_workspace(focus) and getattr(self, "thread_selection", None) is not None:
                 selected = self.thread_selection.selected_text()
                 if selected:
                     self.window.get_clipboard().set(selected)
@@ -891,7 +897,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         # Forward immediate typing to the editor so Ctrl+E never drops early characters.
         refocus_until = getattr(self, "_refocus_until", 0)
         if refocus_until:
-            if GLib.get_monotonic_time() >= refocus_until:
+            if GLib.get_monotonic_time() >= refocus_until or self.focus_in_workspace(focus):
                 self._refocus_until = 0
             elif ((not self.editor.has_focus() or not self.editor.get_mapped())
                   and (focus is self.editor or not isinstance(focus, (Gtk.TextView, Gtk.Editable)))):
@@ -999,6 +1005,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self._turn_chunks.clear()
         self._replay_role = None
         self._replay_chunks.clear()
+        self._agent_workspace = None
+        self._workspace_probe = None
+        self._workspace_confirmed = False
         self._button_state = None
         # Reset only conversation state. The window owns its mode across session loads.
         self.saved_draft = None
@@ -1025,11 +1034,17 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self._space_snapshot = None
         self._space_context_sent = False
         self.backend.set_cwd(None)
+        self._workspace_is_replay = False
+        self._workspace_explicit_cwd = True
         self.system_hint = False
         self.backend.system_prompt_append = ""
         self.update_agent_button()
         if not _for_restore:
             self.update_space_ui()
+            if hasattr(self, "sync_workspace"):
+                self.sync_workspace(cwd=self.backend.cwd, is_replay=False, explicit_cwd=True)
+            if getattr(self, "workspace", None) is not None:
+                self.workspace.refresh_subagents()
         self.items.clear()
         if not _for_restore:
             self.draw_chips()
@@ -1111,6 +1126,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
 
     def stop(self):
         if self.busy:
+            self._workspace_probe = None
             self.failed = True
             self.set_status("stopping")
             self.approvals.clear()
@@ -1162,6 +1178,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.expire_undo()
         self.saved_draft = None
         self.generation += 1
+        self._workspace_probe = None
+        self._workspace_confirmed = False
         self.show_rows([])
         self.notice("")
         self.last_answer = ""
@@ -1194,6 +1212,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if not self.backend.session:
                 if self.active_space:
                     self.backend.set_cwd(effective_cwd(self.scratch_dir(), self.active_space))
+                    if hasattr(self, "sync_workspace"):
+                        self.sync_workspace(cwd=self.backend.cwd, is_replay=False, explicit_cwd=True)
                 space_ctx = space_prompt_context(self.scratch_dir(), self.active_space)
             elif not self._space_context_sent and self.active_space:
                 space_ctx = space_prompt_context(self.scratch_dir(), self.active_space)
@@ -1229,6 +1249,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         if space_ctx:
             prompt += space_ctx
             self._space_context_sent = True
+        if not text.startswith("/") and not self.backend.instance_id.startswith(PROVIDER_PREFIX):
+            prompt += workspace_prompt(self._agent_workspace)
         self.backend.submit(prompt, [item for _, item in self.sent_items])
 
     def prepare_bridge(self):
@@ -1452,6 +1474,12 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
                 self.fill_agent_picker()
             self.refresh_attachment_support()
             self.import_agent_chats()
+            if getattr(self, "workspace", None) is not None:
+                self.workspace.refresh_subagents()
+        elif kind == "subagent":
+            if getattr(self, "workspace", None) is not None:
+                provider, parent_session, payload = value
+                self.workspace.ingest_subagent(provider, parent_session, payload)
         elif kind == "thinking":
             phase = self.status_phase[0] if self.busy and self.status_phase else None
             if phase and phase not in ("approval", "stopping", "thinking") and not self.approvals:
@@ -1480,7 +1508,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if value.get("status") == "failed":
                 self.failed = True
                 self.update_pip()
-            self.update_tool(value)
+            call = self.update_tool(value)
+            if value.get("status") == "completed" and isinstance(call, dict):
+                self.follow_workspace_tool(call)
+                if getattr(self, "workspace", None) is not None:
+                    self.workspace.queue_refresh()
             if not self.follow and self.history.get_visible() and not self.unseen:
                 self.mark_unseen(True)
             if self.busy:
@@ -1574,6 +1606,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.changed()
             self.draw_context()
             self.touch_session()
+            if getattr(self, "workspace", None) is not None:
+                self.workspace.queue_refresh()
+                self.workspace.refresh_subagents()
 
     def show_permission(self):
         self.update_pip()
@@ -1656,6 +1691,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
     def escape(self, focus):
         """Escape backs out one step at a time and never closes the app window."""
         if self.app_mode:
+            if (self.focus_in_workspace(focus) and self.inner.get_show_sidebar()
+                    and getattr(self, "workspace", None) is not None
+                    and self.workspace.handle_escape(focus)):
+                return
             self.focus_editor()
             return
         if self.approvals and self.escape_timer is None:
@@ -1774,6 +1813,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         if self.window:
             self.card_host.stop()
             self.voice_end(True, sync=True)
+            if getattr(self, "workspace", None) is not None:
+                self.workspace.close()
             if self.app_mode:
                 self.save_app_size()
         self.backend.close()

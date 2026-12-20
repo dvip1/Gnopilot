@@ -57,6 +57,9 @@ class History:
                 db.execute("""CREATE TABLE IF NOT EXISTS chat_spaces (
                     instance TEXT, sessionId TEXT, space TEXT,
                     PRIMARY KEY(instance,sessionId))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS chat_workspaces (
+                instance TEXT, sessionId TEXT, workspace TEXT NOT NULL,
+                PRIMARY KEY(instance,sessionId))""")
             try:
                 st = self.path.stat()
                 self._schema_ino = (st.st_dev, st.st_ino)
@@ -68,11 +71,22 @@ class History:
     def recent(self):
         with closing(self._open()) as db:
             return [dict(r) for r in db.execute(
-                """SELECT c.instance, c.sessionId, c.title, c.cwd, c.updatedAt, s.space
+                """SELECT c.instance, c.sessionId, c.title, c.cwd, c.updatedAt, s.space, w.workspace
                    FROM chats c
                    LEFT JOIN chat_spaces s
                      ON c.instance = s.instance AND c.sessionId = s.sessionId
+                   LEFT JOIN chat_workspaces w
+                     ON w.instance = c.instance AND w.sessionId = c.sessionId
                    ORDER BY c.updatedAt DESC, c.instance, c.sessionId""")]
+
+    def set_workspace(self, instance, session_id, path):
+        """Save the agent's project separately from the provider's session startup directory."""
+        with closing(self._open()) as db, db:
+            db.execute(
+                """INSERT INTO chat_workspaces(instance, sessionId, workspace) VALUES (?, ?, ?)
+                   ON CONFLICT(instance, sessionId) DO UPDATE SET workspace=excluded.workspace""",
+                (instance, session_id, str(path)),
+            )
 
     def set_space(self, instance, session_id, space):
         """Persist or clear the space assignment for a single conversation."""

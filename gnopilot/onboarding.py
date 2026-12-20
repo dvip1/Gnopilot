@@ -775,6 +775,8 @@ class Onboarding:
         def reset_working_dir(*_):
             backend.set_cwd(None)
             self.active_space = None
+            if hasattr(self, "sync_workspace") and not backend.session and not backend.loading:
+                self.sync_workspace(cwd=backend.cwd, is_replay=False, explicit_cwd=True)
             if hasattr(self, "update_space_ui"):
                 self.update_space_ui()
             cwd_row.set_subtitle("Scratch space (default)")
@@ -957,6 +959,8 @@ class Onboarding:
                 path = folder.get_path() if folder else None
                 if path:
                     self.backend.set_cwd(path)
+                    if hasattr(self, "sync_workspace") and not self.backend.session and not self.backend.loading:
+                        self.sync_workspace(cwd=self.backend.cwd, is_replay=False, explicit_cwd=True)
                     from .spaces import infer_space_from_cwd
                     if hasattr(self, "scratch_dir"):
                         self.active_space = infer_space_from_cwd(self.scratch_dir(), self.backend.selected_cwd)

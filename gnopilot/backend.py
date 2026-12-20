@@ -481,6 +481,10 @@ class Hermes:
             elif active and kind == "agent_thought_chunk":
                 text = mapping(update.get("content")).get("text")
                 self.event("thinking", text if isinstance(text, str) else "")
+            elif kind == "subagent_update" and self.driver.id == "codex":
+                if (replay or (session and session == self.session and not self.loading)) and isinstance(
+                        update.get("subagentId"), str):
+                    self.event("subagent", (self.instance_id, session, update))
             elif active and kind in ("tool_call", "tool_call_update") and update.get("toolCallId"):
                 if self.driver.id == "agy":
                     from .antigravity import normalize_tool, native_fields

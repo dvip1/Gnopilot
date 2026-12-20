@@ -204,12 +204,17 @@ class NativeAgent:
         if isinstance(text, str) and text:
             self.update(kind, content=text_content(text))
 
-    def tool(self, ident, title="", status="in_progress", *, initial=False, output=None, raw=None):
+    def tool(self, ident, title="", status="in_progress", *, initial=False, output=None, raw=None,
+             kind=None, locations=()):
         if not ident:
             return
         fields = {"toolCallId": str(ident), "status": status}
         if title:
             fields["title"] = title
+        if kind:
+            fields["kind"] = kind
+        if locations:
+            fields["locations"] = locations
         if output is not None:
             if isinstance(output, list):
                 text = "\n".join(str(block["text"]) for block in records(output)
@@ -264,11 +269,14 @@ class NativeAgent:
         if ident is not None:
             self.reply(ident, {"stopReason": "cancelled" if self.cancelled else "end_turn"}, error)
 
-    def capabilities(self, version, auth, *, image=True):
+    def capabilities(self, version, auth, *, image=True, subagents=False):
+        gnopilot_meta = {"auth": auth, "catalog": True}
+        if subagents:
+            gnopilot_meta["subagents"] = True
         return {"protocolVersion": 1, "agentInfo": {"name": self.name, "version": version},
                 "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": image},
                                       "sessionCapabilities": {"list": {}, "close": {}},
-                                      "_meta": {"gnopilot": {"auth": auth, "catalog": True},
+                                      "_meta": {"gnopilot": gnopilot_meta,
                                                 "antigravity": {"systemPrompt": {"append": True}}}},
                 "authMethods": []}
 
