@@ -13,6 +13,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 
 try:
     from .doctor import VERSION
@@ -143,10 +144,15 @@ class Bridge:
             return False
         args = msg.get('args')
         data = visual(args)
+        session = msg.get('session')
+        turn = args.get('turn') if isinstance(args, dict) else None
         with self._lock:
             if (not data or not self._active or not self._bound or self._result
-                    or self._bound[0] != self._active[0] or msg.get('session') != self._token
-                    or args['turn'] != self._active[1]):
+                    or self._bound[0] != self._active[0]
+                    or not isinstance(session, str) or not self._token
+                    or not secrets.compare_digest(session, self._token)
+                    or not isinstance(turn, str)
+                    or not secrets.compare_digest(turn, self._active[1])):
                 return False
             self._result = data
             return True
@@ -161,10 +167,23 @@ class Bridge:
                 return
             with conn:
                 try:
-                    conn.settimeout(0.5)
-                    with conn.makefile('rb') as stream:
-                        line = stream.readline(LIMIT + 1)
-                    ok = len(line) <= LIMIT and line.endswith(b'\n') and self._accept(json.loads(line))
+                    deadline = time.monotonic() + 0.5
+                    buf = bytearray()
+                    while len(buf) <= LIMIT:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError
+                        conn.settimeout(remaining)
+                        chunk = conn.recv(min(4096, LIMIT + 1 - len(buf)))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if b'\n' in chunk:
+                            break
+                    nl = buf.find(b'\n')
+                    line = bytes(buf[:nl + 1]) if nl != -1 else b''
+                    ok = bool(line) and len(line) <= LIMIT and self._accept(json.loads(line))
+                    conn.settimeout(0.25)
                     conn.sendall(b'1' if ok else b'0')
                 except (OSError, ValueError, RecursionError):
                     pass

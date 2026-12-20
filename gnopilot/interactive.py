@@ -10,6 +10,8 @@ import threading
 from gi.repository import Adw, Gtk, GLib, Pango, Gdk
 
 from .actions import hermes_home
+from .const import DEFAULT_THEME, THEMES
+from .theme import palette
 
 LEGACY_HINT = """
 
@@ -20,6 +22,11 @@ CARD_HINT = """
 [Hermes Launcher supports hermes-ui Studio 2. For explicit interactive or illustrated explanations load generative-ui with skill_view. Follow its built-in component recipes. Keep simple and code-only answers ordinary.]"""
 
 VERTICAL = Gtk.Orientation.VERTICAL
+
+
+def probe_command():
+    """The exact command CardHost.probe() runs to check the WebKit sandbox."""
+    return [sys.executable, str(Path(__file__).with_name('card_web.py'))]
 
 
 def skill_file():
@@ -47,7 +54,8 @@ class CardHost:
             self.probe()
 
     def enabled(self):
-        return self.app.get_setting('visuals') and self.app.get_setting('interactive')
+        replies = self.app.settings.replies
+        return replies.visuals and replies.interactive
 
     def probe(self):
         if self.checking:
@@ -61,7 +69,7 @@ class CardHost:
         def check():
             ready = False
             try:
-                result = subprocess.run([sys.executable, str(Path(__file__).with_name('card_web.py'))],
+                result = subprocess.run(probe_command(),
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
                 ready = result.returncode == 0
             except (OSError, subprocess.TimeoutExpired):
@@ -103,20 +111,39 @@ class CardHost:
         try:
             self.receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
             receipt.touch(mode=0o600)
+            self._prune_receipts()
         except OSError:
             self.app.notice("This illustration won't be available after reopening.")
         return True
 
+    def _prune_receipts(self, limit=500):
+        try:
+            entries = [p for p in self.receipts.iterdir() if p.is_file() and not p.is_symlink()]
+            if len(entries) <= limit:
+                return
+            entries.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            for old in entries[limit:]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def stop(self):
         if self.active:
             self.active.stop()
+
+    def retint(self):
+        """Re-apply the current theme and motion setting to the running card, if any."""
+        active = self.active
+        if active is not None and getattr(active, "view", None) is not None:
+            active.theme_view(Adw.StyleManager.get_default().get_dark(),
+                              scrollable=bool(active.dialog))
 
 
 class Card(Gtk.Box):
     def __init__(self, host, body, source):
         super().__init__(orientation=VERTICAL, spacing=10, css_classes=['visual'])
         self.host, self.body = host, body
-        self.view = self.dialog = self.watch = self.style_id = None
+        self.view = self.dialog = self.watch = self.style_id = self._teardown = None
         bar = Gtk.Box(spacing=6)
         self.append(bar)
         bar.append(Gtk.Image(icon_name='applications-graphics-symbolic'))
@@ -138,6 +165,21 @@ class Card(Gtk.Box):
         self.source = Gtk.Expander(label='View source', child=source)
         self.append(self.source)
 
+    def theme_view(self, dark, *, scrollable):
+        """Apply the app's theme palette, type scale and motion setting to the card."""
+        from . import card_web
+        app = getattr(self.host, "app", None)
+        appearance = getattr(getattr(app, "settings", None), "appearance", None)
+        name = getattr(appearance, "theme", DEFAULT_THEME)
+        if not isinstance(name, str) or name not in THEMES:
+            name = DEFAULT_THEME
+        animate = getattr(appearance, "animate", True)
+        animate = animate if isinstance(animate, bool) else True
+        settings = self.get_settings() if hasattr(self, "get_settings") else Gtk.Settings.get_default()
+        motion = animate and (settings is None or bool(settings.get_property("gtk-enable-animations")))
+        card_web.theme(self.view, dark, scrollable=scrollable, theme=name, motion=motion,
+                       palette=palette(name, dark) if name != DEFAULT_THEME else None)
+
     def start(self, *_):
         if not self.host.render_available():
             self.stop('Interactive replies are disabled or isolation is unavailable.')
@@ -157,8 +199,8 @@ class Card(Gtk.Box):
             self.status.hide()
             self.source.set_expanded(False)
             style = Adw.StyleManager.get_default()
-            card_web.theme(view, style.get_dark())
-            self.style_id = style.connect('notify::dark', lambda s, _: card_web.theme(view, s.get_dark()))
+            self.theme_view(style.get_dark(), scrollable=False)
+            self.style_id = style.connect('notify::dark', self._on_dark_changed)
             view.connect('web-process-terminated', self.terminated)
             scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
             scroll.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -169,9 +211,13 @@ class Card(Gtk.Box):
             def resize(height):
                 if self.view is view and not self.dialog and abs(view.get_size_request()[1] - height) > 1:
                     view.set_size_request(-1, height)
-            card_web.load(view, self.body, lambda error: self.failed(view, error), resize=resize)
+            self._teardown = card_web.load(view, self.body, lambda error: self.failed(view, error), resize=resize)
         except (OSError, ImportError, ValueError, TypeError, GLib.Error, AttributeError, RuntimeError):
             self.stop('Could not start the isolated renderer.')
+
+    def _on_dark_changed(self, style, _):
+        if self.view is not None:
+            self.theme_view(style.get_dark(), scrollable=bool(self.dialog))
 
     def scroll(self, controller, dx, dy):
         if self.dialog:
@@ -223,6 +269,7 @@ class Card(Gtk.Box):
         self.stage.remove(self.view)
         self.view.set_vexpand(True)
         layout.set_content(self.view)
+        self.theme_view(Adw.StyleManager.get_default().get_dark(), scrollable=True)
         dialog.connect('close-request', self.collapse)
         def close_on_key(_, key, code, mods):
             if key == Gdk.KEY_Escape or (key == Gdk.KEY_w and mods & Gdk.ModifierType.CONTROL_MASK):
@@ -240,10 +287,14 @@ class Card(Gtk.Box):
         if self.view is not None:
             self.view.set_vexpand(False)
             self.stage.append(self.view)
+            self.theme_view(Adw.StyleManager.get_default().get_dark(), scrollable=False)
         self.dialog = None
         return False
 
     def stop(self, message=None):
+        teardown, self._teardown = self._teardown, None
+        if teardown is not None:
+            teardown()
         view, self.view = self.view, None
         if self.watch:
             GLib.source_remove(self.watch)

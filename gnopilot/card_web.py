@@ -9,7 +9,19 @@ import sys
 import gi
 gi.require_version("WebKit", "6.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import WebKit, GLib
+gi.require_version("Adw", "1")
+gi.require_version("Pango", "1.0")
+from gi.repository import WebKit, GLib, Gtk, Adw, Pango
+
+if __package__ in (None, ""):
+    # Allow running this module directly (`python3 path/to/gnopilot/card_web.py`) as the
+    # CardHost probe does in release layouts where the package root is only on sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from gnopilot.const import DEFAULT_THEME, THEMES
+    from gnopilot.theme import palette as theme_palette
+else:
+    from .const import DEFAULT_THEME, THEMES
+    from .theme import palette as theme_palette
 
 POLICY = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
           "img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; "
@@ -65,23 +77,128 @@ def confined():
     return False
 
 
-def theme(view, dark):
-    fg, bg, accent = ('#f5f5f5', '#29292d', '#87baff') if dark else ('#202124', '#fafafa', '#185abc')
-    css = (f":root{{--fg:{fg}!important;--bg:{bg}!important;--accent:{accent}!important;"
+# libadwaita's named palette (gtk.css --blue/purple/green/orange), used as the base hues
+# for illustrations; card_web.theme() tints them toward the app accent and checks contrast.
+_ROLE_TOKENS = {
+    False: {"left": "#1c71d8", "right": "#813d9c", "good": "#26a269", "warm": "#c64600"},
+    True: {"left": "#62a0ea", "right": "#dc8add", "good": "#57e389", "warm": "#ffbe6f"},
+}
+
+
+def _rgb(value):
+    value = value.lstrip("#")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(c))) for c in rgb)
+
+
+def _mix(a, b, weight):
+    return tuple(x * (1 - weight) + y * weight for x, y in zip(_rgb(a), _rgb(b)))
+
+
+def _luminance(rgb):
+    def channel(value):
+        value /= 255.0
+        return value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4
+    r, g, b = (channel(v) for v in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _contrast(a, b):
+    high, low = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def _role_colour(token, accent, dark, background):
+    colour = _mix(token, accent, 0.15)
+    target = (255, 255, 255) if dark else (0, 0, 6)
+    for _ in range(8):
+        if _contrast(colour, background) >= 4.6:
+            break
+        colour = tuple(x * 0.88 + y * 0.12 for x, y in zip(colour, target))
+    return _hex(colour)
+
+
+def _accent_colours(accent, dark, background):
+    """Split the raw accent fill from a readable text accent and its on-accent foreground."""
+    raw = _rgb(accent)
+    text = raw
+    target = (255, 255, 255) if dark else (0, 0, 6)
+    for _ in range(12):
+        if _contrast(text, background) >= 4.6:
+            break
+        text = tuple(x * 0.86 + y * 0.14 for x, y in zip(text, target))
+    on_accent = "#000000" if _contrast((0, 0, 0), raw) >= _contrast((255, 255, 255), raw) else "#ffffff"
+    return _hex(text), on_accent
+
+
+def _system_accent():
+    try:
+        rgba = Adw.StyleManager.get_default().get_accent_color_rgba()
+        return _hex((rgba.red * 255, rgba.green * 255, rgba.blue * 255))
+    except Exception:
+        return None
+
+
+def _base_font_px(view):
+    """The widget's resolved body size in CSS pixels, including GTK's text scaling."""
+    try:
+        desc = view.get_pango_context().get_font_description()
+        size = desc.get_size()
+        if size > 0:
+            px = size / Pango.SCALE
+            if not desc.get_size_is_absolute():
+                px = px * 96.0 / 72.0
+            if 8.0 <= px <= 48.0:
+                return px
+    except Exception:
+        pass
+    return 14.0
+
+
+def theme(view, dark, *, scrollable=False, palette=None, accent=None, motion=True, theme=None):
+    name = theme if isinstance(theme, str) and theme in THEMES else DEFAULT_THEME
+    supplied_palette = palette is not None
+    if palette is None:
+        palette = theme_palette(name, dark)
+    _, _, card, palette_accent = palette
+    if accent is None:
+        accent = palette_accent if supplied_palette else (
+            (_system_accent() if name == DEFAULT_THEME else None) or palette_accent)
+    fg = "#ffffff" if dark else "rgb(0 0 6 / 80%)"
+    background = _rgb(card)
+    accent_text, on_accent = _accent_colours(accent, dark, background)
+    hover_target = (0, 0, 0) if on_accent == "#ffffff" else (255, 255, 255)
+    accent_hover = _hex(tuple(x * 0.88 + y * 0.12 for x, y in zip(_rgb(accent), hover_target)))
+    roles = {role: _role_colour(token, accent, dark, background)
+             for role, token in _ROLE_TOKENS[dark].items()}
+    overflow = "auto" if scrollable else "hidden"
+    css = (f":root{{--fg:{fg}!important;--bg:{card}!important;--accent:{accent_text}!important;"
+           f"--accent-bg:{accent}!important;--accent-bg-hover:{accent_hover}!important;"
+           f"--on-accent:{on_accent}!important;"
+           f"--base-size:{_base_font_px(view):.2f}px!important;"
            f"color-scheme:{'dark' if dark else 'light'}!important}}"
-           "html,body{overflow:hidden!important;background:var(--bg);color:var(--fg)}")
-    muted, left, right, good, warm = (
-        ('#b6bac6', '#78bcff', '#c2a3ff', '#6cddbc', '#ffc476') if dark else
-        ('#555f70', '#1564b5', '#7944bd', '#04765e', '#a04d00'))
-    css += (f":root{{--muted:{muted}!important;--left:{left}!important;--right:{right}!important;"
-            f"--good:{good}!important;--warm:{warm}!important;"
+           f"html,body{{overflow:{overflow};background:var(--bg);color:var(--fg)}}")
+    css += (":root{--muted:color-mix(in srgb,var(--fg) 72%,var(--bg))!important;"
+            f"--left:{roles['left']}!important;--right:{roles['right']}!important;"
+            f"--good:{roles['good']}!important;--warm:{roles['warm']}!important;"
             "--line:color-mix(in srgb,var(--fg) 19%,transparent)!important;"
             "--surface:color-mix(in srgb,var(--fg) 7%,transparent)!important}")
     css += _asset('studio.css')
+    if not motion:
+        css += "html[data-studio] *{animation:none!important;transition:none!important}"
+    if getattr(view, "_gnopilot_theme_css", None) == css:
+        return
     manager = view.get_user_content_manager()
     manager.remove_all_style_sheets()
     manager.add_style_sheet(WebKit.UserStyleSheet.new(
         css, WebKit.UserContentInjectedFrames.ALL_FRAMES, WebKit.UserStyleLevel.USER, None, None))
+    try:
+        view._gnopilot_theme_css = css
+    except Exception:
+        pass
 
 
 def make_view():
@@ -150,23 +267,44 @@ def studio(view, resize):
         def measure(_, value):
             if value.is_number() and 0 < value.to_double() <= 10000:
                 resize(max(150, min(520, int(value.to_double()) + 2)))
-        manager.connect('script-message-received::geometry', measure)
+        handler_id = manager.connect('script-message-received::geometry', measure)
         manager.register_script_message_handler('geometry', 'hermes-layout')
         manager.add_script(WebKit.UserScript.new_for_world(MEASURE, frames, times.END,
                                                           'hermes-layout', None, None))
 
+        def cleanup():
+            nonlocal handler_id
+            if handler_id:
+                manager.disconnect(handler_id)
+                handler_id = 0
+            try:
+                manager.unregister_script_message_handler('geometry', 'hermes-layout')
+            except Exception:
+                pass
+        return cleanup
+    return None
+
 
 def load(view, document, failed, observer='', resize=None):
-    """Only the trusted outer document receives host calls. The frame has an opaque origin."""
+    """Only the trusted outer document receives host calls. The frame has an opaque origin.
+
+    Returns a teardown callback that disconnects signal handlers and unregisters script handlers.
+    """
+    handler = 0
+    studio_cleanup = None
+
     def ready(widget, stage):
+        nonlocal handler
         if stage != WebKit.LoadEvent.FINISHED:
             return
-        view.disconnect(handler)
+        if handler:
+            widget.disconnect(handler)
+            handler = 0
         if not confined():
             failed('WebKit isolation unavailable')
             return
         script = observer + '\ndocument.querySelector("iframe").srcdoc=' + json.dumps(document) + ';true'
-        view.evaluate_javascript(script, -1, None, None, None, injected)
+        widget.evaluate_javascript(script, -1, None, None, None, injected)
 
     def injected(widget, result):
         try:
@@ -175,9 +313,20 @@ def load(view, document, failed, observer='', resize=None):
             failed('Could not load illustration')
 
     if re.search(r'<html\b[^>]*\bdata-studio\b|<hermes-sort\b|Hermes\.player\(', document, re.I):
-        studio(view, resize)
+        studio_cleanup = studio(view, resize)
     handler = view.connect('load-changed', ready)
     view.load_html(SHELL, None)
+
+    def teardown():
+        nonlocal handler, studio_cleanup
+        if handler:
+            view.disconnect(handler)
+            handler = 0
+        if studio_cleanup:
+            cb, studio_cleanup = studio_cleanup, None
+            cb()
+
+    return teardown
 
 
 def probe():

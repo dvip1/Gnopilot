@@ -1,6 +1,7 @@
 """Local launcher operations. None of these call a model."""
 import ast
 import base64
+import json
 import mimetypes
 import math
 import operator
@@ -10,6 +11,14 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+import uuid
+
+from . import credentials
+from .const import VOICE_MAX_UPLOAD, VOICE_TIMEOUT
+from .settings import is_loopback
 
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
        ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
@@ -108,30 +117,85 @@ def attachment(path):
     return path.name, {"type": "resource_link", "uri": path.as_uri(), "name": path.name}
 
 
-def transcribe(wav):
-    data_home = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
-    python = os.getenv("HERMES_WHISPER_PYTHON")
-    if not python:
-        for candidate in (data_home / "gnopilot/voice/bin/python",
-                          data_home / "hermes-launcher/voice/bin/python"):
-            if candidate.is_file():
-                python = str(candidate)
-                break
-        else:
-            python = str(data_home / "gnopilot/voice/bin/python")
-    if Path(python).is_file():
-        script = """from faster_whisper import WhisperModel
+LOCAL_WHISPER = """from faster_whisper import WhisperModel
 import sys, wave
 import numpy as np
-with wave.open(sys.argv[1]) as source:
+wav, name, device, precision, beam, language = sys.argv[1:7]
+with wave.open(wav) as source:
     audio = np.frombuffer(source.readframes(source.getnframes()), dtype='<i2').astype('float32') / 32768.0
-model = WhisperModel('base.en', device='cpu', compute_type='int8', local_files_only=True)
-print(' '.join(s.text for s in model.transcribe(audio, beam_size=1)[0]).strip())"""
-        proc = subprocess.run([python, "-c", script, wav], capture_output=True, text=True, timeout=120)
+model = WhisperModel(name, device=device, compute_type=precision, local_files_only=True)
+segments = model.transcribe(audio, beam_size=int(beam), language=language or None)[0]
+print(' '.join(s.text for s in segments).strip())"""
+
+
+def whisper_python():
+    if python := os.getenv("HERMES_WHISPER_PYTHON"):
+        return python
+    data_home = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
+    candidates = (data_home / "gnopilot/voice/bin/python", data_home / "hermes-launcher/voice/bin/python")
+    return str(next((c for c in candidates if c.is_file()), candidates[0]))
+
+
+def transcribe(wav, voice):
+    """Speech to text with the engine chosen in Preferences → Voice."""
+    if voice.engine == "hosted":
+        return transcribe_hosted(wav, voice)
+    python = whisper_python()
+    if Path(python).is_file():
+        args = [wav, voice.model, voice.device, voice.precision, str(voice.beam_size), voice.language]
+        try:
+            proc = subprocess.run([python, "-P", "-c", LOCAL_WHISPER, *args], capture_output=True, text=True,
+                                  timeout=VOICE_TIMEOUT, cwd=str(Path(wav).parent))
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Local dictation timed out.") from None
         if proc.returncode == 0:
             return proc.stdout.strip()
-        raise RuntimeError("Dictation failed. Check the local base.en model and recording device.")
-    elif shutil.which("whisper-cli") and os.getenv("WHISPER_MODEL"):
-        return subprocess.check_output(["whisper-cli", "-m", os.environ["WHISPER_MODEL"],
-                                        "-f", wav, "-nt"], text=True, timeout=120).strip()
+        raise RuntimeError(f"Dictation failed. Check the local {voice.model} model and recording device.")
+    if shutil.which("whisper-cli") and os.getenv("WHISPER_MODEL"):
+        try:
+            return subprocess.check_output(["whisper-cli", "-m", os.environ["WHISPER_MODEL"],
+                                            "-f", wav, "-nt"], text=True, timeout=VOICE_TIMEOUT).strip()
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Local dictation timed out.") from None
+        except subprocess.CalledProcessError:
+            raise RuntimeError("Local whisper-cli dictation failed.") from None
     raise RuntimeError("Local Whisper unavailable. Run ./setup --voice and check the model cache.")
+
+
+def transcribe_hosted(wav, voice):
+    """Upload one recording to an OpenAI-compatible /audio/transcriptions endpoint.
+    The key comes from the keyring for this request only."""
+    audio = Path(wav).read_bytes()
+    if len(audio) > VOICE_MAX_UPLOAD:
+        raise RuntimeError("Recording too long to upload. Shorten Maximum length in Preferences → Voice.")
+    try:
+        key = credentials.lookup(credentials.VOICE)
+    except (LookupError, credentials.KeyringUnavailable) as error:
+        if is_loopback(urlsplit(voice.endpoint).hostname or ""):
+            key = ""
+        else:
+            raise RuntimeError(f"Hosted dictation: {error}") from None
+    fields = {"model": voice.hosted_model, **({"language": voice.language} if voice.language else {})}
+    boundary = uuid.uuid4().hex
+    body = b"".join(
+        [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+         for name, value in fields.items()]
+        + [f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="voice.wav"\r\n'
+           f"Content-Type: audio/wav\r\n\r\n".encode(), audio, f"\r\n--{boundary}--\r\n".encode()])
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(voice.endpoint, data=body, method="POST", headers=headers)
+    try:
+        with credentials.open_with_key(request, timeout=VOICE_TIMEOUT) as response:
+            text = json.loads(response.read(1 << 20)).get("text", "")
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code in (401, 403):
+            raise RuntimeError("The dictation service refused the API key. Replace it in Preferences → Voice.") from None
+        if error.code in (301, 302, 303, 307, 308):
+            raise RuntimeError("The dictation service redirected the request. Redirects are not followed with an API key.") from None
+        raise RuntimeError(f"Dictation service error {error.code}.") from None
+    except (urllib.error.URLError, OSError, ValueError, AttributeError):
+        raise RuntimeError("Can't reach the dictation service. Check its address in Preferences → Voice.") from None
+    return text.strip() if isinstance(text, str) else ""

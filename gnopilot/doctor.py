@@ -14,6 +14,9 @@ FIXES = {
     'broken_release': 'Re-run the installer with --rollback or reinstall from a complete archive.',
     'interrupted': 'Re-run the installer with --recover before upgrading.',
     'missing_cli': 'Install the selected agent with its vendor instructions or use local actions.',
+    'missing_pydantic': 'Install Pydantic 2 for the system Python (python3-pydantic).',
+    'missing_libsecret': 'Install libsecret introspection data to save API keys in GNOME Keyring.',
+    'missing_gtksource': 'Install GtkSourceView 5 introspection data (gtksourceview5) for syntax-highlighted workspace file and diff views.',
 }
 
 
@@ -31,8 +34,22 @@ def report():
             gi.require_version('Adw', '1')
         except ValueError:
             result['checks'].append('missing_typelib')
+        try:
+            gi.require_version('Secret', '1')
+        except ValueError:
+            result['checks'].append('missing_libsecret')
+        try:
+            gi.require_version('GtkSource', '5')
+        except ValueError:
+            result['checks'].append('missing_gtksource')
     except (ImportError, ValueError):
         result['checks'].append('missing_gi')
+    try:
+        import pydantic
+        if not pydantic.VERSION.startswith('2.'):
+            raise ImportError
+    except ImportError:
+        result['checks'].append('missing_pydantic')
 
     data = Path(os.getenv('XDG_DATA_HOME') or Path.home() / '.local/share')
     root = data / 'gnopilot'
@@ -71,7 +88,7 @@ def report():
                 result['shell_installed'] = 'unknown'
             break
     from .agents import DRIVERS, Status
-    for agent in ('hermes', 'agy'):
+    for agent in ('hermes', 'agy', 'codex', 'claude'):
         status = Status(installed=bool(DRIVERS[agent].resolve()))
         result['agents'][agent] = 'installed' if status.installed else 'missing_cli'
     return result
@@ -81,13 +98,26 @@ def local_only_enabled():
     base = Path(os.getenv('XDG_CONFIG_HOME') or Path.home() / '.config')
     for slug in ('gnopilot', 'hermes-launcher'):
         config = base / slug / 'settings.ini'
+        if not config.exists():
+            continue
+        section = ''
         try:
-            for line in config.read_text(encoding='utf-8').splitlines():
+            for raw in config.read_text(encoding='utf-8').splitlines():
+                line = raw.strip()
+                if not line or line.startswith(('#', ';')):
+                    continue
+                if line.startswith('[') and line.endswith(']'):
+                    section = line[1:-1].strip()
+                    continue
+                if section not in ('general', 'settings'):
+                    continue
                 key, sep, value = line.partition('=')
                 if sep and key.strip() == 'local-only':
                     return value.strip().lower() == 'true'
-        except OSError:
-            continue
+        except (OSError, UnicodeDecodeError):
+            return False
+        # Stop after the first existing settings.ini, matching Settings.load().
+        return False
     return False
 
 

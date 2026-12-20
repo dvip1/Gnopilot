@@ -112,8 +112,8 @@
   function bubbleSteps(input) {
     const a = input.slice(), frames = [];
     let count = 0, swaps = 0, end = a.length - 1;
-    function snap(caption, pair = -1, moved = false) {
-      frames.push({bars:a.slice(), end, pair, moved, count, caption,
+    function snap(caption, pair = -1, moved = false, sortedEnd = end) {
+      frames.push({bars:a.slice(), end:sortedEnd, pair, moved, count, caption,
                    phase:'Pass ' + (a.length - end) + ' · ' + swaps + (swaps === 1 ? ' swap' : ' swaps')});
     }
     snap('Compare neighbors from left to right. Each pass puts the largest remaining value in place.');
@@ -130,7 +130,7 @@
         } else snap(x + ' ≤ ' + y + '. Keep this pair in order.', i);
       }
       if (!changed) break;
-      snap(a[end] + ' is in its final position. The next pass can skip it.');
+      snap(a[end] + ' is in its final position. The next pass can skip it.', -1, false, end - 1);
     }
     frames.push({result:a.slice(), count, phase:'Sorted', caption:'Finished after ' + count + ' comparisons and ' + swaps + ' swaps.'});
     return frames;
@@ -257,13 +257,14 @@
         cancel.hidden=!input;
         field.select();
         apply.onclick=()=>build(field.value);
-        cancel.onclick=()=>{error.textContent=''; title();};
+        cancel.onclick=()=>{if (!current) return; error.textContent=''; title();};
         field.onkeydown=e=>{
           if(e.key==='Enter') apply.click();
-          if(e.key==='Escape') cancel.click();
+          if(e.key==='Escape' && !cancel.hidden) cancel.click();
         };
       };
       const title=()=>{
+        if (!current) return;
         header.innerHTML=`<strong>${current.phase}</strong><span>${current.count} comparison${current.count===1?'':'s'}</span><button>${symbol('edit')} Edit</button>`;
         header.lastChild.onclick=edit;
       };

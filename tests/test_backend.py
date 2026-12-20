@@ -241,7 +241,7 @@ class Contract(unittest.TestCase):
             if mode == "hang":
                 # Trigger the same deadline handler without waiting on real time.
                 GLib.source_remove(c._requests[c.serial][1])
-                c.timeout(c.serial)
+                c.timed_out(c.serial)
             self.until(lambda: c.process is None)
             self.assertEqual(self.events[-1][0], "error")
             c.receive(old, {"id": c.serial, "result": {"sessionId": "late"}})

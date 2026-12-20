@@ -52,7 +52,8 @@ CSS = """
 .pip.asleep .wing { transform: rotate(-12deg); }
 .pip.oops .pebble, .pip.asleep .pebble { transform: translateY(1px); }
 .pip.listening .wing { transform: rotate(38deg); }
-.pip.idle.perk .wing, .pip-button:hover .pip.idle .wing { transform: rotate(24deg); }
+.pip.idle.perk .wing, .pip-button:hover .pip.idle .wing,
+.pip-hero:hover .pip.idle .wing { transform: rotate(24deg); }
 @keyframes breathe {
     0%, 100% { transform: none; }
     50% { transform: translateY(-1px) scale(1.02, 0.98); }
@@ -117,7 +118,8 @@ CSS = """
 .motion .pip.idle .pebble { animation: breathe 3200ms ease-in-out infinite; }
 .motion .pip.idle .wing { animation: wave 7s ease-in-out 1500ms infinite; }
 .motion .pip.idle.perk .pebble { animation: hop 320ms ease-out; }
-.motion .pip.idle.perk .wing, .motion .pip-button:hover .pip.idle .wing { animation: none; }
+.motion .pip.idle.perk .wing, .motion .pip-button:hover .pip.idle .wing,
+.motion .pip-hero:hover .pip.idle .wing { animation: none; }
 .motion .pip.working .wing { animation: flutter 700ms ease-in-out infinite; }
 .motion .pip.working .pebble { animation: bob 700ms ease-in-out infinite; }
 .motion .pip.attention .pebble { animation: alarm-hop 280ms ease-out; }

@@ -7,10 +7,12 @@ import time
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 from .actions import calculate, files, skills
 from .agents import driver_name
-from .desktop import background
+from .desktop import background, keycap
 from .history import History, local_time
 import sqlite3
+from .const import CHATS_LISTED
 from .shortcuts import LOCAL, local_action
+from .spaces import shorten_home
 
 ACTIONS = {
     'selection': 'Attach selected text', 'clipboard': 'Attach copied text',
@@ -21,7 +23,8 @@ ACTIONS = {
     'replace': 'Paste answer into previous window…', 'preferences': 'Preferences',
     'context': 'Show Hermes context', 'tools': 'List Hermes tools',
     'compress': 'Compress this conversation', 'help': 'Hermes commands',
-    'expand': 'Open in a window or collapse',
+    'expand': 'Open in a window or collapse', 'shortcuts': 'Keyboard shortcuts',
+    'about': 'About Gnopilot', 'quit': 'Quit Gnopilot',
 }
 ICONS = {
     'selection': 'edit-select-all-symbolic', 'clipboard': 'edit-paste-symbolic',
@@ -33,6 +36,8 @@ ICONS = {
     'preferences': 'preferences-system-symbolic', 'context': 'dialog-information-symbolic',
     'tools': 'applications-utilities-symbolic', 'compress': 'package-x-generic-symbolic',
     'help': 'help-browser-symbolic', 'expand': 'focus-windows-symbolic',
+    'shortcuts': 'preferences-desktop-keyboard-shortcuts-symbolic',
+    'about': 'help-about-symbolic', 'quit': 'application-exit-symbolic',
 }
 HERMES_COMMANDS = {'context', 'tools', 'compress', 'help'}
 SEARCH = {'find', 'open', 'calc', 'history', 'skill'}
@@ -40,7 +45,8 @@ VERBS = {
     'selection': 'Attach', 'clipboard': 'Attach', 'attach': 'Choose files',
     'screen': 'Capture', 'window': 'Attach', 'new': 'New chat', 'pin': 'Toggle pin',
     'copy': 'Copy', 'replace': 'Review paste', 'preferences': 'Open',
-    'calc': 'Calculate', 'skill': 'Choose skill', 'expand': 'Switch',
+    'calc': 'Calculate', 'skill': 'Choose skill', 'expand': 'Switch', 'shortcuts': 'Open',
+    'about': 'Open', 'quit': 'Quit',
 }
 
 
@@ -110,23 +116,28 @@ class Palette:
         self.empty_result = Gtk.Label(xalign=0, wrap=True, margin_start=18, margin_end=18,
                                       margin_top=14, margin_bottom=8, css_classes=['dim-label'])
         drawer.append(self.empty_result)
-        footer = Gtk.Box(spacing=5, css_classes=['palette-footer', 'dim-label'])
+        footer = Gtk.Box(spacing=5, css_classes=['palette-footer', 'dim-label', 'caption'])
         self.controls = Gtk.Box(spacing=5)
         footer.append(self.controls)
         self.enter_label = Gtk.Label(margin_end=8)
         self.attach_hint = Gtk.Box(spacing=5)
         for box, keys, text in [(self.controls, '↑↓', 'Navigate'), (self.controls, '↵', None),
                                 (self.attach_hint, 'Ctrl+↵', 'Attach'), (footer, 'Esc', 'Back')]:
-            box.append(Gtk.Label(label=keys, css_classes=['keycap']))
+            box.append(keycap(keys, dim=False))
             box.append(Gtk.Label(label=text, margin_end=8) if text else self.enter_label)
         self.controls.append(self.attach_hint)
         drawer.append(footer)
         self.reveal = Gtk.Revealer(child=drawer, transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
+        self.reveal.connect('notify::reveal-child', lambda *_: self.schedule_compact_fit())
+        self.reveal.connect('notify::child-revealed', lambda *_: self.schedule_compact_fit())
         root.append(self.reveal)
         root.append(self.note)
         self.chips = Adw.WrapBox(child_spacing=6, line_spacing=6, margin_start=12,
             margin_end=14, margin_top=10, visible=False)
-        root.append(self.chips)
+        self.chips_scroll = Gtk.ScrolledWindow(child=self.chips, propagate_natural_height=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER, vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            visible=False, css_classes=['chips-scroll'])
+        root.append(self.chips_scroll)
         self.init_attachment_tools(root)
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect('notify::current-drop', lambda target, _: (
@@ -143,7 +154,10 @@ class Palette:
             GLib.idle_add(lambda: self.note.add_css_class('arrive') and False)
         self.note.set_label(text)
         self.note.set_visible(bool(text))
-        self.resize_thread()
+        if hasattr(self, 'compact_fit'):
+            self.compact_fit()
+        else:
+            self.resize_thread()
         if text and self.capture is None:
             self.notice_timer = GLib.timeout_add_seconds(6, self.expire, text)
 
@@ -151,7 +165,10 @@ class Palette:
         self.notice_timer = None
         if self.note.get_label() == text:
             self.note.hide()
-            self.resize_thread()
+            if hasattr(self, 'compact_fit'):
+                self.compact_fit()
+            else:
+                self.resize_thread()
         return False
 
     def input(self):
@@ -196,6 +213,8 @@ class Palette:
         names = sorted(ACTIONS, key=lambda n: -weights[n])
         if self.local_only or self.backend.driver.id != 'hermes':
             names = [n for n in names if n not in HERMES_COMMANDS and n != 'skill']
+        if getattr(self, 'app_mode', False):
+            names = [n for n in names if n != 'pin']
         matches = ranked(names, query, lambda n: (n, ACTIONS[n]))
         remote = [] if self.local_only else [
             ('/' + name, self.backend.driver.name, lambda n=name: self.agent_command(n), 'go-up-symbolic', None)
@@ -241,6 +260,7 @@ class Palette:
             {'attach': self.choose_files, 'selection': self.selection,
              'clipboard': lambda: self.selection(True), 'screen': self.screenshot,
              'window': self.context, 'pin': self.pin, 'preferences': self.preferences,
+             'shortcuts': self.show_shortcuts, 'about': self.show_about, 'quit': self.quit,
              'copy': self.copy_answer, 'replace': self.replace,
              'expand': lambda: self.set_app_mode(not self.app_mode)}[name]()
 
@@ -250,7 +270,7 @@ class Palette:
         self.button.set_sensitive(bool(self.rows))
         if not self.rows:
             self.button.set_icon_name('system-search-symbolic')
-            self.button.set_tooltip_text('Refine your search')
+            self.button.set_tooltip_text('Refine Your Search')
             return
         row = self.results.get_selected_row()
         if self.verb:
@@ -285,9 +305,9 @@ class Palette:
             box.append(Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END, xalign=0,
                                  max_width_chars=40, css_classes=['row-title']))
             box.append(Gtk.Label(label=sub, ellipsize=Pango.EllipsizeMode.START, xalign=1, hexpand=True,
-                                 max_width_chars=32, css_classes=['dim-label', 'row-sub']))
+                                 max_width_chars=32, css_classes=['dim-label', 'row-sub', 'caption']))
             if keys:
-                box.append(Gtk.Label(label=keys, css_classes=['keycap', 'dim-label'], valign=Gtk.Align.CENTER))
+                box.append(keycap(keys))
             self.results.append(box)
         if rows:
             self.results.select_row(self.results.get_row_at_index(0))
@@ -413,14 +433,15 @@ class Palette:
             return
         def found(matches):
             if self.search_id == token:
-                self.show_rows([(p.name, str(p.parent).replace(str(Path.home()), '~', 1),
+                self.show_rows([(p.name, shorten_home(p.parent),
                                  lambda path=p: self.open_path(path),
                                  'folder-symbolic' if p.is_dir() else 'text-x-generic-symbolic')
                                 for p in matches], 'Open', 'No matching local files. Try a shorter name.', matches)
         def failed(error):
             if self.search_id == token:
                 self.show_rows([], empty=error)
-        background(lambda: files(query), found, failed)
+        root = self.settings.capture.files_root or None
+        background(lambda: files(query, root), found, failed)
 
     def open_path(self, path):
         executable = path.is_file() and os.access(path, os.X_OK)
@@ -436,7 +457,7 @@ class Palette:
         except GLib.Error as exc:
             self.notice(exc.message)
 
-    def update_index(self, instance, rows):
+    def update_index(self, instance, rows, *, draw=True):
         try:
             if rows:
                 self.index.merge(instance, rows)
@@ -446,12 +467,13 @@ class Palette:
             self.notice("Recent chats unavailable. Your agent still keeps its conversations.")
         if self.input().startswith('/history '):
             self.refresh()
-        self.draw_chats()
+        if draw:
+            self.draw_chats()
 
-    def load_sessions(self, force=False):
+    def load_sessions(self, force=False, *, draw=True):
         backend = self.backend
         instance = backend.instance_id
-        self.update_index(instance, [])
+        self.update_index(instance, [], draw=draw)
         if self.local_only:
             if force:
                 self.notice("Local-only mode is active. Choose an agent in Setup to refresh chats.")
@@ -466,7 +488,7 @@ class Palette:
                 self.imported.add(instance)
                 self.update_index(instance, rows)
                 if force:
-                    self.notice("Showing the latest 500 chats from this agent."
+                    self.notice(f"Showing the latest {CHATS_LISTED} chats from this agent."
                                 if backend.list_truncated else "Conversations refreshed.")
             elif force:
                 self.notice(rows)
@@ -477,13 +499,16 @@ class Palette:
 
     def restore(self, item):
         if self.navigation_blocked("switching chats"):
-            return
+            return False
         if item['instance'] != self.backend.instance_id or self.local_only:
             if not self.select_agent(item['instance'], restoring=True):
-                return
+                return False
         self.recent_actions.appendleft('history')
         draft, items = self.saved_draft, self.items[:]
-        self.reset()
+        self.reset(_for_restore=True)
+        self.active_space = self.chat_space(item)
+        self._space_context_sent = True
+        self.update_space_ui()
         self.set_title(item.get('title') or 'Previous conversation')
         self.busy = True
         self.sent = ''
@@ -496,28 +521,44 @@ class Palette:
         self.update_divider()
         self.hint.set_label('Ask a follow-up…')
         self.changed()
+        self.resize_thread()
         self.prepare_bridge()
+        raw_cwd = item.get('cwd')
+        project = item.get('workspace')
+        self._agent_workspace = Path(project) if isinstance(project, str) and Path(project).is_absolute() else None
+        explicit_cwd = isinstance(raw_cwd, str) and bool(raw_cwd.strip())
+        if hasattr(self, "sync_workspace"):
+            self.sync_workspace(cwd=raw_cwd if explicit_cwd else None, is_replay=True, explicit_cwd=explicit_cwd)
+        if getattr(self, "workspace", None) is not None:
+            self.workspace.reset_subagent_session(item['instance'], item['sessionId'])
         self.backend.browse(item['sessionId'], item.get('cwd'))
+        return True
 
     def quick_key(self, key, mods):
         action = local_action(key, mods)
         modifiers = mods & Gtk.accelerator_get_default_mod_mask()
+        in_workspace = hasattr(self, "focus_in_workspace") and self.focus_in_workspace()
+        if (self.app_mode and Gdk.keyval_to_lower(key) == Gdk.KEY_p
+                and modifiers == Gdk.ModifierType.CONTROL_MASK and hasattr(self, "workspace_browse")):
+            # App window: Ctrl+P browses workspace files (the composer's pin is compact-only).
+            self.workspace_browse()
+            return True
         if key == Gdk.KEY_Escape and self.recording:
             self.voice_end(True)
         elif key == Gdk.KEY_Escape and self.reveal.get_reveal_child():
             self.leave_search()
-        elif (self.paths and modifiers == Gdk.ModifierType.CONTROL_MASK
+        elif (not in_workspace and self.paths and modifiers == Gdk.ModifierType.CONTROL_MASK
               and key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)):
             selected = self.results.get_selected_row()
             path = self.paths[selected.get_index() if selected else 0]
             if self.add_file(Gio.File.new_for_path(str(path))):
                 self.recent_actions.appendleft('find')
                 self.leave_search()
-        elif (self.rows and not modifiers
+        elif (not in_workspace and self.rows and not modifiers
               and key in (Gdk.KEY_Up, Gdk.KEY_Down, Gdk.KEY_Return, Gdk.KEY_KP_Enter)):
             self.navigate(key)
         elif action == 'voice':
-            self.voice_start()
+            self.voice_start(hold=True)
         elif action == 'fullscreen':
             self.toggle_fullscreen()
         elif action == 'history' and self.app_mode:
@@ -526,8 +567,17 @@ class Palette:
             self.run_action('history')
         elif action == 'new':
             self.new_chat()
+        elif action == 'browse':
+            # Ctrl+P only browses files in the app window; the compact launcher ignores it.
+            if not (self.app_mode and hasattr(self, "workspace_browse")):
+                return False
+            self.workspace_browse()
+        elif action == 'pin' and self.app_mode:
+            # Pin belongs to the compact launcher; never consume the key in the app window.
+            return False
         elif action:
             callbacks = {'stop': self.stop, 'quit': self.quit, 'preferences': self.preferences,
+                         'shortcuts': self.show_shortcuts, 'about': self.show_about,
                          'pin': self.pin, 'attach': self.choose_files, 'selection': self.selection,
                          'clipboard': lambda: self.selection(True), 'screen': self.screenshot,
                          'window': self.context, 'expand': lambda: self.set_app_mode(not self.app_mode)}
@@ -537,5 +587,5 @@ class Palette:
         return True
 
     def released(self, controller, key, code, mods):
-        if key in (Gdk.KEY_space, Gdk.KEY_Control_L, Gdk.KEY_Control_R):
+        if getattr(self, "voice_hold", False) and key in (Gdk.KEY_space, Gdk.KEY_Control_L, Gdk.KEY_Control_R):
             self.voice_end()

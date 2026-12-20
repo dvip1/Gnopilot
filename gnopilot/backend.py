@@ -10,25 +10,25 @@ import threading
 
 from gi.repository import GLib
 
-from .agents import DRIVERS, Status, auth_method_kind, environment, mapping, records
+from .agents import DRIVERS, PROVIDER_PREFIX, Status, auth_method_kind, mapping, records
+from .const import AGENT_STOP_GRACE, CHATS_LISTED, MAX_BUFFER, MAX_LINE, MAX_MESSAGES, MAX_OUTGOING
 from .doctor import VERSION
+from .settings import secure_url
 
-
-# Bound both byte count and message count. An outgoing prompt can contain eight
-# 4 MiB images encoded as base64. Incoming replies should be streamed in chunks.
-MAX_LINE = 8 << 20
-MAX_BUFFER = 16 << 20
-MAX_MESSAGES = 2048
-MAX_OUTGOING = 64
+# MAX_LINE and MAX_BUFFER bound byte counts, MAX_MESSAGES and MAX_OUTGOING message counts.
+# An outgoing prompt can contain eight 4 MiB images encoded as base64.
 AUTH_URL_PREFIX = b"Open the following link to authenticate the ACP server: "
 
 
 class Hermes:
-    def __init__(self, event, command=None, *, driver="hermes", instance_id=None, terminal=False):
+    def __init__(self, event, command=None, *, driver="hermes", instance_id=None, terminal=False,
+                 timeout=None, stop_grace=AGENT_STOP_GRACE):
         self.event = event
         self.command = command
         self.driver = DRIVERS[driver] if isinstance(driver, str) else driver
         self.instance_id = instance_id or self.driver.id
+        self.timeout = timeout or self.driver.timeout
+        self.stop_grace = stop_grace
         self.terminal = terminal
         self.status = Status(installed=bool(command or self.driver.resolve()))
         self.unavailable = not self.status.installed
@@ -40,6 +40,7 @@ class Hermes:
         self.serial = self.turn_id = 0
         self._requests = {}
         self.permissions = {}
+        self._agy_tools = {}
         self._scratch = str(Path(GLib.get_user_data_dir()) / "gnopilot" / "scratch")
         self.selected_cwd = None
         self.cwd = self._scratch
@@ -77,8 +78,9 @@ class Hermes:
             raise FileNotFoundError(self.driver.name)
         Path(self._scratch).mkdir(parents=True, exist_ok=True, mode=0o700)
         self._started_command = command
+        proc_cwd = "/" if self.instance_id.startswith(PROVIDER_PREFIX) else self._scratch
         self.process = subprocess.Popen(
-            command, cwd=self._scratch, env=environment(), stdin=subprocess.PIPE,
+            command, cwd=proc_cwd, env=self.driver.environment(), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True
         )
         self.unavailable = False
@@ -117,9 +119,14 @@ class Hermes:
                     self.disconnected(proc)
                     return False
                 if line.startswith(AUTH_URL_PREFIX):
-                    url = line[len(AUTH_URL_PREFIX):].decode("utf-8", "replace").strip()
-                    if url.startswith(("https://", "http://")):
-                        self.event("auth_url", url)
+                    if self.pending == "authenticate" or self.status.auth == "unauthenticated":
+                        url = line[len(AUTH_URL_PREFIX):].decode("utf-8", "replace").strip()
+                        try:
+                            url = secure_url(url)
+                        except ValueError:
+                            url = ""
+                        if url:
+                            self.event("auth_url", url)
                     continue
                 try:
                     msg = json.loads(line)
@@ -154,7 +161,6 @@ class Hermes:
                 pass
             finally:
                 enqueue(b"")
-                proc.wait()
 
         for target in (write, read):
             threading.Thread(target=target, daemon=True).start()
@@ -175,11 +181,11 @@ class Hermes:
             self.pending = method
         timer = None
         if method not in ("session/prompt", "authenticate"):
-            timer = GLib.timeout_add_seconds(self.driver.timeout, self.timeout, self.serial)
+            timer = GLib.timeout_add_seconds(self.timeout, self.timed_out, self.serial)
         self._requests[self.serial] = (method, timer)
         self.send(id=self.serial, method=method, params=params)
 
-    def timeout(self, serial):
+    def timed_out(self, serial):
         # IDs increase across restarts and close() drops the old generation.
         entry = self._requests.pop(serial, None)
         if entry:
@@ -306,6 +312,7 @@ class Hermes:
             return
         self.warming = False
         self.turn_id += 1
+        self._agy_tools.clear()
         self.turn_complete = self.outcome_unknown = False
         self.attachments = list(attachments)
         self.text = text
@@ -345,7 +352,8 @@ class Hermes:
             else:
                 self.request("session/new", cwd=self.cwd, mcpServers=self.mcp_servers, **extra)
         elif self._probe:
-            self.request("session/new", cwd=self._scratch, mcpServers=[])
+            self.request("session/catalog" if self.status.can_catalog else "session/new",
+                         cwd=self._scratch, mcpServers=[])
         else:
             self.event("ready", "")
 
@@ -374,6 +382,31 @@ class Hermes:
             return False
         self._control = callback
         self.request("auth/logout")
+        return True
+
+    def refresh_usage(self, callback):
+        """Read account quota on demand, keeping unrelated session state intact."""
+        if self.pending or self._control or not self.initialized:
+            return False
+        if self.driver.native:
+            self._control = callback
+            self.request("session/usage", cwd=self._scratch)
+            return True
+        if self.driver.id != "agy":
+            return False
+        command = self.driver.resolve_cli()
+        if not command:
+            return False
+        from .antigravity import quota_lines
+        def load():
+            try:
+                result = subprocess.run([command[0], "usage", "--json"], env=self.driver.environment(),
+                                        cwd=self._scratch, capture_output=True, timeout=self.timeout, check=True)
+                lines = quota_lines(json.loads(result.stdout))
+                GLib.idle_add(callback, "usage", lines)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                GLib.idle_add(callback, "error", "Usage information is unavailable.")
+        threading.Thread(target=load, daemon=True).start()
         return True
 
     def set_config_option(self, category, value, callback):
@@ -448,15 +481,30 @@ class Hermes:
             elif active and kind == "agent_thought_chunk":
                 text = mapping(update.get("content")).get("text")
                 self.event("thinking", text if isinstance(text, str) else "")
+            elif kind == "subagent_update" and self.driver.id == "codex":
+                if (replay or (session and session == self.session and not self.loading)) and isinstance(
+                        update.get("subagentId"), str):
+                    self.event("subagent", (self.instance_id, session, update))
             elif active and kind in ("tool_call", "tool_call_update") and update.get("toolCallId"):
+                if self.driver.id == "agy":
+                    from .antigravity import normalize_tool, native_fields
+                    update = normalize_tool(update)
+                    if len(self._agy_tools) < MAX_MESSAGES:
+                        command = native_fields(update.get("rawInput")).get("command")
+                        if isinstance(command, str) and 0 < len(command) <= 64000:
+                            self._agy_tools[update["toolCallId"]] = {"rawInput": {"command": command}}
                 self.event("tool", update)
         elif method == "session/request_permission" and ident is not None:
             options = {o["kind"]: o["optionId"] for o in records(params.get("options"))
-                       if isinstance(o.get("kind"), str) and isinstance(o.get("optionId"), str)}
+                       if isinstance(o.get("kind"), str) and isinstance(o.get("optionId"), str) and o["optionId"]}
             key = (self.turn_id, ident)
             if active and ("allow_once" in options or "allow_always" in options) and isinstance(params.get("toolCall"), dict):
                 self.permissions[key] = options
-                self.event("approval", (key, params["toolCall"]))
+                call = params["toolCall"]
+                if self.driver.id == "agy":
+                    from .antigravity import normalize_tool
+                    call = normalize_tool(call, self._agy_tools.get(call.get("toolCallId")), approval=True)
+                self.event("approval", (key, call))
             else:
                 self.send(id=ident, result={"outcome": {"outcome": "cancelled"}})
         elif ident is not None:
@@ -480,20 +528,28 @@ class Hermes:
             detail = str(err.get("message") or "Agent error.")
             if err.get("code") == -32000:
                 self.status.auth = "unauthenticated"
-                detail = "Sign in to continue."
+                if not self.instance_id.startswith(PROVIDER_PREFIX):
+                    detail = "Sign in to continue."
             if method == "session/list":
                 self._listed("error", detail)
             elif method == "session/close":
                 return
-            elif method == "session/new" and self._probe and not self.queued:
+            elif method == "session/usage":
+                self.pending = None
+                cb, self._control = self._control, None
+                if cb:
+                    cb("error", detail)
+            elif method in ("session/new", "session/catalog") and self._probe and not self.queued:
                 self.pending = None
                 self._early_updates.clear()
                 self._probed("error", detail)
-            elif self._pending_prefs or (method in ("session/set_config_option", "session/set_model") and self.queued and not self._control):
+            elif method in ("session/set_config_option", "session/set_model") and self.queued and not self._control:
                 # Saved preference no longer valid on this agent; continue with agent default.
                 self.pending = None
-                if not self._apply_next_preference() and self.queued and self.process is proc:
-                    self.prompt()
+                if not self._apply_next_preference():
+                    self.event("ready", self.model)
+                    if self.queued and self.process is proc:
+                        self.prompt()
             else:
                 self.fail("Stopped." if self.stopping else detail)
             return
@@ -508,14 +564,14 @@ class Hermes:
                              if isinstance(row.get("sessionId"), str))
             cursor = result.get("nextCursor")
             if (isinstance(cursor, str) and cursor and cursor not in self._cursors
-                    and len(self.rows) < 500 and len(self._cursors) < 100):
+                    and len(self.rows) < CHATS_LISTED and len(self._cursors) < 100):
                 self._cursors.add(cursor)
                 self.request("session/list", cursor=cursor)
             else:
                 self.list_truncated = bool(
-                    (isinstance(cursor, str) and cursor) or len(self.rows) > 500
+                    (isinstance(cursor, str) and cursor) or len(self.rows) > CHATS_LISTED
                 )
-                self._listed("sessions", self.rows[:500])
+                self._listed("sessions", self.rows[:CHATS_LISTED])
             return
         if method == "session/prompt" and not isinstance(result.get("stopReason"), str):
             self.disconnected(proc, "Missing stop reason.")
@@ -531,6 +587,16 @@ class Hermes:
                 self._list()
             if proc is self.process and not self.pending:
                 self._dispatch()
+        elif method == "session/catalog":
+            self.status.auth = "authenticated"
+            self.status.configure(result)
+            self._catalog_changed()
+            self.status.clear_session()
+            self._probed("done")
+        elif method == "session/usage":
+            cb, self._control = self._control, None
+            if cb:
+                cb("usage", [line for line in result.get("lines", []) if isinstance(line, str)])
         elif method in ("session/load", "session/resume", "session/new"):
             session = self.loading or result.get("sessionId")
             if not isinstance(session, str) or not session:
@@ -603,15 +669,23 @@ class Hermes:
                 self._catalog_changed()
             cb("done", "")
 
+    def permission_scope(self, key):
+        options = self.permissions.get(key) or {}
+        if "allow_once" in options:
+            return "once"
+        if "allow_always" in options:
+            return "always"
+        return "once"
+
     def decide(self, key, allow):
         options = self.permissions.pop(key, None)
         if options is None or key[0] != self.turn_id:
             return
         if allow:
-            option = options.get("allow_once") or options.get("allow_always")
+            option = options["allow_once"] if "allow_once" in options else options.get("allow_always")
         else:
-            option = options.get("reject_once") or options.get("reject_always")
-        outcome = ({"outcome": "selected", "optionId": option} if option is not None
+            option = options["reject_once"] if "reject_once" in options else options.get("reject_always")
+        outcome = ({"outcome": "selected", "optionId": option} if option
                    else {"outcome": "cancelled"})
         self.send(id=key[1], result={"outcome": outcome})
 
@@ -633,12 +707,13 @@ class Hermes:
             self.fail("Stopped.")
             return
         self.stopping = True
-        self._cancel_timer = GLib.timeout_add_seconds(5, self._cancel_timeout, self.process, self.turn_id)
+        self._cancel_timer = GLib.timeout_add_seconds(self.stop_grace, self._cancel_timeout, self.process, self.turn_id)
         for _, ident in list(self.permissions):
             self.send(id=ident, result={"outcome": {"outcome": "cancelled"}})
             if not self.process:
                 return
         self.permissions.clear()
+        self._agy_tools.clear()
         self.send(method="session/cancel", params={"sessionId": self.session})
 
     def disconnected(self, proc, message="Agent disconnected."):
@@ -676,27 +751,36 @@ class Hermes:
         self.permissions.clear()
         self._stop_watchdog()
         self.title = ""
+        self._pending_prefs.clear()
         self._early_updates.clear()
         self.status.clear_session()
         callbacks = self._list_callback, self._control, self._probe
         self._list_callback = self._control = self._probe = None
         if proc:
             if outgoing is not None:
+                while True:
+                    try:
+                        outgoing.get_nowait()
+                    except queue.Empty:
+                        break
                 try:
                     outgoing.put_nowait(None)
                 except queue.Full:
                     pass
             def signal_group(sig):
+                if proc.poll() is not None:
+                    return
                 try:
                     if proc.pid > 0:
                         os.killpg(proc.pid, sig)
                     else:
                         proc.send_signal(sig)
                 except (ProcessLookupError, PermissionError, OSError):
-                    try:
-                        proc.send_signal(sig)
-                    except OSError:
-                        pass
+                    if proc.poll() is None:
+                        try:
+                            proc.send_signal(sig)
+                        except OSError:
+                            pass
 
             signal_group(signal.SIGTERM)
 

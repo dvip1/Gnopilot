@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from gnopilot.actions import calculate, files, attachment, skills, hermes_home
+from gnopilot.spaces import strip_space_hint
 
 
 def fake():
@@ -53,7 +54,21 @@ def fake():
             emit(id=ident, result={})
         elif method == "session/prompt":
             prompt_id = ident
-            text = msg["params"]["prompt"][0]["text"].partition("\n\n[Launcher GUI formatting preference")[0]
+            body = msg["params"]["prompt"][0]["text"]
+            text = strip_space_hint(body).partition("\n\n[Launcher GUI formatting preference")[0]
+            if len(sys.argv) > 4 and text in ("hi", "work on Gnopilot", "check project changes", "switch to Sample"):
+                project = sys.argv[4] if text == "switch to Sample" else sys.argv[3]
+                if text in ("work on Gnopilot", "switch to Sample"):
+                    update("tool_call", title="pwd -P", toolCallId="pwd", status="in_progress",
+                           rawInput={"command": "pwd -P"})
+                    update("tool_call_update", toolCallId="pwd", status="completed", rawOutput=project)
+                elif text == "check project changes":
+                    assert project in body
+                    update("tool_call", title="git status", toolCallId="status", status="completed",
+                           rawInput={"command": "git status", "cwd": project})
+                chunk("Ready. [Project](project.py#L1)" if text == "work on Gnopilot" else "Ready.")
+                emit(id=ident, result=dict(stopReason="end_turn"))
+                continue
             if text == "visual example":
                 assert "hermes-html" in msg["params"]["prompt"][0]["text"]
                 chunk("```hermes-html\n<table data-view=\"bars\"><tr><th>Name</th><th>Hours</th></tr>")
@@ -88,7 +103,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["fake"]:
 from gnopilot.launcher import companion, Launcher, Hermes, GLib, Gtk, CSS, tool_text, Pango, Gdk, Gio
 from gnopilot.answers import reply_files, blocks, markup, visual_data, Visual, CodeBlock, PENDING
 from gnopilot.interactive import document_title, CardHost
-from gnopilot.desktop import recording_level
+from gnopilot.desktop import TextBlock, recording_level
 from gnopilot.palette import ranked
 from gnopilot.shortcuts import LOCAL, KEYS, local_action, capture_label
 
@@ -100,14 +115,25 @@ def command():
 class Shortcuts(unittest.TestCase):
     def test_focused_keys(self):
         alt = Gdk.ModifierType.ALT_MASK
-        shift_ctrl = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
-        self.assertEqual(len(LOCAL), len(KEYS))
-        self.assertEqual(local_action(Gdk.KEY_s, alt), "selection")
-        self.assertEqual(local_action(Gdk.KEY_a, alt), "screen")
-        self.assertEqual(local_action(Gdk.KEY_w, alt), "window")
-        self.assertEqual(local_action(Gdk.KEY_v, alt), "clipboard")
-        for key in (Gdk.KEY_S, Gdk.KEY_A, Gdk.KEY_s, Gdk.KEY_a):
-            self.assertIsNone(local_action(key, shift_ctrl))
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        shift_ctrl = ctrl | Gdk.ModifierType.SHIFT_MASK
+        self.assertEqual(set(LOCAL), set(KEYS.values()))
+        for name, (_, accelerator) in LOCAL.items():
+            valid, key, mods = Gtk.accelerator_parse(accelerator)
+            self.assertTrue(valid, accelerator)
+            self.assertEqual(local_action(key, mods), name)
+        self.assertEqual(local_action(Gdk.KEY_question, shift_ctrl), "shortcuts")
+        self.assertEqual(local_action(Gdk.KEY_s, shift_ctrl), "selection")
+        self.assertEqual(local_action(Gdk.KEY_a, shift_ctrl), "screen")
+        self.assertEqual(local_action(Gdk.KEY_w, shift_ctrl), "window")
+        self.assertEqual(local_action(Gdk.KEY_v, shift_ctrl), "clipboard")
+        self.assertEqual(local_action(Gdk.KEY_p, shift_ctrl), "pin")
+        self.assertEqual(local_action(Gdk.KEY_f, ctrl), "history")
+        # HIG: app shortcuts never use Alt, and Print (Ctrl+P) is not Pin.
+        for key in (Gdk.KEY_S, Gdk.KEY_A, Gdk.KEY_W, Gdk.KEY_V, Gdk.KEY_f, Gdk.KEY_p):
+            self.assertIsNone(local_action(key, alt))
+        self.assertEqual(local_action(Gdk.KEY_p, ctrl), "browse")
+        self.assertIsNone(local_action(Gdk.KEY_h, ctrl))
         self.assertIsNone(local_action(Gdk.KEY_s, 0))
         self.assertIsNone(local_action(Gdk.KEY_q, alt | shift_ctrl))
         self.assertEqual(capture_label("<Super><Control><Shift>F23", "Ctrl"), "Ctrl+Copilot")
@@ -199,13 +225,13 @@ class Shortcuts(unittest.TestCase):
 
     def test_reduced_motion(self):
         app = Mock()
-        app.get_setting.return_value = True
+        app.settings.appearance.animate = True
         app.window.get_settings.return_value.get_property.return_value = False
         Launcher.update_motion(app)
         app.root.remove_css_class.assert_called_once_with("motion")
         app.reveal.set_transition_duration.assert_called_once_with(0)
         app.window.get_settings.return_value.get_property.return_value = True
-        app.get_setting.return_value = False
+        app.settings.appearance.animate = False
         Launcher.update_motion(app)
         self.assertEqual(app.root.remove_css_class.call_count, 2)
 
@@ -215,6 +241,8 @@ class Shortcuts(unittest.TestCase):
             env = dict(os.environ, HOME=home, XDG_DATA_HOME=home + "/share",
                        XDG_CONFIG_HOME=home + "/config", GSETTINGS_BACKEND="memory",
                        DBUS_SESSION_BUS_ADDRESS="unix:path=" + home + "/no-session")
+            # Exercise the Hermes skill install path in the private home too.
+            env["HERMES_HOME"] = home + "/.hermes"
             result = subprocess.run([sys.executable, "-c", INSTALL_CHECK],
                                     cwd=ROOT, env=env,
                                     text=True, capture_output=True)
@@ -342,7 +370,9 @@ class Tests(unittest.TestCase):
             path = Path(folder) / "sample test.txt"
             path.write_text("sample")
             blocks = [attachment(path)[1], attachment(folder)[1],
-                      {"type": "text", "text": "Selection: example"}]
+                      {"type": "text", "text": "Selection: example"},
+                      TextBlock({"type": "text", "text": "Pasted text:\nline 1\nline 2"},
+                                "line 1\nline 2", "Pasted text")]
             self.assertIn("%20", blocks[0]["uri"])
             self.client.submit(self.prompt, blocks)
             self.wait()
@@ -447,7 +477,7 @@ class Tests(unittest.TestCase):
                 self.assertTrue(host.eligible(body, True))
             self.client.loading = "other"
             self.assertFalse(host.eligible(body, True))
-            host.app.get_setting.return_value = False
+            host.app.settings.replies.visuals = False
             self.assertFalse(host.eligible(body, False))
 
     def test_streaming_markdown(self):
@@ -644,24 +674,30 @@ def gui():
             while not app.window.get_height():
                 yield
             # One calm composer card: no starter cards, prose or keycap bar in the start view.
-            assert 110 <= app.window.get_height() <= 160, app.window.get_height()
+            assert 80 <= app.window.get_height() <= 130, app.window.get_height()
             while app.root.get_opacity() <= 0.95:
                 yield
             assert app.root.has_css_class("motion") == bool(
-                app.get_setting("animate") and app.window.get_settings().get_property("gtk-enable-animations"))
+                app.settings.appearance.animate and app.window.get_settings().get_property("gtk-enable-animations"))
             app.fill("")  # Clear any keystrokes received while the test window took focus.
             assert not hasattr(app, "starters") and not hasattr(app, "key_hint")
             assert app.hint.get_label() == "Ask anything…" and app.hint.get_visible()
             assert app.composer.get_last_child().has_css_class("composer-tools")
             # Tool buttons act like their keys and name them.
             assert "Ctrl+O" in app.tool_buttons["attach"].get_tooltip_text()
-            assert "Alt+V" in app.tool_buttons["clipboard"].get_tooltip_text()
-            assert "Alt+A" in app.tool_buttons["screen"].get_tooltip_text()
+            assert app.tool_buttons["files"].get_tooltip_text().startswith("Choose Files (Ctrl+O)")
+            assert "Shift+Ctrl+V" in app.tool_buttons["clipboard"].get_tooltip_text()
+            assert "Shift+Ctrl+S" in app.tool_buttons["selection"].get_tooltip_text()
+            assert "Shift+Ctrl+A" in app.tool_buttons["screen"].get_tooltip_text()
+            assert app.tool_buttons["history"].get_tooltip_text().startswith("Search Chats (Ctrl+F)")
             assert app.recent.get_visible() and app.expand.get_visible() and app.pin_icon.get_visible()
             assert app.pinned and app.pin_icon.get_active()
             app.pin_icon.emit("clicked")
             assert not app.pinned
             app.pin()
+            # The attach menu groups the context actions; expand and pin stay directly on the bar.
+            assert app.attach_menu.get_popover() is not None
+            assert app.expand.get_parent() is app.pin_icon.get_parent()
             with tempfile.TemporaryDirectory() as temp:
                 path = Path(temp).resolve() / "Comparison sheet.xlsx"
                 path.touch()
@@ -812,7 +848,7 @@ def gui():
             assert app.follow and not app.jump.get_visible()
             # Expanded: a normal resizable window that keeps the chat and never hides on Escape.
             assert app.app_mode and app.window.get_resizable() and app.window.get_content() is app.app_layout
-            assert app.root.get_parent() is app.clamp and not app.handle.get_visible()
+            assert app.root.get_parent() is app.clamp and not hasattr(app, "handle")
             # The same composer, minus the compact-only controls the window already has.
             assert not (app.recent.get_visible() or app.expand.get_visible() or app.pin_icon.get_visible())
             assert app.agent_button.get_visible() and app.mic_button.get_visible()
@@ -850,8 +886,11 @@ def gui():
             assert app.last_answer == "Old reply"
             action_bars = [w for w in app.thread if w.has_css_class("answer-actions")]
             assert len(action_bars) == 2, len(action_bars)
-            assert action_bars[0].get_first_child().get_tooltip_text() == "Copy earlier answer"
-            assert action_bars[1].get_first_child().get_tooltip_text() == "Copy answer"
+            assert action_bars[0].get_first_child().get_tooltip_text() == "Copy Earlier Answer"
+            assert action_bars[1].get_first_child().get_tooltip_text() == "Copy Answer"
+            for bar in action_bars:
+                copy = bar.get_first_child()
+                assert copy.get_label() == "Copy" and isinstance(copy.get_child(), Gtk.Label)
             assert app.app_mode and app.window.get_content() is app.app_layout
             assert app.input() == "Draft for old chat" and len(app.items) == 1
             assert app.window.is_fullscreen()
@@ -921,14 +960,14 @@ def gui():
             while app.busy:
                 yield
             assert app.window.pip_state == "done"
-            if app.get_setting("notify"):
+            if app.settings.general.notify:
                 app.send_notification.assert_called_once()
             app.present_launcher()
             assert app.window.pip_state == "idle"
             app.reset()
             yield
-            assert 110 <= app.window.get_height() <= 160, app.window.get_height()
-            with unittest.mock.patch.object(app, "get_setting", return_value=True):
+            assert 80 <= app.window.get_height() <= 130, app.window.get_height()
+            with unittest.mock.patch.object(app.settings.replies, "visuals", True):
                 app.fill("visual example")
                 app.action()
                 while app.busy:
@@ -949,7 +988,9 @@ def gui():
     steps = exercise()
     GLib.timeout_add(200, lambda: next(steps, False) is None)
     def timed_out():
-        failures.append(TimeoutError(f"GUI stalled at line {steps.gi_frame.f_lineno}"))
+        failures.append(TimeoutError(f"GUI stalled at line {steps.gi_frame.f_lineno}, "
+                                     f"fullscreen={app.window.is_fullscreen()}, "
+                                     f"width={app.window.get_width()}, target={app.launcher_width}"))
         app.quit()
     GLib.timeout_add_seconds(25, timed_out)
     app.run([sys.argv[0]])

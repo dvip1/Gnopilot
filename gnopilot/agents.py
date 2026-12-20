@@ -4,6 +4,9 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
+
+from .const import AGENT_TIMEOUT, ENV_ALLOWLIST
 
 
 @dataclass(frozen=True)
@@ -14,23 +17,63 @@ class Driver:
     login: tuple[str, ...] = ()
     install: tuple[str, ...] = ()
     install_hint: str = ""
-    timeout: int = 60
+    timeout: int = AGENT_TIMEOUT
+    icon: str = "gnopilot-agent-generic"
+    native: bool = False
 
-    def resolve(self):
+    def resolve_cli(self):
         if not self.command:
             return ()
         binary, *args = self.command
+        if self.native:
+            binary = os.path.expanduser(os.environ.get(f"GNOPILOT_{self.id.upper()}_PATH") or binary)
         path = shutil.which(binary) or shutil.which(binary, path=str(Path.home() / ".local/bin"))
         return (os.path.abspath(path), *args) if path else ()
 
+    def resolve(self):
+        cli = self.resolve_cli()
+        if not cli or not self.native:
+            return cli
+        root = str(Path(__file__).resolve().parents[1])
+        bootstrap = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                     "from gnopilot.native_agent import main; main(*sys.argv[2:])")
+        return (sys.executable, "-I", "-c", bootstrap, root, self.id, cli[0])
+
+    def environment(self):
+        env = environment()
+        config = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}.get(self.id)
+        if self.native and config and os.environ.get(config):
+            env[config] = os.path.abspath(os.path.expanduser(os.environ[config]))
+        return env
+
 
 DRIVERS = {
-    "hermes": Driver("hermes", "Hermes", ("hermes", "acp"), ("--setup",),
+    "hermes": Driver("hermes", "Hermes", ("hermes", "acp"), ("--setup",), icon="gnopilot-agent-hermes",
                      install_hint="Install the Hermes CLI using its official instructions, then verify `hermes acp --check`."),
-    "agy": Driver("agy", "Antigravity", ("agy", "acp"), ("--login",),
+    "agy": Driver("agy", "Antigravity", ("agy", "acp"), ("--login",), icon="gnopilot-agent-antigravity",
                   install_hint="Install the Antigravity CLI using its official instructions, then retry."),
+    "codex": Driver("codex", "Codex", ("codex",), ("login",), native=True, icon="gnopilot-agent-codex-symbolic",
+                    install_hint="Install the official Codex CLI, then run codex login."),
+    "claude": Driver("claude", "Claude Code", ("claude",), ("auth", "login"), native=True, icon="gnopilot-agent-claude",
+                     install_hint="Install the official Claude Code CLI, then run claude auth login."),
     "fake": Driver("fake", "Test agent", (), timeout=5),  # explicit test command required
 }
+
+
+PROVIDER_PREFIX = "api:"
+# API providers are told apart by the protocol they speak, not by brand.
+PROVIDER_ICONS = {"anthropic": "gnopilot-agent-messages-api", "openai": "gnopilot-agent-chat-api"}
+
+
+def register_providers(providers):
+    """Offer each configured API provider as an agent, replacing earlier registrations."""
+    from . import api_agent  # Imported here: the doctor reads DRIVERS without GObject.
+    for ident in [i for i in DRIVERS if i.startswith(PROVIDER_PREFIX)]:
+        del DRIVERS[ident]
+    for ident, provider in providers.items():
+        DRIVERS[PROVIDER_PREFIX + ident] = Driver(PROVIDER_PREFIX + ident, provider.name,
+                                                  api_agent.command(ident),
+                                                  icon=PROVIDER_ICONS.get(provider.kind, Driver.icon))
 
 
 def driver_name(instance_id):
@@ -38,14 +81,15 @@ def driver_name(instance_id):
     return driver.name if driver else str(instance_id)
 
 
+def driver_icon(instance_id):
+    """A small colour icon for the agent, shown beside its chats and in the composer."""
+    driver = DRIVERS.get(instance_id)
+    return driver.icon if driver else Driver.icon
+
+
 def environment():
     # Keep the desktop bus and display available. Pass no provider credentials.
-    keep = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TERM",
-            "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
-            "SSH_AUTH_SOCK", "TMPDIR", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
-            "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_CACHE_HOME",
-            "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_CURRENT_DESKTOP"}
-    return {k: v for k, v in os.environ.items() if k in keep or k.startswith("LC_")}
+    return {k: v for k, v in os.environ.items() if k in ENV_ALLOWLIST or k.startswith("LC_")}
 
 
 def records(items):
@@ -90,6 +134,9 @@ class Status:
     can_resume: bool = False
     can_close: bool = False
     can_logout: bool = False
+    can_catalog: bool = False
+    subagents: bool = False
+    antigravity: bool = False
     system_prompt_append: bool = False
     eager_mcp: bool = False
     image: bool = False
@@ -128,9 +175,15 @@ class Status:
         self.can_close = isinstance(sessions.get("close"), dict)
         self.can_logout = isinstance(mapping(caps.get("auth")).get("logout"), dict)
         agy_meta = mapping(mapping(caps.get("_meta")).get("antigravity"))
+        self.antigravity = bool(agy_meta) and not mapping(mapping(caps.get("_meta")).get("gnopilot"))
+        native_meta = mapping(mapping(caps.get("_meta")).get("gnopilot"))
+        self.can_catalog = native_meta.get("catalog") is True
+        self.subagents = native_meta.get("subagents") is True
+        if native_meta.get("auth") in ("authenticated", "unauthenticated", "unknown"):
+            self.auth = native_meta["auth"]
         self.system_prompt_append = mapping(agy_meta.get("systemPrompt")).get("append") is True
         parsed = _parse_version(self.version)
-        self.eager_mcp = bool(agy_meta and parsed and parsed >= (1, 5, 26))
+        self.eager_mcp = bool(self.antigravity and parsed and parsed >= (1, 5, 26))
         prompt = mapping(caps.get("promptCapabilities"))
         self.image = prompt.get("image") is True
         self.audio = prompt.get("audio") is True
@@ -170,6 +223,7 @@ class Status:
         if "configOptions" in data:
             # Replace select config options from the authoritative snapshot.
             fresh = {}
+            found_model = False
             for opt in records(data.get("configOptions")):
                 opt_id = opt.get("id")
                 if not isinstance(opt_id, str) or not opt_id:
@@ -179,13 +233,23 @@ class Status:
                 category = str(opt.get("category") or opt_id)
                 opts = _flatten_options(opt.get("options"))
                 current = str(opt.get("currentValue") or "")
+                # Antigravity orchestrator models may advertise effort choices without an active
+                # value; sending these unsupported choices fails model switching.
+                if self.antigravity and category == "thought_level" and current not in opts:
+                    self.config_options.pop("thought_level", None)
+                    continue
                 fresh[category] = {
                     "id": opt_id, "name": str(opt.get("name") or opt_id),
                     "category": category, "current": current, "options": opts,
                 }
                 if category == "model":
+                    found_model = True
                     self.model_config = opt_id
                     self.model = current
                     self.models = opts
             if fresh:
+                if "mode" not in fresh and "mode" in self.config_options:
+                    fresh["mode"] = self.config_options["mode"]
+                if not found_model:
+                    self.model_config = ""
                 self.config_options = fresh

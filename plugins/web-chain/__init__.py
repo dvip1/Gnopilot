@@ -27,7 +27,8 @@ def reserve(name, cap):
             db.execute("COMMIT")
             return ok
         except BaseException:
-            db.execute("ROLLBACK")
+            if db.in_transaction:
+                db.execute("ROLLBACK")
             raise
 
 
@@ -61,9 +62,10 @@ class Chain(BaseWebSearchProvider):
                     return search_fail("Invalid search request")
                 response.raise_for_status()
                 results = response.json()["results"]
+                valid = [row for row in results if isinstance(row, dict) and row.get("url")][:count]
                 hits = [web_hit(row["url"], row.get("title") or "",
                                 row.get("content") or " ".join(row.get("highlights") or []), i)
-                        for i, row in enumerate(results[:count], 1) if row.get("url")]
+                        for i, row in enumerate(valid, 1)]
             except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
                 continue
             if hits:

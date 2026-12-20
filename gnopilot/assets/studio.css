@@ -1,58 +1,61 @@
-/* Shared browser controls, scoped to the new card format. */
+/* Shared browser controls, scoped to the new card format. Sizes are em-based so the
+   base font size card_web.theme() injects from GTK's font settings scales the whole card. */
 html[data-studio] {
-  font: 14px/1.45 system-ui, sans-serif;
+  font-family: system-ui, sans-serif;
+  font-size: var(--base-size, medium);
+  line-height: 1.45;
   font-variant-numeric: tabular-nums;
-  accent-color: var(--accent);
+  accent-color: var(--accent-bg);
 }
 html[data-studio] body { margin: 0; padding: 0; display: flow-root }
 html[data-studio] * { box-sizing: border-box }
 html[data-studio] :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
 html[data-studio] :is(input, button, select) { color: inherit; font: inherit; min-width: 0 }
 html[data-studio] :is(button, select, input:not([type=range])) {
-  appearance: none; border-radius: 9px; border: 1px solid transparent; padding: 6px 11px;
-  background: var(--surface); min-height: 34px;
+  appearance: none; border-radius: .64em; border: 1px solid transparent; padding: .43em .79em;
+  background: var(--surface); min-height: 2.43em;
 }
 html[data-studio] :is(button,select) { cursor: pointer; font-weight: 550; transition: background .15s }
 html[data-studio] :is(button,select):enabled:hover { background: color-mix(in srgb, var(--fg) 13%, transparent) }
 html[data-studio] button:disabled { opacity: .35; cursor: default }
-html[data-studio] button.primary { color: var(--bg); background: var(--accent) }
-html[data-studio] button.primary:hover { background: color-mix(in srgb, var(--accent) 82%, var(--fg)) }
-html[data-studio] input[type=range] { flex: 1; margin: 0 4px; cursor: pointer; height: 22px }
+html[data-studio] button.primary { color: var(--on-accent); background: var(--accent-bg) }
+html[data-studio] button.primary:hover { background: var(--accent-bg-hover) }
+html[data-studio] input[type=range] { flex: 1; margin: 0 .29em; cursor: pointer; height: 1.57em }
 html[data-studio] output { font-weight: 650; color: var(--accent) }
-html[data-studio] .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
+html[data-studio] .controls { display: flex; align-items: center; gap: .71em; flex-wrap: wrap }
 html[data-studio] .plot { display: block; width: 100% }
-html[data-studio] .caption { text-align: center; color: var(--muted); margin: 8px 0 14px; text-wrap: balance }
+html[data-studio] .caption { text-align: center; color: var(--muted); margin: .57em 0 1em; text-wrap: balance }
 hermes-sort { display: block }
-.hs-top, .hs-edit, .hs-playback { display: flex; align-items: center; gap: 8px; padding: 3px }
-.hs-top { font-size: 13px; color: var(--muted) }
-.hs-top strong { color: var(--fg); font-size: 14px; font-weight: 600; margin-right: auto }
+.hs-top, .hs-edit, .hs-playback { display: flex; align-items: center; gap: .57em; padding: .21em; flex-wrap: wrap }
+.hs-top { font-size: .93em; color: var(--muted) }
+.hs-top strong { color: var(--fg); font-size: 1em; font-weight: 600; margin-right: auto }
 .hs-top input { flex: 1 }
 .hs-top .hs-edit { flex: 1; padding: 0 }
-.hs-error { color: var(--warm); font-size: 13px; padding: 3px }
+.hs-error { color: var(--warm); font-size: .93em; padding: .21em }
 .hs-stage { position: relative; overflow: hidden }
 .hs-stage svg { display: block; width: 100%; overflow: visible }
 .hs-stage text { font-family: inherit; font-variant-numeric: tabular-nums }
-.hs-caption { margin: 2px auto 12px; min-height: 2.9em; text-align: center; display: grid; align-items: center; text-wrap: balance; max-width: 60ch; font-size: 15px }
-.hs-playback { border-top: 1px solid var(--line); padding-top: 12px; font-size: 13px }
+.hs-caption { margin: .14em auto .86em; min-height: 2.9em; text-align: center; display: grid; align-items: center; text-wrap: balance; max-width: 60ch; font-size: 1.07em }
+.hs-playback { border-top: 1px solid var(--line); padding-top: .86em; font-size: .93em }
 html[data-studio] .hs-playback button, html[data-studio] .hs-top button {
-  display: inline-flex; justify-content: center; align-items: center; gap: 6px;
-  background: transparent; color: var(--muted); padding: 5px; min-width: 30px;
+  display: inline-flex; justify-content: center; align-items: center; gap: .43em;
+  background: transparent; color: var(--muted); padding: .36em; min-width: 2.14em;
 }
-html[data-studio] .hs-playback .primary { border-radius: 50%; width: 36px; height: 36px; color: var(--bg); background: var(--accent) }
-html[data-studio] .hs-playback select { padding: 4px 6px; min-width: 44px; text-align: center }
-.hs-position { color: var(--muted); min-width: 48px; text-align: center }
+html[data-studio] .hs-playback .primary { border-radius: 50%; width: 2.57em; height: 2.57em; color: var(--on-accent); background: var(--accent-bg) }
+html[data-studio] .hs-playback select { padding: .29em .43em; min-width: 3.14em; text-align: center }
+.hs-position { color: var(--muted); min-width: 3.43em; text-align: center }
 .hs-playback input[type=range] { appearance: none; background: transparent }
 .hs-playback input::-webkit-slider-runnable-track {
-  height: 4px; border-radius: 6px;
-  background: linear-gradient(90deg,var(--accent) var(--progress),var(--line) var(--progress));
+  height: .29em; border-radius: .43em;
+  background: linear-gradient(90deg,var(--accent-bg) var(--progress),var(--line) var(--progress));
 }
 .hs-playback input::-webkit-slider-thumb {
-  appearance: none; width: 12px; height: 12px; border-radius: 50%; margin-top: -4px; background: var(--accent)
+  appearance: none; width: .86em; height: .86em; border-radius: 50%; margin-top: -.29em; background: var(--accent-bg)
 }
-@media(max-width:420px) {
- .hs-playback,.hs-top { gap: 3px; font-size: 12px }
- .hs-caption { font-size: 14px }
- .hs-top strong { font-size: 13px }
+@media(max-width:26.25em) {
+ .hs-playback,.hs-top { gap: .21em; font-size: .86em }
+ .hs-caption { font-size: 1em }
+ .hs-top strong { font-size: .93em }
 }
 @media(prefers-reduced-motion:reduce) {
  html[data-studio] * { animation: none !important; transition: none !important }
