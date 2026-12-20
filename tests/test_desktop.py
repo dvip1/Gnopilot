@@ -1,9 +1,11 @@
 """Exercise desktop actions with synthetic content. No real Shell, mic or clipboard."""
 import base64
+import json
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -16,7 +18,11 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Adw, Gtk, GLib, Gio, Gdk
-from gnopilot.desktop import Desktop
+from gnopilot.desktop import (Desktop, TextBlock, blob_content, long_text, attachment_meta,
+                              attachment_summary, attachment_summary_rows, is_text_blob,
+                              middle_ellipsis, preview_lines, preview_rows, wrap_preview,
+                              PREVIEW_CHAR_LIMIT)
+from gnopilot import doctor
 from gnopilot.preferences import Preferences
 from gnopilot.settings import Settings
 
@@ -62,10 +68,20 @@ class DesktopTests(unittest.TestCase):
         formats = self.clip.get_formats.return_value
         formats.get_mime_types.return_value = ['image/png', 'text/plain;charset=utf-8']
         self.app.paste_clipboard(editor)
-        editor.stop_emission_by_name.assert_not_called()
+        editor.stop_emission_by_name.assert_called_once_with('paste-clipboard')
+        self.clip.read_text_async.assert_called_once()
+        # Short pasted text still lands at the cursor, replacing any selection.
+        self.clip.read_text_finish.return_value = 'draft'
+        self.clip.read_text_async.call_args.args[-1](self.clip, Mock())
+        buffer = editor.get_buffer.return_value
+        buffer.delete_selection.assert_called_once_with(True, True)
+        buffer.insert_at_cursor.assert_called_once_with('draft')
+        editor.stop_emission_by_name.reset_mock()
+        self.clip.read_text_async.reset_mock()
         formats.get_mime_types.return_value = ['image/png']
         self.app.paste_clipboard(editor)
         editor.stop_emission_by_name.assert_called_once_with('paste-clipboard')
+        self.clip.read_text_async.assert_not_called()
         tex = self.clip.read_texture_finish.return_value
         tex.save_to_png_bytes.return_value = GLib.Bytes.new(b'sample')
         self.clip.read_texture_async.call_args.args[-1](self.clip, Mock())
@@ -77,6 +93,65 @@ class DesktopTests(unittest.TestCase):
         for n in range(8):
             self.app.attach(str(n), {'type': 'text', 'text': str(n)})
         self.assertEqual(len(self.app.items), 8)
+
+    def test_long_paste_collapses_to_blob(self):
+        editor = Mock()
+        formats = self.clip.get_formats.return_value
+        formats.get_mime_types.return_value = ['text/plain;charset=utf-8']
+        text = '\n'.join(f'line {i}' for i in range(1000))
+        self.clip.read_text_finish.return_value = text
+        self.app.paste_clipboard(editor)
+        editor.stop_emission_by_name.assert_called_once_with('paste-clipboard')
+        self.clip.read_text_async.call_args.args[-1](self.clip, Mock())
+        name, block = self.app.items[0]
+        self.assertEqual(name, 'Pasted text · 1,000 lines')
+        self.assertIsInstance(block, TextBlock)
+        self.assertEqual(block['text'], text)
+        self.assertEqual(blob_content(block), text)
+        # The huge text never touches the editor buffer.
+        editor.get_buffer.return_value.insert_at_cursor.assert_not_called()
+        # Only the ACP fields serialize.
+        self.assertEqual(json.loads(json.dumps(block)), {'type': 'text', 'text': text})
+        self.assertEqual(attachment_meta(name, block),
+                         f'1,000 lines · {len(text):,} chars · {GLib.format_size(len(text))}')
+        self.assertIn('line 0', attachment_summary(name, block))
+
+    def test_preview_wrapping_and_blob_detection(self):
+        self.assertLessEqual(PREVIEW_CHAR_LIMIT, 8000)
+        wrapped = wrap_preview('x' * 1000)
+        self.assertTrue(all(len(line) <= 120 for line in wrapped.splitlines()))
+        self.assertEqual(len(wrapped.replace('\n', '')), 1000)
+        self.assertEqual(len(preview_rows('a\nb\nc', 2)), 2)
+        self.assertEqual(preview_rows('a' * 100, 1, 20), ['a' * 19 + '…'])
+        self.assertEqual(middle_ellipsis('abcdefghij', 5), 'ab…ij')
+        # A copied TextBlock loses its attrs but long Selection/Clipboard text stays a blob.
+        content = '\n'.join(f'line {i}' for i in range(40))
+        copied = dict(TextBlock({'type': 'text', 'text': 'Selection:\n' + content}, content, 'Selection'))
+        self.assertTrue(is_text_blob('Selection · 1', copied))
+        rows = attachment_summary_rows('Pasted text · 40 lines',
+                                       TextBlock({'type': 'text', 'text': content}, content))
+        self.assertLessEqual(len(rows), 2)
+        self.assertTrue(all('\n' not in row for row in rows))
+
+    def test_long_text_thresholds_and_blobs(self):
+        self.assertFalse(long_text('\n'.join('x' for _ in range(12))))
+        self.assertTrue(long_text('\n'.join('x' for _ in range(13))))
+        self.assertFalse(long_text('a' * 1200))
+        self.assertTrue(long_text('a' * 1201))
+        self.assertTrue(long_text('a' * 1500))
+        self.assertEqual(preview_lines('a' * 100, 1, 20), 'a' * 19 + '…')
+        # Alt+V clipboard and selected text use the same blob card.
+        text = '\n'.join(f'row {i}' for i in range(40))
+        self.read(text)
+        name, block = self.app.items[0]
+        self.assertEqual(name, 'Clipboard text · 40 lines')
+        self.assertEqual(block['text'], 'Clipboard:\n' + text)
+        self.assertEqual(blob_content(block), text)
+        self.assertEqual(attachment_meta(name, block).split(' · ')[0], '40 lines')
+        # Short clipboard text keeps its compact chip and protocol text.
+        self.read('draft')
+        self.assertEqual(self.app.items[1][0], 'Clipboard · 5')
+        self.assertEqual(self.app.items[1][1]['text'], 'Clipboard:\ndraft')
 
     def test_stale_and_failed_reads(self):
         self.app.selection(True)
@@ -261,6 +336,192 @@ class DesktopGuiTests(unittest.TestCase):
         finally:
             window.destroy()
 
+    def test_blob_chip_bounds_and_focus_name(self):
+        app = Desktop()
+        app.settings = Settings()
+        app._modals = set()
+        app.editor = Gtk.TextView()
+        app.chips = Adw.WrapBox()
+        app.items = []
+        app.draw_context = app.draw_suggestions = app.catch_context = Mock()
+        app.notice = Mock()
+        window = Gtk.Window(child=app.chips)
+        window.set_default_size(730, 200)
+        window.present()
+        try:
+            text = '\n'.join(f'def step_{i}(x):\n    return x + {i}' for i in range(100))
+            app.insert_paste(text, app.editor)
+            loop = GLib.MainLoop()
+            GLib.timeout_add(150, loop.quit)
+            loop.run()
+            chip = app.chips.get_first_child()
+            close = chip.get_last_child()
+            ok, close_bounds = close.compute_bounds(chip)
+            self.assertTrue(ok)
+            close_left = close_bounds.get_x()
+            labels, previews = [], []
+
+            def walk(widget):
+                child = widget.get_first_child()
+                while child:
+                    if isinstance(child, Gtk.Label):
+                        labels.append(child)
+                        if child.has_css_class('attachment-preview'):
+                            previews.append(child)
+                    walk(child)
+                    child = child.get_next_sibling()
+
+            walk(chip)
+            self.assertEqual(len(previews), 2)
+            for label in previews:
+                ok, bounds = label.compute_bounds(chip)
+                self.assertTrue(ok)
+                self.assertLessEqual(bounds.get_x() + bounds.get_width(), close_left + 0.5,
+                                     (bounds.get_x(), bounds.get_width(), close_left))
+                self.assertFalse(label.get_wrap())
+                self.assertTrue(label.get_single_line_mode())
+                self.assertLessEqual(label.get_height(), 24)
+            self.assertLessEqual(chip.get_height(), 96)
+            self.assertGreaterEqual(chip.get_height(), 60)
+            focus = chip.get_first_child().get_first_child()
+            self.assertIsInstance(focus, Gtk.ToggleButton)
+            self.assertEqual(focus.get_tooltip_text(), 'Preview ' + app.items[0][0])
+            self.assertTrue(focus.get_has_tooltip())
+        finally:
+            window.destroy()
+
+    def test_single_line_blob_preview_bounded(self):
+        app = Desktop()
+        app.settings = Settings()
+        app._modals = set()
+        app.editor = Gtk.TextView()
+        app.chips = Adw.WrapBox()
+        app.items = []
+        app.draw_context = app.draw_suggestions = app.catch_context = Mock()
+        app.notice = Mock()
+        big = 'y' * 1_000_000
+        window = Gtk.Window(child=app.chips)
+        window.present()
+        try:
+            app.items.append(('Pasted text · 1,000,000 chars',
+                              TextBlock({'type': 'text', 'text': big}, big)))
+            app.draw_chips()
+            loop = GLib.MainLoop()
+            GLib.timeout_add(100, loop.quit)
+            loop.run()
+            chip = app.chips.get_first_child()
+            preview = chip.get_first_child().get_popover()
+            start = time.perf_counter()
+            preview.popup()
+            outer = preview.get_child()
+            scroller = outer.get_first_child().get_next_sibling()
+            labels = []
+
+            def walk(widget):
+                child = widget.get_first_child()
+                while child:
+                    if isinstance(child, Gtk.Label):
+                        labels.append(child)
+                    walk(child)
+                    child = child.get_next_sibling()
+
+            walk(scroller.get_child())
+            for label in labels:
+                label.measure(Gtk.Orientation.VERTICAL, 410)
+            elapsed = time.perf_counter() - start
+            self.assertLess(elapsed, 0.5, elapsed)
+            texts = [label.get_label() for label in labels]
+            self.assertTrue(any(text.startswith('Showing the first 6,000 of 1,000,000')
+                                for text in texts), [text[:60] for text in texts])
+            long_label = max(labels, key=lambda label: len(label.get_label()))
+            self.assertLessEqual(len(long_label.get_label()), PREVIEW_CHAR_LIMIT + 100)
+            self.assertTrue(all(len(line) <= 120 for line in long_label.get_label().splitlines()))
+            preview.popdown()
+            preview.set_visible(False)
+        finally:
+            window.destroy()
+
+    def test_short_paste_undo_and_long_paste_selection(self):
+        app = Desktop()
+        app.settings = Settings()
+        app._modals = set()
+        app.editor = Gtk.TextView()
+        app.chips = Adw.WrapBox()
+        app.items = []
+        app.draw_context = app.draw_suggestions = app.catch_context = Mock()
+        app.notice = Mock()
+        buf = app.editor.get_buffer()
+        buf.set_text('hello world')
+        buf.select_range(buf.get_iter_at_offset(6), buf.get_end_iter())
+        app.insert_paste('SHORT', app.editor)
+        self.assertEqual(buf.props.text, 'hello SHORT')
+        buf.undo()
+        self.assertEqual(buf.props.text, 'hello world')
+        # Long paste attaches a blob and collapses a stale selection without deleting the draft.
+        buf.set_text('keep me')
+        buf.select_range(buf.get_iter_at_offset(5), buf.get_end_iter())
+        app.insert_paste('\n'.join(f'line {i}' for i in range(40)), app.editor)
+        self.assertEqual(buf.props.text, 'keep me')
+        self.assertFalse(buf.get_has_selection())
+        self.assertEqual(app.items[0][0], 'Pasted text · 40 lines')
+
+    def test_image_chip_thumbnail_and_preview(self):
+        app = Desktop()
+        app.settings = Settings()
+        app._modals = set()
+        app.editor = Gtk.TextView()
+        app.chips = Adw.WrapBox()
+        app.items = []
+        app.backend = Mock(initialized=True)
+        app.backend.status.image = True
+        app.draw_context = app.draw_suggestions = app.catch_context = Mock()
+        app.notice = Mock()
+        pixels = GLib.Bytes.new(bytes((50, 80, 125, 255)) * 4)
+        image = Gdk.MemoryTexture.new(2, 2, Gdk.MemoryFormat.R8G8B8A8, pixels, 8)
+        window = Gtk.Window(child=app.chips)
+        window.present()
+        try:
+            app.attach_texture(image)
+            self.assertEqual(app.items[0][0], 'Clipboard image')
+            chip = app.chips.get_first_child()
+            self.assertFalse(chip.has_css_class('attachment-blob'))
+            card = chip.get_first_child().get_child()
+            thumb = card.get_first_child()
+            self.assertTrue(thumb.has_css_class('attachment-thumb'))
+            labels = []
+            def walk(widget):
+                child = widget.get_first_child()
+                while child:
+                    if isinstance(child, Gtk.Label):
+                        labels.append(child.get_label())
+                    walk(child)
+                    child = child.get_next_sibling()
+            walk(card)
+            self.assertEqual(labels[0], 'Clipboard image')
+            self.assertTrue(any(text.startswith('PNG · ') for text in labels), labels)
+            self.assertTrue(chip.image_warning.get_visible() is False)
+            popover = chip.get_first_child().get_popover()
+            popover.popup()
+            loop = GLib.MainLoop()
+            GLib.timeout_add(300, loop.quit)
+            loop.run()
+            body = popover.get_child().get_first_child().get_next_sibling().get_child()
+            def pictures(widget):
+                out = []
+                child = widget.get_first_child()
+                while child:
+                    if isinstance(child, Gtk.Picture):
+                        out.append(child)
+                    out.extend(pictures(child))
+                    child = child.get_next_sibling()
+                return out
+            self.assertTrue(pictures(body), 'image preview did not load')
+            self.assertTrue(pictures(thumb), 'chip thumbnail did not load')
+            popover.popdown()
+            popover.set_visible(False)
+        finally:
+            window.destroy()
+
     def test_preferences(self):
         app = Desktop()
         app.settings = Settings()
@@ -290,8 +551,8 @@ class DesktopGuiTests(unittest.TestCase):
                 controls = {row.get_title(): row for row in rows(dialog)}
                 # Shortcuts have their own window; Preferences only links to it.
                 self.assertNotIn('Quit', controls)
-                visuals = controls['Request visual replies']
-                interactive = controls['Allow interactive illustrations']
+                visuals = controls['Request Visual Replies']
+                interactive = controls['Allow Interactive Illustrations']
                 visuals.set_active(False)
                 self.assertFalse(interactive.get_sensitive())
                 app.card_host.stop.assert_called_once()
@@ -344,6 +605,44 @@ class DesktopGuiTests(unittest.TestCase):
         app.offer_action('Empty', 'Attach', callback)
         app.offer_button.emit('clicked')
         callback.assert_called_once()
+        # With show_message=False the notice label is already empty; the offer must still
+        # dismiss and disconnect its handler when clicked.
+        app.offer_action('Sign in to continue.', 'Sign in', callback, show_message=False)
+        self.assertEqual(app.note.get_label(), '')
+        self.assertTrue(app.offer_button.get_visible())
+        self.assertTrue(app.note.get_visible() is False or app.note.get_label() == '')
+        app.offer_button.emit('clicked')
+        self.assertFalse(app.offer_button.get_visible())
+        self.assertIsNone(app.offer_handler)
+        self.assertEqual(callback.call_count, 2)
+
+    def test_about_dialog(self):
+        app = Desktop()
+        app.settings = Settings()
+        app._modals = set()
+        app._about_dialog = None
+        app.window = Adw.Window(resizable=True)
+        app.editor = Gtk.TextView()
+        app.window.set_content(app.editor)
+        app.window.present()
+        try:
+            app.show_about()
+            dialog = app.window.get_visible_dialog()
+            self.assertIsInstance(dialog, Adw.AboutDialog)
+            self.assertEqual(dialog.get_property('application-icon'), 'io.github.Gnopilot')
+            self.assertEqual(dialog.get_property('application-name'), 'Gnopilot')
+            self.assertEqual(dialog.get_property('version'), doctor.VERSION)
+            self.assertEqual(dialog.get_property('license-type'), Gtk.License.GPL_3_0)
+            self.assertTrue(dialog.get_property('comments'))
+            self.assertTrue(app.modal)
+            dialog.close()
+            loop = GLib.MainLoop()
+            GLib.timeout_add(400, loop.quit)
+            loop.run()
+            self.assertIsNone(app.window.get_visible_dialog())
+            self.assertFalse(app.modal)
+        finally:
+            app.window.destroy()
 
 
 if __name__ == '__main__':

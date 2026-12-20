@@ -103,7 +103,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["fake"]:
 from gnopilot.launcher import companion, Launcher, Hermes, GLib, Gtk, CSS, tool_text, Pango, Gdk, Gio
 from gnopilot.answers import reply_files, blocks, markup, visual_data, Visual, CodeBlock, PENDING
 from gnopilot.interactive import document_title, CardHost
-from gnopilot.desktop import recording_level
+from gnopilot.desktop import TextBlock, recording_level
 from gnopilot.palette import ranked
 from gnopilot.shortcuts import LOCAL, KEYS, local_action, capture_label
 
@@ -115,19 +115,25 @@ def command():
 class Shortcuts(unittest.TestCase):
     def test_focused_keys(self):
         alt = Gdk.ModifierType.ALT_MASK
-        shift_ctrl = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        shift_ctrl = ctrl | Gdk.ModifierType.SHIFT_MASK
         self.assertEqual(set(LOCAL), set(KEYS.values()))
         for name, (_, accelerator) in LOCAL.items():
             valid, key, mods = Gtk.accelerator_parse(accelerator)
             self.assertTrue(valid, accelerator)
             self.assertEqual(local_action(key, mods), name)
         self.assertEqual(local_action(Gdk.KEY_question, shift_ctrl), "shortcuts")
-        self.assertEqual(local_action(Gdk.KEY_s, alt), "selection")
-        self.assertEqual(local_action(Gdk.KEY_a, alt), "screen")
-        self.assertEqual(local_action(Gdk.KEY_w, alt), "window")
-        self.assertEqual(local_action(Gdk.KEY_v, alt), "clipboard")
-        for key in (Gdk.KEY_S, Gdk.KEY_A, Gdk.KEY_s, Gdk.KEY_a):
-            self.assertIsNone(local_action(key, shift_ctrl))
+        self.assertEqual(local_action(Gdk.KEY_s, shift_ctrl), "selection")
+        self.assertEqual(local_action(Gdk.KEY_a, shift_ctrl), "screen")
+        self.assertEqual(local_action(Gdk.KEY_w, shift_ctrl), "window")
+        self.assertEqual(local_action(Gdk.KEY_v, shift_ctrl), "clipboard")
+        self.assertEqual(local_action(Gdk.KEY_p, shift_ctrl), "pin")
+        self.assertEqual(local_action(Gdk.KEY_f, ctrl), "history")
+        # HIG: app shortcuts never use Alt, and Print (Ctrl+P) is not Pin.
+        for key in (Gdk.KEY_S, Gdk.KEY_A, Gdk.KEY_W, Gdk.KEY_V, Gdk.KEY_f, Gdk.KEY_p):
+            self.assertIsNone(local_action(key, alt))
+        self.assertEqual(local_action(Gdk.KEY_p, ctrl), "browse")
+        self.assertIsNone(local_action(Gdk.KEY_h, ctrl))
         self.assertIsNone(local_action(Gdk.KEY_s, 0))
         self.assertIsNone(local_action(Gdk.KEY_q, alt | shift_ctrl))
         self.assertEqual(capture_label("<Super><Control><Shift>F23", "Ctrl"), "Ctrl+Copilot")
@@ -235,6 +241,8 @@ class Shortcuts(unittest.TestCase):
             env = dict(os.environ, HOME=home, XDG_DATA_HOME=home + "/share",
                        XDG_CONFIG_HOME=home + "/config", GSETTINGS_BACKEND="memory",
                        DBUS_SESSION_BUS_ADDRESS="unix:path=" + home + "/no-session")
+            # Exercise the Hermes skill install path in the private home too.
+            env["HERMES_HOME"] = home + "/.hermes"
             result = subprocess.run([sys.executable, "-c", INSTALL_CHECK],
                                     cwd=ROOT, env=env,
                                     text=True, capture_output=True)
@@ -362,7 +370,9 @@ class Tests(unittest.TestCase):
             path = Path(folder) / "sample test.txt"
             path.write_text("sample")
             blocks = [attachment(path)[1], attachment(folder)[1],
-                      {"type": "text", "text": "Selection: example"}]
+                      {"type": "text", "text": "Selection: example"},
+                      TextBlock({"type": "text", "text": "Pasted text:\nline 1\nline 2"},
+                                "line 1\nline 2", "Pasted text")]
             self.assertIn("%20", blocks[0]["uri"])
             self.client.submit(self.prompt, blocks)
             self.wait()
@@ -664,7 +674,7 @@ def gui():
             while not app.window.get_height():
                 yield
             # One calm composer card: no starter cards, prose or keycap bar in the start view.
-            assert 80 <= app.window.get_height() <= 120, app.window.get_height()
+            assert 80 <= app.window.get_height() <= 130, app.window.get_height()
             while app.root.get_opacity() <= 0.95:
                 yield
             assert app.root.has_css_class("motion") == bool(
@@ -675,13 +685,19 @@ def gui():
             assert app.composer.get_last_child().has_css_class("composer-tools")
             # Tool buttons act like their keys and name them.
             assert "Ctrl+O" in app.tool_buttons["attach"].get_tooltip_text()
-            assert "Alt+V" in app.tool_buttons["clipboard"].get_tooltip_text()
-            assert "Alt+A" in app.tool_buttons["screen"].get_tooltip_text()
+            assert app.tool_buttons["files"].get_tooltip_text().startswith("Choose Files (Ctrl+O)")
+            assert "Shift+Ctrl+V" in app.tool_buttons["clipboard"].get_tooltip_text()
+            assert "Shift+Ctrl+S" in app.tool_buttons["selection"].get_tooltip_text()
+            assert "Shift+Ctrl+A" in app.tool_buttons["screen"].get_tooltip_text()
+            assert app.tool_buttons["history"].get_tooltip_text().startswith("Search Chats (Ctrl+F)")
             assert app.recent.get_visible() and app.expand.get_visible() and app.pin_icon.get_visible()
             assert app.pinned and app.pin_icon.get_active()
             app.pin_icon.emit("clicked")
             assert not app.pinned
             app.pin()
+            # The attach menu groups the context actions; expand and pin stay directly on the bar.
+            assert app.attach_menu.get_popover() is not None
+            assert app.expand.get_parent() is app.pin_icon.get_parent()
             with tempfile.TemporaryDirectory() as temp:
                 path = Path(temp).resolve() / "Comparison sheet.xlsx"
                 path.touch()
@@ -870,8 +886,11 @@ def gui():
             assert app.last_answer == "Old reply"
             action_bars = [w for w in app.thread if w.has_css_class("answer-actions")]
             assert len(action_bars) == 2, len(action_bars)
-            assert action_bars[0].get_first_child().get_tooltip_text() == "Copy earlier answer"
-            assert action_bars[1].get_first_child().get_tooltip_text() == "Copy answer"
+            assert action_bars[0].get_first_child().get_tooltip_text() == "Copy Earlier Answer"
+            assert action_bars[1].get_first_child().get_tooltip_text() == "Copy Answer"
+            for bar in action_bars:
+                copy = bar.get_first_child()
+                assert copy.get_label() == "Copy" and isinstance(copy.get_child(), Gtk.Label)
             assert app.app_mode and app.window.get_content() is app.app_layout
             assert app.input() == "Draft for old chat" and len(app.items) == 1
             assert app.window.is_fullscreen()
@@ -947,7 +966,7 @@ def gui():
             assert app.window.pip_state == "idle"
             app.reset()
             yield
-            assert 80 <= app.window.get_height() <= 120, app.window.get_height()
+            assert 80 <= app.window.get_height() <= 130, app.window.get_height()
             with unittest.mock.patch.object(app.settings.replies, "visuals", True):
                 app.fill("visual example")
                 app.action()

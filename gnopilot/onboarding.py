@@ -450,7 +450,7 @@ class Onboarding:
         title = "Sign in…" if signed_out else "Set up…" if backend.unavailable and not self.local_only \
             else "Account & setup…"
         setup = Gtk.Button(label=title, hexpand=True, css_classes=["flat"],
-                           tooltip_text="Sign-in, working folder and dependencies")
+                           tooltip_text="Sign-In, Working Folder and Dependencies")
         setup.get_child().set_xalign(0)
         setup.connect("clicked", lambda *_: (self.close_agent_picker(), self.show_setup()))
         self.picker_rows["setup"] = setup
@@ -498,7 +498,7 @@ class Onboarding:
                          xalign=0, wrap=True, css_classes=["caption", "dim-label"])
         row.append(note)
         button = Gtk.Button(label="Load models", halign=Gtk.Align.START, css_classes=["pill", "small"],
-                            tooltip_text="Ask the agent for its models without starting a chat")
+                            tooltip_text="Ask the Agent for Its Models Without Starting a Chat")
         row.append(button)
         self.picker_rows["load"] = button
 
@@ -592,7 +592,7 @@ class Onboarding:
 
     def copy_link_button(self, url_getter):
         button = Gtk.Button(label="Copy link", valign=Gtk.Align.CENTER, css_classes=["flat"],
-                            tooltip_text="Copy the sign-in link to paste into any browser")
+                            tooltip_text="Copy the Sign-In Link to Paste into Any Browser")
         timer = [None]
 
         def restore():

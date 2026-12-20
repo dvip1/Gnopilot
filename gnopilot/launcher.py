@@ -40,45 +40,41 @@ from .workspace_tracking import workspace_prompt
 
 CSS = """
 /* Colours come from libadwaita's named colours, so light, dark and the app themes all work.
-   Text sizes come from its type classes (.caption, .heading, .title-1); the draft is the one
-   exception. Four radii: 6 keycap, 8 control, 12 card, 18 window and composer. */
+   Text sizes follow its type scale (.caption 82%, .title-4 118%, .title-2 136%); the draft
+   keeps the platform body size. Four radii: 6 keycap, 8 control, 12 card, 18 window/composer. */
 
 /* Composer: the draft on top, a quiet toolbar underneath */
 .motion .pip-button:active { transform: scale(0.9); }
 .composer { padding: 10px 12px 10px 12px; }
 .composer-tools { min-height: 34px; }
 .quiet { min-width: 32px; min-height: 32px; padding: 0; border-radius: 8px; }
-.quiet:not(:hover):not(:focus-visible):not(:checked) { color: var(--dim-fg-color, alpha(currentColor, .6)); }
+.quiet:not(:hover):not(:focus-visible):not(:checked) { opacity: var(--dim-opacity); }
 .pin:checked, .mic-button.recording { color: var(--accent-color); }
 .dropping { box-shadow: inset 0 0 0 2px var(--accent-color); }
 .composer textview, .composer text { background: transparent; }
 .motion .composer { transition: padding 240ms ease-out; }
-.composer textview, .hint { font-size: 1.12em; }
 /* A one-line draft must not inherit the scrollbar's minimum height, or the cursor rides above the
    placeholder. The slider still shows once a long draft scrolls. */
 .composer scrollbar.vertical slider { min-height: 12px; }
 .agent-pill, .space-pill { min-height: 30px; padding: 0 8px 0 10px; border-radius: 99px; }
-.agent-pill image { opacity: .55; }
+.agent-pill image { opacity: var(--dim-opacity); }
 .agent-pill image.agent-icon, .agent-icon { opacity: 1; }
 .space-pill { box-shadow: inset 0 0 0 1px var(--border-color); margin-right: 2px; }
 .space-pill.set { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color); }
 .agent-popover > contents { padding: 6px 6px 4px 6px; }
-.agent-popover .section { margin: 8px 8px 4px 8px; }
 .agent-popover list { background: none; }
 .agent-popover row { border-radius: 8px; min-height: 34px; padding: 0 8px; }
-.agent-popover .check { color: var(--accent-color); }
+.agent-popover .check, .agent-picker .check { color: var(--accent-color); }
 .agent-popover .empty { margin: 2px 8px 6px 8px; }
 .agent-popover .footer { margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--border-color); }
-.agent-picker { background-color: var(--dialog-bg-color, var(--window-bg-color));
-                 border-radius: 12px; }
-.agent-picker-surface { background-color: var(--dialog-bg-color, var(--window-bg-color));
-                        border-radius: 12px; }
-.agent-picker .boxed-list { background-color: var(--view-bg-color); }
+.agent-popover .section { margin: 8px 8px 4px 8px; }
 .agent-picker .section { margin: 6px 0 2px; }
+.agent-picker, .agent-picker-surface { background-color: var(--dialog-bg-color, var(--window-bg-color));
+                                       border-radius: 12px; }
+.agent-picker .boxed-list { background-color: var(--view-bg-color); }
 .agent-picker .choices { margin: 0 0 4px; }
 .agent-picker .choices button { min-height: 32px; }
 .agent-picker row { min-height: 42px; padding: 0 12px; }
-.agent-picker .check { color: var(--accent-color); }
 .agent-picker .empty { margin: 4px 0; }
 .agent-picker .footer { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border-color); }
 .choices { margin: 0 6px 2px 6px; }
@@ -98,21 +94,20 @@ CSS = """
 .thread { padding: 8px 20px 16px 20px; }
 .question { background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color);
             padding: 10px 14px; border-radius: 12px; }
-.answer { line-height: 1.48; }
+.answer { line-height: 140%; }
 .answer-view > .md-h1:first-child, .answer-view > .md-h2:first-child,
 .answer-view > .md-h3:first-child, .answer-view > .md-h4:first-child,
 .answer-view > .md-h5:first-child, .answer-view > .md-h6:first-child { margin-top: 0; }
-.md-h1, .md-h2, .md-h3, .md-h4, .md-h5, .md-h6 { font-weight: 600; line-height: 1.3; margin-top: 10px; }
-.md-h1 { font-size: 1.25em; }
-.md-h2 { font-size: 1.125em; }
-.md-h3 { font-size: 1.0em; }
-.md-h4, .md-h5, .md-h6 { font-size: 1em; }
-.md-h5, .md-h6 { font-weight: 500; }
+.md-h1, .md-h2, .md-h3, .md-h4, .md-h5, .md-h6 { font-weight: 700; line-height: 130%; margin-top: 10px; }
+.md-h1 { font-size: 136%; }
+.md-h2 { font-size: 118%; }
+.md-h5, .md-h6 { font-weight: 600; }
 .md-list { margin: 2px 0; }
 .md-marker { min-width: 14px; font-variant-numeric: tabular-nums; opacity: 0.78; }
 .md-marker-task { opacity: 0.9; }
 .answer-actions button { min-height: 28px; min-width: 28px; padding: 0 8px; border-radius: 7px; }
 .answer-actions button.done { color: var(--success-color); }
+.progress { padding: 2px 0; }
 .progress image { opacity: .7; }
 .progress.approval image { color: var(--warning-color); opacity: 1; }
 .jump.pill { padding: 0 14px; min-height: 32px; }
@@ -125,37 +120,61 @@ CSS = """
 .tool { padding: 0; }
 .tool title { padding: 8px 12px; border-radius: 12px; }
 .tool .tool { box-shadow: none; background: none; }
+.tool .tool-title { font-weight: 500; }
+.tool .tool-state-label.failed { color: var(--error-color); }
 .tool .tool-body { padding: 2px 12px 10px 12px; }
 .tool .tool-state.completed { color: var(--success-color); }
 .tool .tool-state.failed { color: var(--error-color); }
+.tool-command-wrap { padding: 0 12px 8px 12px; }
+.tool-command { padding: 6px 9px; border-radius: 7px;
+                background: color-mix(in srgb, currentColor 6%, transparent);
+                box-shadow: inset 0 0 0 1px var(--border-color); }
+.tool-command-prefix { color: color-mix(in srgb, currentColor 55%, transparent); }
+.tool-diffs { padding: 0 0 2px 0; }
+.tool-diff { margin: 0 12px 8px 12px; border-radius: 8px;
+             box-shadow: inset 0 0 0 1px var(--border-color); }
+.tool-diff-head { padding: 5px 10px; border-radius: 8px 8px 0 0;
+                  background: color-mix(in srgb, currentColor 5%, transparent); }
+.tool-diff-body { padding: 4px 0; }
+.tool-footer { padding: 0 12px 8px 12px; }
+.tool-footer button { min-height: 24px; min-width: 24px; padding: 0 6px; }
+.diff-line { padding: 0 10px; }
+.diff-more { padding: 4px 10px; }
+.diff-more-inline { opacity: .8; }
+.diff-add { background: color-mix(in srgb, var(--success-color) 8%, transparent); }
+.diff-del { background: color-mix(in srgb, var(--error-color) 12%, transparent); }
+.diff-add .diff-text { color: var(--success-color); }
+.diff-del .diff-text { color: var(--error-color); }
+.diff-hunk .diff-text { color: var(--accent-color); }
+.tool-group-body { padding: 0 4px 6px 4px; }
 .visual { padding: 14px 16px; }
 .visual .cell { padding: 7px 9px; border-bottom: 1px solid var(--border-color); }
 .visual .node { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color);
     min-width: 26px; min-height: 26px; border-radius: 13px; font-weight: 600; }
 .visual progressbar trough, .visual progressbar progress { min-height: 10px; border-radius: 5px; }
 .reply-table { margin: 2px 0; }
-.reply-table .cell { padding: 5px 10px; font-size: 0.94em; line-height: 1.25;
+.reply-table .cell { padding: 5px 10px; line-height: 140%;
                      border-bottom: 1px solid var(--border-color); }
 .reply-table .cell.heading { font-weight: 600;
-                             background: color-mix(in srgb, currentColor 6%, transparent); }
+                             background: color-mix(in srgb, var(--window-fg-color) 6%, transparent); }
 .reply-table .cell.heading.col-first { border-top-left-radius: 7px; }
 .reply-table .cell.heading.col-last { border-top-right-radius: 7px; }
 .reply-table .cell.row-last { border-bottom-color: transparent; }
 .code { background: color-mix(in srgb, var(--card-bg-color) 70%, var(--view-bg-color));
         box-shadow: inset 0 0 0 1px var(--border-color); border-radius: 10px; padding: 0; }
 .code-header { padding: 4px 6px 0 12px; }
-.code-body { padding: 6px 12px 10px 12px; font-size: 0.92em; line-height: 1.45; }
-.md-rule { margin: 4px 0; background: color-mix(in srgb, currentColor 16%, transparent); }
+.code-body { padding: 6px 12px 10px 12px; line-height: 140%; }
+.md-rule { margin: 4px 0; background: var(--border-color); }
 .md-quote { padding: 1px 0 1px 12px;
-            border-left: 2px solid color-mix(in srgb, currentColor 35%, transparent); }
+            border-left: 2px solid color-mix(in srgb, var(--window-fg-color) 35%, transparent); }
 .md-alert { padding: 8px 12px; border-left: 3px solid var(--accent-color);
             background: color-mix(in srgb, var(--card-bg-color) 65%, transparent);
             border-radius: 0 8px 8px 0; }
-.md-alert-title { font-weight: 600; font-size: 0.9em; }
+.md-alert-title { font-weight: 700; }
 .md-alert-note .md-alert-title { color: var(--accent-color); }
 .md-alert-tip { border-left-color: var(--success-color); }
 .md-alert-tip .md-alert-title { color: var(--success-color); }
-.md-alert-important { border-left-color: color-mix(in srgb, currentColor 50%, #a371f7); }
+.md-alert-important { border-left-color: color-mix(in srgb, var(--window-fg-color) 50%, var(--purple-3)); }
 .md-alert-warning { border-left-color: var(--warning-color); }
 .md-alert-warning .md-alert-title { color: var(--warning-color); }
 .md-alert-caution { border-left-color: var(--error-color); }
@@ -166,6 +185,9 @@ CSS = """
               background: color-mix(in srgb, var(--warning-color) 10%, var(--card-bg-color));
               box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning-color) 40%, transparent); }
 .permission .warning-icon { color: var(--warning-color); }
+.permission-detail { padding: 8px 12px; border-radius: 8px;
+                     background: color-mix(in srgb, var(--window-bg-color) 55%, transparent);
+                     box-shadow: inset 0 0 0 1px var(--border-color); }
 .permission button { border-radius: 8px; padding: 0 14px; min-height: 34px; }
 
 /* Palette */
@@ -174,18 +196,25 @@ CSS = """
 .palette row:selected .row-icon { color: var(--accent-color); opacity: 1; }
 .palette .row-icon { opacity: 0.75; }
 .palette .row-title { font-weight: 600; }
-.keycap { font-size: 0.8em; font-weight: 600; padding: 1px 6px; border-radius: 6px;
-          background: var(--card-bg-color); box-shadow: inset 0 -1px var(--border-color),
-          inset 0 0 0 1px var(--border-color); }
 .palette-footer { padding: 8px 20px; margin-top: 6px; border-top: 1px solid var(--border-color); }
 .note { padding: 2px 0; }
 
 /* Attachments and suggestions */
-.chip { font-weight: normal; padding: 0 4px 0 10px; min-height: 30px; border-radius: 99px;
-        background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color); }
-.chip .chip-close { opacity: 0.55; }
-.chip button { padding: 0 4px; min-width: 22px; min-height: 26px; font-weight: normal; border-radius: 99px; }
-.chip .chip-close:hover { opacity: 1; color: var(--error-color); }
+.attachment-chip { font-weight: normal; padding: 3px; min-height: 48px; border-radius: 12px;
+                   background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color); }
+.attachment-chip.attachment-blob { min-height: 64px; }
+.attachment-open { padding: 0; min-height: 0; border-radius: 10px; }
+.attachment-card { padding: 3px 4px 3px 2px; }
+.chips-scroll { background: none; }
+.chips-scroll scrollbar.vertical slider { min-height: 12px; }
+.attachment-thumb { border-radius: 8px; background: color-mix(in srgb, var(--card-fg-color) 8%, transparent); }
+.attachment-fallback { opacity: var(--dim-opacity); }
+.attachment-title { font-weight: 600; }
+.attachment-preview { opacity: .8; }
+.attachment-chip .chip-close { opacity: 0.55; min-width: 26px; min-height: 26px; padding: 0;
+                               border-radius: 99px; }
+.attachment-chip .chip-close:hover { opacity: 1; color: var(--error-color); }
+.preview-picture { border-radius: 8px; }
 .suggestion { border-radius: 8px; padding: 0 12px; min-height: 30px; }
 
 /* App window: a reading column with a floating composer */
@@ -193,17 +222,16 @@ CSS = """
 .app .composer { margin: 0 16px 14px 16px; padding: 8px 10px 8px 10px; border-radius: 18px;
                  background: var(--card-bg-color); box-shadow: inset 0 0 0 1px var(--border-color),
                  0 2px 8px var(--shade-color); }
-.app .composer:focus-within { box-shadow: inset 0 0 0 1px var(--accent-color), 0 2px 8px var(--shade-color); }
 .app .permission { margin: 0 16px 12px 16px; }
 .side-heading { margin: 14px 6px 4px 6px; }
 /* Sidebar: libadwaita's 6px gutter (header buttons, row inset) with 12px headings */
 .filtering { color: var(--accent-color); }
 .chat-popover > contents { padding: 6px; }
 .chat-popover .chat-results { background: none; }
-/* Search dialog, after Builder's: a large frameless field over the results */
+/* Search dialog, after Builder's: a large frameless field over the results. The entry keeps
+   libadwaita's focus outline so keyboard focus stays visible. */
 .search-dialog-top { padding: 8px 12px 8px 16px; }
-.search-dialog-entry, .search-dialog-entry:focus-within { background: none; box-shadow: none; outline: none;
-                                                          min-height: 44px; font-size: 1.35em; }
+.search-dialog-entry { background: none; box-shadow: none; min-height: 44px; font-size: 118%; }
 .search-dialog-entry > image:first-child { -gtk-icon-size: 22px; margin-right: 8px; }
 .search-dialog .chat-results { background: none; padding: 6px; }
 .chat-popover .check { color: var(--accent-color); }
@@ -221,10 +249,10 @@ CSS = """
 .empty-chat .pip-stage { padding: 0 40px; }
 .empty-chat .pip-hero { min-width: 132px; min-height: 132px; padding: 0; border-radius: 66px; background: none; }
 .empty-chat .pip-shadow { min-width: 72px; min-height: 9px; margin-top: -4px; border-radius: 50%;
-                          background: color-mix(in srgb, currentColor 12%, transparent); }
-.empty-chat .sparkle { color: var(--accent-color); font-size: 22px; }
-.empty-chat .sparkle-1 { font-size: 14px; }
-.empty-chat .sparkle-2 { font-size: 11px; color: color-mix(in srgb, currentColor 45%, transparent); }
+                          background: color-mix(in srgb, var(--window-fg-color) 12%, transparent); }
+.empty-chat .sparkle { color: var(--accent-color); font-size: 150%; }
+.empty-chat .sparkle-1 { font-size: 100%; }
+.empty-chat .sparkle-2 { font-size: 75%; color: color-mix(in srgb, var(--window-fg-color) 45%, transparent); }
 .empty-chat .start { padding: 12px 14px; font-weight: normal; }
 .motion .empty-chat .pip-hero { animation: float 3600ms ease-in-out infinite; }
 .motion .empty-chat .pip-shadow { animation: shadow 3600ms ease-in-out infinite; }
@@ -250,22 +278,16 @@ CSS = """
 .topic-chat-row { padding-left: 6px; }
 row.collapsed-anchor { min-height: 0; padding: 0; margin: 0; }
 .app-titlebox { padding: 8px 0 8px; }
-.app-conversation-title { font-size: 1.1em; font-weight: 600; }
-.space-crumb { background: alpha(currentColor, .055); border-radius: 99px;
-               box-shadow: inset 0 0 0 1px alpha(currentColor, .08); }
-.space-crumb button { min-height: 26px; min-width: 22px; padding: 0 8px;
-                      font-size: .86em; font-weight: 500; }
-.space-crumb .crumb-main { border-radius: 99px 0 0 99px; padding: 0 8px 0 10px; }
-.space-crumb .crumb-drop { border-radius: 0 99px 99px 0; padding: 0 6px;
-                           box-shadow: inset 1px 0 alpha(currentColor, .10); }
-.space-crumb button:not(:hover):not(:focus-visible) { color: var(--dim-fg-color, alpha(currentColor, .75)); }
+.app-conversation-title { font-size: 118%; font-weight: 700; }
+.space-crumb { font-size: 82%; font-weight: 500; }
+.space-crumb:not(:hover):not(:focus-visible) { opacity: var(--dim-opacity); }
 .filed { padding: 3px 6px 3px 10px; border-radius: 99px; background: var(--card-bg-color);
          box-shadow: inset 0 0 0 1px var(--border-color); }
 .filed-icon, .space-accent-icon { color: var(--accent-color); }
 .filed-act { min-height: 24px; min-width: 24px; padding: 0 8px; border-radius: 99px; }
 .space-tag { padding: 2px 7px; border-radius: 99px; box-shadow: inset 0 0 0 1px var(--border-color); }
 .space-action { min-height: 32px; }
-.space-empty-card { padding: 14px 12px; border-radius: 12px; background: var(--card-bg-color); }
+.space-empty-card { padding: 14px 12px; }
 .layer-num { min-width: 22px; min-height: 22px; border-radius: 11px; box-shadow: inset 0 0 0 1px var(--border-color); }
 .readme-view { border-radius: 8px; }
 .readme-view.editing { box-shadow: inset 0 0 0 1px var(--accent-color); }
@@ -318,7 +340,7 @@ PHASES = {
     "waiting": ("Waiting for agent…", "content-loading-symbolic"),
     "thinking": ("Thinking…", "content-loading-symbolic"),
     "writing": ("Writing…", "document-edit-symbolic"),
-    "tool": ("Running {}…", "applications-utilities-symbolic"),
+    "tool": ("{}…", "applications-utilities-symbolic"),
     "approval": ("Waiting for your approval · Alt+D denies, Alt+L allows once", "dialog-warning-symbolic"),
     "stopping": ("Stopping…", "process-stop-symbolic"),
     "restoring": ("Restoring conversation…", "document-open-recent-symbolic"),
@@ -405,7 +427,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         elif self.has_action("show"):
             # An earlier launcher can show the current draft, but can't capture.
             self.activate_action("show", None)
-            print("Quit Hermes with Ctrl+Q and reopen to use capture shortcuts.", file=sys.stderr)
+            print("Quit Gnopilot with Ctrl+Q and reopen to use capture shortcuts.", file=sys.stderr)
         else:
             self.activate()
         return 0
@@ -561,6 +583,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if self.resize_animation:
                 self.resize_animation.skip()
         self.reveal.set_transition_duration(170 if enabled else 0)
+        host = getattr(self, "card_host", None)
+        if host is not None and hasattr(host, "retint"):
+            host.retint()
 
     def animate_open(self, *_):
         if self.fade:
@@ -628,10 +653,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         jump.append(Gtk.Image(icon_name="go-down-symbolic"))
         self.jump_label = Gtk.Label(label="New output", visible=False)
         jump.append(self.jump_label)
-        self.jump = Gtk.Button(child=jump, tooltip_text="Jump to latest",
+        self.jump = Gtk.Button(child=jump, tooltip_text="Jump to Latest",
                                css_classes=["circular", "osd", "jump"], visible=False, halign=CENTER,
                                valign=END, margin_bottom=10)
-        self.jump.update_property([Gtk.AccessibleProperty.LABEL], ["Jump to latest"])
+        self.jump.update_property([Gtk.AccessibleProperty.LABEL], ["Jump to Latest"])
         self.unseen = False
         self.jump.connect("clicked", self.jump_latest)
         overlay.add_overlay(self.jump)
@@ -712,18 +737,36 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         return button
 
     def build_tools(self):
-        """The composer's bottom row: context on the left; agent, voice, window and Send on the right."""
+        """The composer's bottom row: context on the left; agent, voice, window actions and Send on the right."""
         tools = Gtk.Box(spacing=2, css_classes=["composer-tools"])
         self.tool_buttons = {}
-        for action, icon, title in (("attach", "mail-attachment-symbolic", "Attach files"),
-                                    ("clipboard", "edit-paste-symbolic", "Attach clipboard"),
-                                    ("screen", "camera-photo-symbolic", "Capture screen"),
-                                    ("history", "document-open-recent-symbolic", "Recent chats")):
-            button = self.quiet_button(icon, title, lambda _, name=action: self.run_action(name))
-            self.tool_buttons[action] = button
-            tools.append(button)
+        self.attach_rows = {}
+        # One attach menu keeps the three context actions discoverable without crowding the row.
+        attach = Gtk.MenuButton(icon_name="mail-attachment-symbolic", valign=Gtk.Align.CENTER,
+                                focus_on_click=False, css_classes=["flat", "quiet"],
+                                tooltip_text="Attach Files (Ctrl+O)")
+        attach.update_property([Gtk.AccessibleProperty.LABEL], ["Attach Files"])
+        attach_menu = Gtk.Popover(css_classes=["attach-menu"])
+        attach_box = Gtk.Box(orientation=VERTICAL, spacing=2, margin_top=6, margin_bottom=6,
+                             margin_start=6, margin_end=6)
+        for action, title in (("attach", "Choose Files…"), ("clipboard", "Attach Clipboard Text"),
+                              ("selection", "Attach Selected Text"), ("screen", "Capture Screen")):
+            row = Gtk.Button(label=title, css_classes=["flat"], halign=Gtk.Align.FILL)
+            row.connect("clicked", lambda _, name=action: (attach_menu.popdown(), self.run_action(name)))
+            attach_box.append(row)
+            self.attach_rows[action] = row
+            self.tool_buttons["files" if action == "attach" else action] = row
+        attach_menu.set_child(attach_box)
+        attach.set_popover(attach_menu)
+        self.tool_buttons["attach"] = attach
+        self.attach_menu = attach
+        tools.append(attach)
+        history = self.quiet_button("document-open-recent-symbolic", "Search Chats",
+                                    lambda *_: self.run_action("history"))
+        self.tool_buttons["history"] = history
         # The app window keeps recent chats in its sidebar instead.
-        self.recent = self.tool_buttons["history"]
+        self.recent = history
+        tools.append(history)
         tools.append(Gtk.Box(hexpand=True))
         tools.append(self.build_space_button())
         tools.append(self.build_agent_button())
@@ -731,14 +774,14 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.mic_button.add_css_class("mic-button")
         tools.append(self.mic_button)
         # Compact only: open in a window, and pin against focus loss.
-        self.expand = self.quiet_button("focus-windows-symbolic", "Open in a window",
+        self.expand = self.quiet_button("focus-windows-symbolic", "Open in a Window",
                                         lambda *_: self.set_app_mode(True))
-        self.expand.set_tooltip_text("Open in a window (Ctrl+E)")
+        self.expand.set_tooltip_text("Open in a Window (Ctrl+E)")
         tools.append(self.expand)
-        self.pin_icon = self.quiet_button("view-pin-symbolic", "Pin window",
+        self.pin_icon = self.quiet_button("view-pin-symbolic", "Pin Window",
                                           lambda button: self.set_pinned(button.get_active()), toggle=True)
         self.pin_icon.add_css_class("pin")
-        self.pin_icon.set_tooltip_text("Pin window (Ctrl+P)")
+        self.pin_icon.set_tooltip_text(action_tip("Pin Window", "pin"))
         tools.append(self.pin_icon)
         self.button = Gtk.Button(valign=CENTER, css_classes=["circular", "send"], focus_on_click=False)
         self.button.connect("clicked", lambda *_: self.action())
@@ -749,13 +792,16 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
     def update_tool_tips(self):
         """Tooltips name the shortcuts that work on this desktop right now, global ones included."""
         found = configured()
-        tips = {"attach": action_tip("Attach files", "attach"),
-                "clipboard": action_tip("Attach clipboard", "clipboard") + "\n"
-                             + action_tip("Attach selected text", "selection", found),
-                "screen": action_tip("Capture screen", "screen", found),
-                "history": action_tip("Recent chats", "history")}
+        tips = {"files": action_tip("Choose Files", "attach"),
+                "clipboard": action_tip("Attach Clipboard", "clipboard"),
+                "selection": action_tip("Attach Selected Text", "selection", found),
+                "screen": action_tip("Capture Screen", "screen", found),
+                "attach": action_tip("Attach Files", "attach"),
+                "history": action_tip("Search Chats", "history")}
         for action, tip in tips.items():
-            self.tool_buttons[action].set_tooltip_text(tip)
+            button = self.tool_buttons.get(action) if action in ("attach", "history") else self.attach_rows.get(
+                "attach" if action == "files" else action)
+            button.set_tooltip_text(tip)
         self.sync_mic()
 
     def toggle_voice(self, *_):
@@ -770,8 +816,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
     def sync_mic(self):
         recording = bool(self.recording)
         (self.mic_button.add_css_class if recording else self.mic_button.remove_css_class)("recording")
-        self.mic_button.set_tooltip_text("Finish dictating" if recording
-                                         else "Dictate (click, or hold Ctrl+Space)")
+        self.mic_button.set_tooltip_text("Finish Dictating" if recording
+                                         else "Dictate (Click, or Hold Ctrl+Space)")
 
     def grow_history(self, *_):
         # The first message opens the thread from nothing, in step with the start view folding away.
@@ -784,7 +830,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         if self.resize_animation:
             self.resize_animation.skip()
         self.history.set_max_content_height(1)
-        update = Adw.CallbackAnimationTarget.new(lambda value: self.history.set_max_content_height(round(value)))
+        def step(value):
+            self.history.set_max_content_height(round(value))
+            self.compact_fit()
+
+        update = Adw.CallbackAnimationTarget.new(step)
         self.resize_animation = Adw.TimedAnimation.new(self.history, 1, target, WELCOME_MS, update)
         self.resize_animation.set_easing(Adw.Easing.EASE_OUT_CUBIC)
         self.resize_animation.play()
@@ -808,6 +858,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.entry_scroll.set_min_content_height(target)
         if natural <= 110:
             self.entry_scroll.get_vadjustment().set_value(0)
+        if hasattr(self, "schedule_compact_fit"):
+            self.schedule_compact_fit()
         return False
 
     def update_welcome(self, *_):
@@ -852,6 +904,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         elif (self.was_active and not getattr(self, "raising", False) and not self.modal
               and not window.get_visible_dialog()
               and not (getattr(self, "_space_popover", None) and self._space_popover.get_visible())
+              and not (getattr(self, "attach_menu", None) and self.attach_menu.get_popover()
+                       and self.attach_menu.get_popover().get_visible())
               and not (self.card_host.active and self.card_host.active.dialog)):
             self.voice_end(True)
             if not self.pinned and not self.app_mode and self.settings.general.dismiss:
@@ -859,7 +913,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
 
     def key(self, controller, key, code, mods):
         focus = self.window.get_focus()
-        if self.window.get_visible_dialog() or (focus and focus.get_ancestor(Gtk.Popover)):
+        if (self.window.get_visible_dialog() or self.modal
+                or (focus and focus.get_ancestor(Gtk.Popover))):
             return False
         modifiers = mods & Gtk.accelerator_get_default_mod_mask()
         if self.approvals and modifiers == Gdk.ModifierType.ALT_MASK and Gdk.keyval_to_lower(key) in (
@@ -952,46 +1007,80 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.follow = True
         self.resize_thread()
 
-    def resize_thread(self):
+    def resize_thread(self, *, schedule=True):
+        scroll = getattr(self, "chips_scroll", None)
         if getattr(self, "app_mode", False):
             # The app window's thread simply fills the space above the composer.
             self.panel.set_max_content_height(min(320, self.room // 3))
+            if scroll is not None and scroll.get_max_content_height() != -1:
+                scroll.set_max_content_height(-1)
             return
         # Measure all visible chrome so compact conversations and permission cards stay on-screen.
-        width = self.root.get_width() or self.root.get_size_request()[0]
+        width = getattr(self, "launcher_width", 0) or self.root.get_width() or self.root.get_size_request()[0]
         history_parent = self.history.get_parent()
-        chrome = 0
+        reveal_open = bool(self.reveal.get_reveal_child() or self.reveal.get_child_revealed())
+        fixed = 0
         child = self.root.get_first_child()
         while child:
-            if child.get_visible() and child is not history_parent and child is not self.reveal:
-                chrome += child.measure(VERTICAL, width).natural
+            if (child.get_visible() and child is not history_parent
+                    and child is not self.reveal and child is not scroll):
+                fixed += child.measure(VERTICAL, width).natural
             child = child.get_next_sibling()
-        available = getattr(self, "compact_room", self.room) - chrome - 16
-        if self.reveal.get_reveal_child():
-            panel_max = max(80, min(270, available - 80))
-            self.panel.set_max_content_height(panel_max)
-            target = min(self.limit // 2, available - panel_max)
+        room = getattr(self, "compact_room", self.room)
+        chips_visible = bool(scroll is not None and self.chips.get_visible())
+        history_visible = self.history.get_visible()
+        reserve = (48 if self.approvals else 80) if history_visible else 0
+        if reveal_open:
+            unbounded_chips = scroll.measure(VERTICAL, width).natural if chips_visible else 0
+            panel_room = room - fixed - unbounded_chips - 16
+            panel_max = max(80, min(270, panel_room - 80))
+            if self.panel.get_max_content_height() != panel_max:
+                self.panel.set_max_content_height(panel_max)
+        reveal_child = self.reveal.get_child()
+        reveal_natural = ((reveal_child or self.reveal).measure(VERTICAL, width).natural
+                          if reveal_open else 0)
+        if scroll is not None and chips_visible:
+            # Bound the wrapped cards so the composer, toolbar and palette stay in the window.
+            cap = max(48, room - fixed - reveal_natural - 16 - reserve)
+            if scroll.get_max_content_height() != cap:
+                scroll.set_max_content_height(cap)
+        elif scroll is not None and scroll.get_max_content_height() != -1:
+            scroll.set_max_content_height(-1)
+        chrome = fixed + reveal_natural
+        if scroll is not None and chips_visible:
+            chrome += scroll.measure(VERTICAL, width).natural
+        available = room - chrome - 16
+        if reveal_open:
+            target = min(self.limit // 2, available)
         elif self.approvals:
             target = min(self.limit // 2, available)
         else:
             target = min(self.limit, available)
         target = max(48 if self.approvals else 80, target)
+        self._history_target = target
         if self.resize_animation:
             if self.resize_animation.get_value_to() == target:
+                if schedule:
+                    self.compact_fit()
                 return
             if self.resize_animation.get_state() == Adw.AnimationState.PLAYING:
                 self.resize_animation.pause()
             self.resize_animation = None
         current = self.history.get_max_content_height()
-        if target == current:
-            return
-        if target < current or not self.history.get_mapped() or not self.root.has_css_class("motion"):
-            self.history.set_max_content_height(target)
-            return
-        update = Adw.CallbackAnimationTarget.new(lambda value: self.history.set_max_content_height(round(value)))
-        self.resize_animation = Adw.TimedAnimation.new(self.history, current, target, 170, update)
-        self.resize_animation.set_easing(Adw.Easing.EASE_OUT_CUBIC)
-        self.resize_animation.play()
+        if target != current:
+            if target < current or not self.history.get_mapped() or not self.root.has_css_class("motion"):
+                self.history.set_max_content_height(target)
+            else:
+                def step(value):
+                    self.history.set_max_content_height(round(value))
+                    self.compact_fit()
+
+                update = Adw.CallbackAnimationTarget.new(step)
+                self.resize_animation = Adw.TimedAnimation.new(self.history, current, target, 170, update)
+                self.resize_animation.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+                self.resize_animation.play()
+        if schedule:
+            self.compact_fit()
 
     def reset(self, *, _for_restore=False):
         self.expire_undo()
@@ -1050,6 +1139,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.draw_chips()
         self.last_answer = ""
         self.notice("")
+        self.dismiss_offer()
         while child := self.thread.get_first_child():
             self.thread.remove(child)
         self.approvals = {}
@@ -1068,6 +1158,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.editor.grab_focus()
         elif self.buffer.get_char_count():
             self.buffer.set_text("")
+        if hasattr(self, "schedule_compact_fit"):
+            self.schedule_compact_fit()
 
     def changed(self, *_):
         self.refresh()
@@ -1096,6 +1188,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
     def update_divider(self):
         self.line.set_visible(not getattr(self, "app_mode", False) and (
             self.history.get_visible() or self.reveal.get_reveal_child() or bool(self.approvals)))
+        if hasattr(self, "schedule_compact_fit"):
+            self.schedule_compact_fit()
 
     def track_scroll(self, adj):
         self.follow = adj.get_upper() - adj.get_page_size() - adj.get_value() < 24
@@ -1109,7 +1203,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.jump_label.set_visible(unseen)
         (self.jump.remove_css_class if unseen else self.jump.add_css_class)("circular")
         (self.jump.add_css_class if unseen else self.jump.remove_css_class)("pill")
-        text = "New output below · Jump to latest" if unseen else "Jump to latest"
+        text = "New Output Below · Jump to Latest" if unseen else "Jump to Latest"
         self.jump.set_tooltip_text(text)
         self.jump.update_property([Gtk.AccessibleProperty.LABEL], [text])
 
@@ -1204,6 +1298,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.update_divider()
         self.buffer.set_text("")
         self.hint.set_label("Ask a follow-up…")
+        self.resize_thread()
         self.editor.grab_focus()
         visuals = not text.startswith("/") and self.settings.replies.visuals
         self._space_snapshot = snapshot_scratch(self.scratch_dir())
@@ -1289,6 +1384,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.progress.append(self.status)
         self.thread.append(self.progress)
         self.set_status(PHASE_TEXT.get(phase, phase))
+        if hasattr(self, "schedule_compact_fit"):
+            self.schedule_compact_fit()
 
     def set_status(self, phase, detail=None):
         """Show one event-derived status. A phase outside PHASES is shown as plain text."""
@@ -1310,6 +1407,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         else:
             self.status_icon = Gtk.Image(icon_name=icon, pixel_size=14, valign=CENTER)
         self.progress.prepend(self.status_icon)
+        if hasattr(self, "schedule_compact_fit"):
+            self.schedule_compact_fit()
 
     def reuse_prompt(self, retry, confirmed=False):
         if self.busy or self.recording or self.reveal.get_reveal_child():
@@ -1346,8 +1445,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         if text.strip():
             self.latest_actions.append(self.paste_button(text))
         if self.sent:
-            for retry, title, tip in [(False, "Edit prompt", "Bring the last prompt back to the editor"),
-                                      (True, "Retry", "Send the last prompt and attachments again")]:
+            for retry, title, tip in [(False, "Edit prompt", "Bring the Last Prompt Back to the Editor"),
+                                      (True, "Retry", "Send the Last Prompt and Attachments Again")]:
                 if retry and self.backend.outcome_unknown:
                     continue
                 btn = Gtk.Button(label=title, css_classes=["flat"], tooltip_text=tip, focus_on_click=False)
@@ -1357,34 +1456,28 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             bar.append(self.latest_actions)
             self.thread.append(bar)
 
-    def copy_bar(self, text, accessible="Copy earlier answer"):
+    def copy_bar(self, text, accessible="Copy Earlier Answer"):
         bar = Gtk.Box(spacing=4, halign=Gtk.Align.START, css_classes=["answer-actions"])
         bar.append(self.copy_button(text, accessible))
         return bar
 
-    def copy_button(self, text, accessible="Copy answer"):
-        copy = Gtk.Button(css_classes=["flat"], tooltip_text=accessible, focus_on_click=False)
+    def copy_button(self, text, accessible="Copy Answer"):
+        copy = Gtk.Button(label="Copy", css_classes=["flat"], tooltip_text=accessible,
+                          focus_on_click=False)
         copy.update_property([Gtk.AccessibleProperty.LABEL], [accessible])
-        content = Gtk.Box(spacing=6)
-        icon = Gtk.Image(icon_name="edit-copy-symbolic", pixel_size=14)
-        caption = Gtk.Label(label="Copy")
-        content.append(icon)
-        content.append(caption)
-        copy.set_child(content)
-
         timer = [None]
 
         def restore():
             timer[0] = None
-            icon.set_from_icon_name("edit-copy-symbolic")
-            caption.set_label("Copy")
+            copy.set_label("Copy")
+            copy.update_property([Gtk.AccessibleProperty.LABEL], [accessible])
             copy.remove_css_class("done")
             return False
 
         def copied(*_):
             self.window.get_clipboard().set(text)
-            icon.set_from_icon_name("object-select-symbolic")
-            caption.set_label("Copied")
+            copy.set_label("Copied")
+            copy.update_property([Gtk.AccessibleProperty.LABEL], ["Copied"])
             copy.add_css_class("done")
             if timer[0] is not None:
                 GLib.source_remove(timer[0])
@@ -1401,6 +1494,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
 
     def add(self, child):
         self.thread.insert_child_after(child, self.progress.get_prev_sibling())
+        if hasattr(self, "schedule_compact_fit"):
+            self.schedule_compact_fit()
 
     def _flush_answer(self):
         if self._answer_chunks:
@@ -1435,6 +1530,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self._flush_answer()
         if self.response is not None:
             self.response.render(self.answer, streaming=True)
+        if hasattr(self, "schedule_compact_fit"):
+            self.schedule_compact_fit()
         return False
 
     def event(self, kind, value):
@@ -1523,7 +1620,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.show_permission()
             self.set_status("approval")
             self.announce_approval(call)
-            self.inform("Agent needs your approval", self.window.pip_state)
+            self.inform("Agent Needs Your Approval", self.window.pip_state)
         elif kind in ("done", "error"):
             was_busy = self.busy
             if kind == "error" or value == "Stopped.":
@@ -1535,9 +1632,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.approvals.clear()
             self.show_permission()
             self.slump(self.failed)
-            title = "Agent encountered an error" if kind == "error" else "Agent finished"
+            title = "Agent Encountered an Error" if kind == "error" else "Agent Finished"
             if self.failed and kind == "done":
-                title = "Agent stopped" if value == "Stopped." else "An agent tool failed"
+                title = "Agent Stopped" if value == "Stopped." else "An Agent Tool Failed"
             self.inform(title, "oops" if self.failed else "asleep" if kind == "error" else "done")
             self.update_agent_button()
             if self.agent_picker is not None:
@@ -1556,11 +1653,15 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if kind == "error":
                 self.hint.set_label("Start a new conversation…")
                 if self.backend.status.auth == "unauthenticated":
+                    # The failure label above already says it once; the offer row carries only
+                    # the action button (shown once when there is no server message).
                     if self.backend.instance_id.startswith(PROVIDER_PREFIX):
                         self.offer_action(value or "Check your API key in Preferences → API Providers.",
-                                          "API Providers", lambda: self.preferences("providers"))
+                                          "API Providers", lambda: self.preferences("providers"),
+                                          show_message=not value)
                     else:
-                        self.offer_action(value or "Sign in to continue.", "Sign in", self.show_setup)
+                        self.offer_action(value or "Sign in to continue.", "Sign in", self.show_setup,
+                                          show_message=not value)
             if was_busy:
                 self.answer_actions()
             snap, self._space_snapshot = self._space_snapshot, None
@@ -1609,6 +1710,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if getattr(self, "workspace", None) is not None:
                 self.workspace.queue_refresh()
                 self.workspace.refresh_subagents()
+        if hasattr(self, "schedule_compact_fit"):
+            self.schedule_compact_fit()
 
     def show_permission(self):
         self.update_pip()
@@ -1642,13 +1745,28 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         details = (tool_text(call) or "").strip()
         if details and details != (name or "").strip():
             code = label(details, "monospace", "caption")
-            self.permissions.append(Gtk.Frame(child=scroll(code, 120 if self.app_mode else 88),
-                                              css_classes=["code", "flat"]))
+            code.set_hexpand(True)
+            detail = Gtk.Box(css_classes=["permission-detail"])
+            detail.set_hexpand(True)
+            if details.count("\n") < 5 and len(details) <= 240:
+                detail.append(code)
+            else:
+                detail_code = scroll(code, 120 if self.app_mode else 64)
+                detail_code.set_hexpand(True)
+                limit = 120 if self.app_mode else 64
+                try:
+                    line_height = code.create_pango_layout("Ag\nAg").get_pixel_size()[1] / 2 or 18
+                except (AttributeError, TypeError, GLib.Error):
+                    line_height = 18
+                lines = sum(max(1, (len(line) + 71) // 72) for line in details.splitlines())
+                detail_code.set_min_content_height(min(limit, max(24, int(lines * line_height) + 12)))
+                detail.append(detail_code)
+            self.permissions.append(detail)
         buttons = Gtk.Box(halign=END, spacing=8)
         # Never focus or default Allow: a user still typing must not approve with Space or Enter.
         allow_text = "A_llow always" if always_only else "A_llow once"
         allow_style = ["destructive-action"] if always_only else ["suggested-action"]
-        allow_tip = "Allow always (Alt+L)" if always_only else "Allow once (Alt+L)"
+        allow_tip = "Allow Always (Alt+L)" if always_only else "Allow Once (Alt+L)"
         for allow, text, style, tip in [(False, "_Deny", [], "Deny (Alt+D)"),
                                         (True, allow_text, allow_style, allow_tip)]:
             btn = Gtk.Button(label=text, use_underline=True, css_classes=style, tooltip_text=tip,
@@ -1726,7 +1844,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         content.append(Gtk.Label(label="Undo"))
         content.append(keycap("Ctrl Z"))
         self.undo_button = Gtk.Button(child=content, css_classes=["flat"],
-                                      tooltip_text="Bring back the draft and attachments (Ctrl+Z)")
+                                      tooltip_text="Bring Back the Draft and Attachments (Ctrl+Z)")
         self.undo_button.connect("clicked", lambda *_: self.undo_new_chat())
         self.undo_bar.append(self.undo_button)
 

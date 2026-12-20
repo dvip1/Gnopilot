@@ -940,22 +940,37 @@ def visual_data(body):
 
 
 class CopyButton(Gtk.Button):
-    def __init__(self, label, content, *styles):
+    def __init__(self, label, content, *styles, accessible=None, tooltip=None):
         super().__init__(label=label, css_classes=["flat", *styles], focus_on_click=False)
         self.idle_label = label
+        self.idle_accessible = accessible or label
+        self.update_property([Gtk.AccessibleProperty.LABEL], [self.idle_accessible])
+        if tooltip:
+            self.set_tooltip_text(tooltip)
         self.timeout = None
         self.connect("clicked", self.copy, content)
+
+    def set_idle(self, label, accessible=None, tooltip=None):
+        self.reset()
+        self.idle_label = label
+        self.idle_accessible = accessible or label
+        self.set_label(label)
+        self.update_property([Gtk.AccessibleProperty.LABEL], [self.idle_accessible])
+        if tooltip:
+            self.set_tooltip_text(tooltip)
 
     def copy(self, button, content):
         self.get_clipboard().set(content())
         self.reset()
         self.set_label("Copied")
+        self.update_property([Gtk.AccessibleProperty.LABEL], ["Copied"])
         self.add_css_class("done")
         self.timeout = GLib.timeout_add(1400, self.restore)
 
     def restore(self):
         self.timeout = None
         self.set_label(self.idle_label)
+        self.update_property([Gtk.AccessibleProperty.LABEL], [self.idle_accessible])
         self.remove_css_class("done")
         return GLib.SOURCE_REMOVE
 
@@ -1153,7 +1168,8 @@ class Visual(Gtk.Box):
 
     def _add_copy(self, kind, content):
         actions = Gtk.Box(halign=Gtk.Align.END, css_classes=["answer-actions"])
-        actions.append(CopyButton("Copy " + kind, content, "caption"))
+        actions.append(CopyButton("Copy " + kind, content, "caption", accessible="Copy " + kind,
+                                  tooltip=f"Copy {kind.title()} to Clipboard"))
         self.append(actions)
 
     def _table_text(self):
@@ -1247,7 +1263,8 @@ class CodeBlock(Gtk.Box):
         bar.append(self.wrap_toggle)
         self.body = selectable("monospace", "code-body")
         self.body.set_wrap(False)
-        bar.append(CopyButton("Copy code", lambda: self._code, "caption"))
+        bar.append(CopyButton("Copy code", lambda: self._code, "caption", accessible="Copy code",
+                              tooltip="Copy Code to Clipboard"))
         self.append(bar)
         self.scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
                                          vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
@@ -2014,16 +2031,17 @@ class AnswerView(Gtk.Box):
             if path in self.files:
                 continue
             row = Gtk.Box(spacing=4, css_classes=["answer-actions"])
-            button = Gtk.Button(css_classes=["flat"], tooltip_text=str(path))
-            content = Gtk.Box(spacing=7)
-            content.append(Gtk.Image(icon_name="document-open-symbolic"))
-            content.append(Gtk.Label(label=f"Open {path.name}", ellipsize=Pango.EllipsizeMode.MIDDLE,
-                                     max_width_chars=48, css_classes=["accent"]))
-            button.set_child(content)
+            label = f"Open {path.name}"
+            button = Gtk.Button(css_classes=["flat", "link"], tooltip_text=str(path))
+            button.set_child(Gtk.Label(label=label, ellipsize=Pango.EllipsizeMode.MIDDLE,
+                                       max_width_chars=48, xalign=0))
+            button.update_property([Gtk.AccessibleProperty.LABEL], [label])
             button.connect("clicked", self.open_file, path)
             row.append(button)
             folder = Gtk.Button(icon_name="folder-open-symbolic", css_classes=["flat"],
-                                tooltip_text=f"Open folder · {path.parent}")
+                                tooltip_text=f"Open Folder · {path.parent}")
+            folder.update_property([Gtk.AccessibleProperty.LABEL],
+                                   [f"Open Folder for {path.name}"])
             folder.connect("clicked", self.open_file, path, True)
             row.append(folder)
             self.files[path] = row
@@ -2076,6 +2094,86 @@ class AnswerView(Gtk.Box):
             self.notice(exc.message)
 
 
+TOOL_STATES = {"pending": "Pending", "in_progress": "Running", "completed": "Done", "failed": "Failed"}
+TOOL_COMMAND_HEIGHT = 108
+DIFF_LINE_CHARS = 300
+MAX_DIFF_ROWS = 200
+
+
+def tool_command(call):
+    raw = call.get("rawInput")
+    if isinstance(raw, str):
+        return raw.strip()
+    if not isinstance(raw, dict):
+        return ""
+    for key in ("command", "commandLine", "command_line", "CommandLine", "cmd"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, list) and value and all(isinstance(part, str) for part in value):
+            text = " ".join(part for part in value).strip()
+            if text:
+                return text
+    return ""
+
+
+def tool_path(call):
+    raw = call.get("rawInput")
+    if not isinstance(raw, dict):
+        return ""
+    for key in ("path", "file_path", "filePath"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def tool_source(call):
+    """The command or path that identifies what a tool call acted on."""
+    return tool_command(call) or tool_path(call)
+
+
+def tool_output_text(call):
+    """Combined text output of a tool call, excluding its input command."""
+    parts = []
+    for item in call.get("content") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "content" and isinstance(item.get("content"), dict):
+            text = item["content"].get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+        elif item.get("type") == "text" and isinstance(item.get("text"), str) and item["text"]:
+            parts.append(item["text"])
+    if parts:
+        return "\n".join(parts)
+    raw = call.get("rawOutput")
+    if isinstance(raw, dict):
+        for key in ("combinedOutput", "combined_output", "stdout", "output"):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    return ""
+
+
+def tool_diffs(call):
+    diffs = []
+    for item in call.get("content") or []:
+        if not isinstance(item, dict) or item.get("type") != "diff":
+            continue
+        path = str(item.get("path") or "file")
+        old = item.get("oldText")
+        old = old if isinstance(old, str) else ""
+        new = item.get("newText")
+        if isinstance(new, str):
+            diffs.append({"path": path, "old": old, "new": new, "binary": False})
+        else:
+            diffs.append({"path": path, "old": old, "new": None, "binary": True})
+    return diffs
+
+
 def tool_text(call):
     parts = []
     for item in call.get("content") or []:
@@ -2087,9 +2185,11 @@ def tool_text(call):
                 parts.append(text)
         elif item.get("type") == "diff" and isinstance(item.get("newText"), str):
             path = str(item.get("path") or "file")
+            old = item.get("oldText")
+            old = old if isinstance(old, str) else ""
             parts.append(path)
             parts.extend(difflib.unified_diff(
-                (item.get("oldText") or "").splitlines(), item["newText"].splitlines(),
+                old.splitlines(), item["newText"].splitlines(),
                 fromfile=path, tofile=path, lineterm=""
             ))
     if parts:
@@ -2106,6 +2206,18 @@ def tool_text(call):
     return ""
 
 
+def _clear_box(box):
+    while child := box.get_first_child():
+        box.remove(child)
+
+
+def _pango_line_height(widget, default=18):
+    try:
+        return widget.create_pango_layout("Ag\nAg").get_pixel_size()[1] / 2 or default
+    except (AttributeError, TypeError, GLib.Error):
+        return default
+
+
 class Tool(Gtk.Expander):
     def __init__(self, limit=TOOL_OUTPUT_LIMIT):
         self.limit = limit
@@ -2116,32 +2228,266 @@ class Tool(Gtk.Expander):
         for name, icon in [("completed", "object-select-symbolic"), ("failed", "dialog-error-symbolic"),
                            ("pending", "document-open-recent-symbolic")]:
             self.state.add_named(Gtk.Image(icon_name=icon, pixel_size=14), name)
-        self.title = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=46, xalign=0,
-                               css_classes=["dim-label"])
+        self.title = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=42, xalign=0,
+                               hexpand=True, css_classes=["tool-title"])
+        self.state_label = Gtk.Label(xalign=0, css_classes=["caption", "dim-label", "tool-state-label"])
         head.append(self.state)
         head.append(self.title)
+        head.append(self.state_label)
+
+        content = Gtk.Box(orientation=VERTICAL, spacing=0, css_classes=["tool-content"])
+        self.command_box = Gtk.Box(css_classes=["tool-command-wrap"])
+        self.command_chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                                    css_classes=["tool-command"])
+        self.command_prefix = Gtk.Label(label="$", valign=Gtk.Align.START,
+                                       css_classes=["monospace", "caption", "tool-command-prefix"])
+        self.command_inline = selectable("monospace", "caption", "tool-command-text")
+        self.command_inline.set_hexpand(True)
+        self.command_inline.set_valign(Gtk.Align.START)
+        self.command_inline.set_yalign(0)
+        self.command_long = selectable("monospace", "caption", "tool-command-text")
+        self.command_long.set_hexpand(True)
+        self.command_long.set_valign(Gtk.Align.START)
+        self.command_long.set_yalign(0)
+        self.command = self.command_inline
+        self.command_scroll = Gtk.ScrolledWindow(
+            child=self.command_long, hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC, max_content_height=TOOL_COMMAND_HEIGHT,
+            propagate_natural_height=True, overlay_scrolling=False)
+        self.command_scroll.set_hexpand(True)
+        self.command_chip.append(self.command_prefix)
+        self.command_chip.append(self.command_inline)
+        self.command_chip.append(self.command_scroll)
+        self.command_inline.set_visible(False)
+        self.command_scroll.set_visible(False)
+        self.command_box.append(self.command_chip)
+        self.command_box.set_visible(False)
+        content.append(self.command_box)
+
         self.body = selectable("monospace", "tool-body", "caption")
-        output = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.NEVER,
-                                    max_content_height=TOOL_PANEL_HEIGHT, propagate_natural_height=True)
-        super().__init__(label_widget=head, child=output, css_classes=["tool"])
+        self.body.set_valign(Gtk.Align.START)
+        self.body.set_yalign(0)
+        self.scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                         vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                         max_content_height=TOOL_PANEL_HEIGHT, propagate_natural_height=True,
+                                         overlay_scrolling=False)
+        self.output_box = Gtk.Box(orientation=VERTICAL, css_classes=["tool-output"])
+        self.output_box.append(self.scroll)
+        content.append(self.output_box)
+
+        self.diff_list = Gtk.Box(orientation=VERTICAL, spacing=6, css_classes=["tool-diffs"])
+        content.append(self.diff_list)
+
+        self.footer = Gtk.Box(spacing=8, css_classes=["tool-footer"])
+        self.summary = Gtk.Label(xalign=0, hexpand=True, css_classes=["caption", "dim-label"])
+        self.footer.append(self.summary)
+        self.copy = CopyButton("Copy output", self.copy_payload, "caption", accessible="Copy output",
+                               tooltip="Copy Output to Clipboard")
+        self.footer.append(self.copy)
+        self.footer.set_visible(False)
+        content.append(self.footer)
+
+        super().__init__(label_widget=head, child=content, css_classes=["tool"])
         self.data = {}
+        self._diff_data = None
+        self._diff_stats = []
+        self._diff_truncated = False
+
+    def _diff_block(self, entry, budget):
+        path, old, new = entry["path"], entry["old"], entry["new"]
+        box = Gtk.Box(orientation=VERTICAL, spacing=0, css_classes=["tool-diff"])
+        header = Gtk.Box(spacing=6, css_classes=["tool-diff-head"])
+        name = Gtk.Label(label=path, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                         css_classes=["caption", "monospace"])
+        name.set_tooltip_text(path)
+        header.append(name)
+        if entry["binary"]:
+            box.append(header)
+            rows = Gtk.Box(orientation=VERTICAL, css_classes=["tool-diff-body"])
+            rows.append(Gtk.Label(label="Binary file or diff unavailable", xalign=0,
+                                  css_classes=["caption", "dim-label", "diff-line"]))
+            scroller = Gtk.ScrolledWindow(child=rows, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                          vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                          overlay_scrolling=False)
+            box.append(scroller)
+            return box, 0, 0, 0, False, True
+        lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(),
+                                          fromfile=path, tofile=path, lineterm=""))
+        body_lines = lines[2:] if len(lines) > 2 else lines
+        added = sum(1 for line in body_lines if line.startswith("+"))
+        removed = sum(1 for line in body_lines if line.startswith("-"))
+        if added or removed:
+            header.append(Gtk.Label(label=f"+{added}", css_classes=["caption", "success"]))
+            header.append(Gtk.Label(label=f"−{removed}", css_classes=["caption", "error"]))
+        box.append(header)
+        rows = Gtk.Box(orientation=VERTICAL, css_classes=["tool-diff-body"])
+        used = 0
+        truncated = False
+        more_lines = 0
+        if not body_lines:
+            rows.append(Gtk.Label(label="No changes", xalign=0,
+                                  css_classes=["caption", "dim-label", "diff-line"]))
+        else:
+            shown_rows = 0
+            for index, line in enumerate(body_lines):
+                remaining_lines = len(body_lines) - index
+                if shown_rows >= MAX_DIFF_ROWS or budget <= 0:
+                    truncated = True
+                    more_lines = remaining_lines
+                    break
+                shown = line[:DIFF_LINE_CHARS]
+                line_truncated = len(shown) < len(line)
+                if len(shown) > budget:
+                    shown = shown[:budget]
+                    line_truncated = True
+                used += len(shown)
+                budget -= len(shown)
+                row = Gtk.Box(spacing=6, css_classes=["diff-line"])
+                text = selectable("monospace", "caption", "diff-text")
+                text.set_wrap(False)
+                text.set_ellipsize(Pango.EllipsizeMode.END)
+                text.set_hexpand(True)
+                text.set_text(shown)
+                if line_truncated or len(line) > 100:
+                    text.set_tooltip_text(line)
+                text._sel_meta = ("list", id(rows), "")
+                if line.startswith("+"):
+                    row.add_css_class("diff-add")
+                elif line.startswith("-"):
+                    row.add_css_class("diff-del")
+                elif line.startswith("@@"):
+                    row.add_css_class("diff-hunk")
+                row.append(text)
+                if line_truncated:
+                    truncated = True
+                    marker = Gtk.Label(label=f"… {len(line) - len(shown)} more characters",
+                                       valign=Gtk.Align.CENTER,
+                                       css_classes=["caption", "dim-label", "diff-more-inline"])
+                    row.append(marker)
+                rows.append(row)
+                shown_rows += 1
+        scroller = Gtk.ScrolledWindow(child=rows, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                      overlay_scrolling=False)
+        box.append(scroller)
+        if more_lines:
+            box.append(Gtk.Label(label=f"… {more_lines} more lines", xalign=0,
+                                 css_classes=["caption", "dim-label", "diff-more"]))
+        return box, added, removed, used, truncated, bool(added or removed)
+
+    def copy_payload(self):
+        parts = []
+        output = tool_output_text(self.data)
+        if output:
+            parts.append(output)
+        for entry in tool_diffs(self.data):
+            path = entry["path"]
+            if entry["binary"]:
+                parts.append(f"{path}: binary file or diff unavailable")
+            elif entry["old"] == entry["new"]:
+                parts.append(f"{path}: no changes")
+            else:
+                parts.append("\n".join(difflib.unified_diff(
+                    entry["old"].splitlines(), entry["new"].splitlines(),
+                    fromfile=path, tofile=path, lineterm="")))
+        return "\n\n".join(parts)
 
     def update(self, call, motion):
         was_failed = self.data.get("status") == "failed"
         self.data.update({k: v for k, v in call.items() if v is not None})
         status = self.data.get("status", "in_progress")
+        state_name = status if self.state.get_child_by_name(status) else "in_progress"
         self.state.set_transition_duration(180 if motion else 0)
-        self.state.set_visible_child_name(status if self.state.get_child_by_name(status) else "in_progress")
+        self.state.set_visible_child_name(state_name)
         for name in ("completed", "failed"):
             (self.state.add_css_class if status == name else self.state.remove_css_class)(name)
-        title = self.data.get("title", "Tool")
+        state_text = TOOL_STATES.get(status, status.replace("_", " ").capitalize())
+        self.state_label.set_label(state_text)
+        self.state_label.set_css_classes(["caption", "dim-label", "tool-state-label"]
+                                         + (["failed"] if status == "failed" else []))
+        title = self.data.get("title") or "Tool"
         self.title.set_text(title)
-        self.title.set_tooltip_text(title + " · " + status.replace("_", " "))
-        output = tool_text(self.data) or title
-        if len(output) > self.limit:
+        self.title.set_tooltip_text(f"{title} · {state_text}")
+        self.update_property([Gtk.AccessibleProperty.LABEL], [f"{title}, {state_text}"])
+
+        diffs = tool_diffs(self.data)
+        command = tool_command(self.data)
+        path = tool_path(self.data)
+        if not command and diffs and path in {entry["path"] for entry in diffs}:
+            path = ""
+        source = command or path
+        self.command_box.set_visible(bool(source))
+        if source:
+            self.command_prefix.set_visible(bool(command))
+            wrapped = sum(max(1, (len(line) + 71) // 72) for line in source.splitlines())
+            line_height = _pango_line_height(self.command_inline)
+            height = min(TOOL_COMMAND_HEIGHT, max(24, int(min(wrapped, 1000) * line_height) + 12))
+            scroll_mode = wrapped > 5
+            self.command_inline.set_visible(not scroll_mode)
+            self.command_scroll.set_visible(scroll_mode)
+            if scroll_mode:
+                self.command_scroll.set_min_content_height(height)
+                self.command_scroll.set_max_content_height(height)
+            target = self.command_long if scroll_mode else self.command_inline
+            other = self.command_inline if scroll_mode else self.command_long
+            other.set_text("")
+            other.set_tooltip_text(None)
+            other.update_property([Gtk.AccessibleProperty.DESCRIPTION], [""])
+            target.set_text(source)
+            target.set_tooltip_text(source)
+            target.update_property([Gtk.AccessibleProperty.DESCRIPTION], [source])
+            self.command = target
+
+        full_output = tool_output_text(self.data)
+        output = full_output
+        truncated = len(output) > self.limit
+        if truncated:
             half = self.limit // 2
             output = output[:half] + "\n… Output truncated …\n" + output[-half:]
         self.body.set_text(output)
+        self.output_box.set_visible(bool(output))
+        if output:
+            line_height = _pango_line_height(self.body)
+            self.scroll.set_min_content_height(
+                min(TOOL_PANEL_HEIGHT, max(24, int(len(output.splitlines()) * line_height) + 12)))
+
+        if diffs != self._diff_data:
+            _clear_box(self.diff_list)
+            budget = self.limit
+            stats = []
+            diff_truncated = False
+            for entry in diffs:
+                block, added, removed, used, cut, changed = self._diff_block(entry, budget)
+                self.diff_list.append(block)
+                budget = max(0, budget - used)
+                diff_truncated = diff_truncated or cut
+                stats.append((entry, added, removed, changed))
+            self._diff_data = diffs
+            self._diff_stats = stats
+            self._diff_truncated = diff_truncated
+        self.diff_list.set_visible(bool(diffs))
+
+        summary = []
+        if full_output:
+            count = len(full_output.splitlines())
+            summary.append(f"{count} line" + ("" if count == 1 else "s"))
+        if diffs:
+            changed = sum(1 for _, _, _, is_changed in self._diff_stats if is_changed)
+            if changed:
+                summary.append(f"{changed} file" + ("" if changed == 1 else "s") + " changed")
+            else:
+                summary.append("No changes")
+        if truncated or self._diff_truncated:
+            summary.append("truncated")
+        self.summary.set_label(" · ".join(summary))
+        self.footer.set_visible(bool(full_output or diffs))
+        if diffs and not full_output:
+            self.copy.set_idle("Copy diff", "Copy diff", "Copy Diff to Clipboard")
+        elif diffs and full_output:
+            self.copy.set_idle("Copy details", "Copy details", "Copy Details to Clipboard")
+        else:
+            self.copy.set_idle("Copy output", "Copy output", "Copy Output to Clipboard")
+
         if status == "failed" and not was_failed:
             self.set_expanded(True)
         return status
@@ -2171,14 +2517,15 @@ class ToolRun(Gtk.Box):
                 for card in cards:
                     self.append(card)
                 continue
-            body = Gtk.Box(orientation=VERTICAL, spacing=3)
+            body = Gtk.Box(orientation=VERTICAL, spacing=3, css_classes=["tool-group-body"])
             for card in cards:
                 body.append(card)
             head = Gtk.Box(spacing=8)
             head.append(Gtk.Image(icon_name="object-select-symbolic", pixel_size=14, css_classes=["success"]))
             head.append(Gtk.Label(label=f"Completed {len(cards)} actions", css_classes=["dim-label"]))
-            group = Gtk.Expander(label_widget=head, child=body, css_classes=["tool"],
+            group = Gtk.Expander(label_widget=head, child=body, css_classes=["tool", "tool-group"],
                                  expanded=any(c in expanded or c.get_expanded() for c in cards))
+            group.update_property([Gtk.AccessibleProperty.LABEL], [f"Completed {len(cards)} actions"])
             self.groups.append((group, cards))
             self.append(group)
 

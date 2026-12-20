@@ -9,15 +9,17 @@ import subprocess
 import tempfile
 import threading
 import uuid
+import weakref
 
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from .actions import attachment, transcribe
 from .answers import CopyButton, export_file
-from .const import VOICE_SAMPLE_RATE
+from . import doctor
+from .const import COMPACT_MIN_HEIGHT, VOICE_SAMPLE_RATE
 from .preferences import Preferences
 from .settings import Settings, settings_path
-from .shortcuts import shortcuts_dialog
+from .shortcuts import LOCAL, action_tip, shortcuts_dialog
 from .theme import Themes
 
 BRIDGE = 'io.github.Gnopilot.Bridge'
@@ -75,35 +77,265 @@ def recording_level(wav):
     return (peak / 32768) ** .5
 
 
-def preview_text(text, *styles):
+def preview_text(text, *styles, max_chars=48):
     return Gtk.Label(label=text, selectable=True, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                     xalign=0, max_width_chars=48, css_classes=styles)
+                     xalign=0, max_width_chars=max_chars, css_classes=list(styles))
 
 
-def image_preview(icon, box, block):
-    data = base64.b64decode(block['data'])
-    box.append(preview_text(f"{block['mimeType']} · {GLib.format_size(len(data))}", 'caption', 'dim-label'))
-    if path := getattr(block, 'path', None):
-        box.append(preview_text(path, 'caption'))
-    loading = preview_text('Loading preview…', 'dim-label')
-    box.append(loading)
+# Pasted or clipboard text above either limit collapses into an attachment instead of flooding
+# the editor. The thresholds are deliberately low enough that multi-file paste dumps and long
+# single-line strings become cards, while ordinary paragraphs and snippets stay editable.
+PASTE_LINE_LIMIT = 12
+PASTE_CHAR_LIMIT = 1200
+# A review popover shows at most this much of a blob (hard-wrapped, see wrap_preview) so
+# Pango never lays out one multi-kilobyte line; the attachment still carries the full text.
+PREVIEW_CHAR_LIMIT = 6000
+PREVIEW_LINE_WIDTH = 120
+
+
+class TextBlock(dict):
+    """Long pasted text kept out of the editor. JSON serialization sends only the ACP fields."""
+    def __init__(self, block, content, prefix=''):
+        super().__init__(block)
+        self.content = content
+        self.prefix = prefix
+
+
+def long_text(text):
+    return len(text) > PASTE_CHAR_LIMIT or len(text.splitlines()) > PASTE_LINE_LIMIT
+
+
+def pasted_name(text, label='Pasted text'):
+    lines = len(text.splitlines())
+    if lines > 1:
+        return f'{label} · {lines:,} lines'
+    return f'{label} · {len(text):,} chars'
+
+
+def blob_content(block):
+    """The pasted text a blob card displays, without a Selection:/Clipboard: protocol prefix."""
+    if hasattr(block, 'content'):
+        return block.content
+    text = block.get('text', '')
+    if text.startswith(('Selection:', 'Clipboard:')):
+        return text.partition(':')[2].removeprefix('\n')
+    return text
+
+
+def is_text_blob(name, block):
+    if block.get('type') != 'text':
+        return False
+    if isinstance(block, TextBlock):
+        return True
+    text = block.get('text', '')
+    if text.startswith(('Attached file path: ', 'Attached folder path: ', 'Previous window:')):
+        return False
+    if text.startswith(('Selection:', 'Clipboard:')):
+        return long_text(blob_content(block))
+    return long_text(text)
+
+
+def preview_rows(text, count=2, width=64):
+    """First non-empty lines truncated to width, inspecting only the lines needed."""
+    rows = []
+    start, length = 0, len(text)
+    while len(rows) < count and start <= length:
+        end = text.find('\n', start)
+        if end < 0:
+            end = length
+        line = text[start:end].rstrip('\r').rstrip()
+        start = end + 1
+        if not rows and not line.strip():
+            if end >= length:
+                break
+            continue
+        rows.append(line if len(line) <= width else line[:width - 1] + '…')
+        if end >= length:
+            break
+    return rows
+
+
+def preview_lines(text, count=2, width=64):
+    return '\n'.join(preview_rows(text, count, width))
+
+
+def middle_ellipsis(text, limit=44):
+    if len(text) <= limit:
+        return text
+    head = (limit - 1) // 2
+    return text[:head] + '…' + text[-(limit - 1 - head):]
+
+
+def wrap_preview(text, width=PREVIEW_LINE_WIDTH):
+    """Hard-wrap long lines so a wrapping Gtk.Label lays out in linear rather than quadratic time."""
+    lines = []
+    for line in text.split('\n'):
+        if len(line) <= width:
+            lines.append(line)
+        else:
+            lines.extend(line[i:i + width] for i in range(0, len(line), width))
+    return '\n'.join(lines)
+
+
+def text_stats(text):
+    lines = len(text.splitlines())
+    chars = len(text)
+    size = GLib.format_size(len(text.encode('utf-8', 'replace')))
+    parts = [f'{lines:,} lines'] if lines > 1 else []
+    parts.append(f'{chars:,} chars')
+    parts.append(size)
+    return ' · '.join(parts)
+
+
+def blob_chip_meta(block):
+    content = blob_content(block)
+    chars = len(content)
+    size = GLib.format_size(len(content.encode('utf-8', 'replace')))
+    lines = len(content.splitlines())
+    return f'{chars:,} chars · {size}' if lines > 1 else size
+
+
+def mime_label(mime):
+    return {'image/png': 'PNG', 'image/jpeg': 'JPEG', 'image/webp': 'WebP',
+            'image/gif': 'GIF'}.get(mime, mime or 'Image')
+
+
+def image_bytes(block):
+    data = block.get('data', '') or ''
+    return max(0, len(data) * 3 // 4 - (len(data) - len(data.rstrip('='))))
+
+
+def home_path(path):
+    text = str(path)
+    root = str(Path.home())
+    return '~' + text[len(root):] if text == root or text.startswith(root + '/') else text
+
+
+def attachment_meta(name, block):
+    """One short line of type and size metadata for a chip or card."""
+    if block.get('type') == 'image':
+        return f"{mime_label(block.get('mimeType'))} · {GLib.format_size(image_bytes(block))}"
+    if is_text_blob(name, block):
+        return text_stats(blob_content(block))
+    path = attachment_path(block)
+    if path is not None:
+        try:
+            if path.is_dir():
+                return 'Folder · path only'
+            kind = mimetypes.guess_type(path.name)[0] or 'File'
+            return f'{kind} · {GLib.format_size(path.stat().st_size)}'
+        except OSError:
+            return 'File unavailable'
+    text = block.get('text', '')
+    if text.startswith('Previous window:'):
+        return 'Previous window'
+    if text.startswith(('Selection:', 'Clipboard:')):
+        return f'Text · {len(blob_content(block)):,} chars'
+    return 'Text'
+
+
+def attachment_summary_rows(name, block):
+    """At most two short lines for the In this chat panel; each line stays single-line."""
+    if block.get('type') == 'image':
+        meta = attachment_meta(name, block)
+        path = getattr(block, 'path', None)
+        return [meta, middle_ellipsis(home_path(path), 44) if path else 'Pasted from clipboard']
+    if is_text_blob(name, block):
+        content = blob_content(block)
+        lines = len(content.splitlines())
+        size = GLib.format_size(len(content.encode('utf-8', 'replace')))
+        meta = (f'{lines:,} lines · {size}' if lines > 1
+                else f'{len(content):,} chars · {size}')
+        preview = preview_lines(content, 1, 44)
+        return [meta, preview] if preview else [meta]
+    path = attachment_path(block)
+    if path is not None:
+        try:
+            if path.is_dir():
+                return ['Folder · path only', middle_ellipsis(home_path(path), 44)]
+            kind = mimetypes.guess_type(path.name)[0] or 'File'
+            size = GLib.format_size(path.stat().st_size)
+            mode = 'Resource link' if block['type'] == 'resource_link' else 'Path only'
+            return [f'{kind} · {size} · {mode}', middle_ellipsis(home_path(path), 44)]
+        except OSError:
+            return ['File unavailable', middle_ellipsis(home_path(path), 44)]
+    text = block.get('text', '')
+    if text.startswith(('Selection:', 'Clipboard:')):
+        content = blob_content(block)
+        preview = middle_ellipsis(' '.join(content.split()), 44)
+        return [f'Text · {len(content):,} chars', preview] if preview else [f'Text · {len(content):,} chars']
+    if text.startswith('Previous window:'):
+        return [middle_ellipsis(text.partition(':')[2].strip(), 44)]
+    preview = middle_ellipsis(' '.join(text.split()), 44)
+    return [preview] if preview else []
+
+
+def attachment_summary(name, block):
+    """The compact description used in the In this chat panel."""
+    return '\n'.join(attachment_summary_rows(name, block))
+
+
+def attachment_row_body(name, block):
+    """Custom ActionRow child with one-line ellipsized labels (GTK wraps subtitles unbounded)."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, valign=Gtk.Align.CENTER,
+                  hexpand=True)
+    box.append(Gtk.Label(label=name, xalign=0, single_line_mode=True,
+                         ellipsize=Pango.EllipsizeMode.END, css_classes=['title']))
+    for line in attachment_summary_rows(name, block)[:2]:
+        box.append(Gtk.Label(label=line, xalign=0, single_line_mode=True,
+                             ellipsize=Pango.EllipsizeMode.END, css_classes=['subtitle']))
+    return box
+
+
+def copyable_text(block):
+    text = block.get('text', '')
+    if is_text_blob('', block) or text.startswith(('Selection:', 'Clipboard:')):
+        return blob_content(block)
+    return text
+
+
+def image_texture_async(block, callback, width, height):
+    try:
+        data = base64.b64decode(block['data'])
+    except (KeyError, ValueError):
+        callback(None)
+        return
+    stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
 
     def loaded(_, result):
         try:
             pixels = GdkPixbuf.Pixbuf.new_from_stream_finish(result)
         except GLib.Error:
+            callback(None)
+            return
+        callback(Gdk.Texture.new_for_pixbuf(pixels))
+
+    GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, width, height, True, None, loaded)
+
+
+def image_preview(box, block):
+    data = base64.b64decode(block['data'])
+    box.append(preview_text(f"{mime_label(block.get('mimeType'))} · {GLib.format_size(len(data))}",
+                            'caption', 'dim-label'))
+    if path := getattr(block, 'path', None):
+        box.append(preview_text(path, 'caption'))
+    loading = preview_text('Loading preview…', 'caption', 'dim-label')
+    box.append(loading)
+
+    def loaded(texture):
+        if texture is None:
             loading.set_label('Image preview unavailable')
             return
-        texture = Gdk.Texture.new_for_pixbuf(pixels)
-        icon.set_from_paintable(texture)
-        icon.set_pixel_size(24)
-        box.remove(loading)
+        if loading.get_parent() is box:
+            box.remove(loading)
         picture = Gtk.Picture.new_for_paintable(texture)
         picture.set_alternative_text('Attached image')
+        picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        picture.add_css_class('preview-picture')
+        picture._texture = texture
         box.append(picture)
 
-    stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
-    GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(stream, 400, 240, True, None, loaded)
+    image_texture_async(block, loaded, 400, 240)
 
 
 def file_preview(box, block):
@@ -111,12 +343,12 @@ def file_preview(box, block):
     box.append(preview_text(str(path), 'caption'))
     try:
         if path.is_dir():
-            box.append(preview_text('Folder · path only', 'dim-label'))
+            box.append(preview_text('Folder · path only', 'caption', 'dim-label'))
             return
         kind = mimetypes.guess_type(path.name)[0] or 'File'
         size = GLib.format_size(path.stat().st_size)
         mode = 'resource link' if block['type'] == 'resource_link' else 'path only'
-        box.append(preview_text(f'{kind} · {size} · {mode}', 'dim-label'))
+        box.append(preview_text(f'{kind} · {size} · {mode}', 'caption', 'dim-label'))
         if block['type'] == 'resource_link' and path.is_file():
             with path.open('rb') as stream:
                 sample = stream.read(4097)
@@ -138,14 +370,28 @@ def background(task, done, error):
     threading.Thread(target=run, daemon=True).start()
 
 
-def keycap(text):
-    return Gtk.Label(label=text, css_classes=["keycap", "dim-label"], valign=Gtk.Align.CENTER)
+class _Shortcut(Gtk.Box):
+    """GtkShortcutLabel's CSS node so libadwaita's own `shortcut > .keycap` style applies."""
+
+    __gtype_name__ = "GnopilotKeycap"
+
+
+_Shortcut.set_css_name("shortcut")
+
+
+def keycap(text, *, dim=True):
+    box = _Shortcut(valign=Gtk.Align.CENTER)
+    classes = ["keycap"] + (["dim-label"] if dim else [])
+    box.append(Gtk.Label(label=text, css_classes=classes))
+    return box
 
 
 def chip_icon(name, block):
     text = block.get('text', '')
     if block.get('type') == 'image':
         return 'image-x-generic-symbolic'
+    if is_text_blob(name, block):
+        return 'text-x-generic-symbolic'
     if text.startswith('Attached folder path'):
         return 'folder-symbolic'
     if text.startswith(('Selection:', 'Clipboard:')):
@@ -155,10 +401,37 @@ def chip_icon(name, block):
     return 'text-x-generic-symbolic'
 
 
+def attachment_thumb(name, block, size=32):
+    """A fixed-size rounded thumbnail well with a fallback icon; images fill in asynchronously."""
+    frame = Gtk.Box(css_classes=['attachment-thumb'], width_request=size, height_request=size,
+                    halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+    frame.set_overflow(Gtk.Overflow.HIDDEN)
+    icon = Gtk.Image(icon_name=chip_icon(name, block), pixel_size=max(16, size // 2),
+                     css_classes=['attachment-fallback'])
+    frame.append(icon)
+    frame._texture = None
+    if block.get('type') == 'image':
+        def loaded(texture):
+            if texture is None or frame._texture is not None:
+                return
+            frame._texture = texture
+            if icon.get_parent() is frame:
+                frame.remove(icon)
+            picture = Gtk.Picture.new_for_paintable(texture)
+            picture.set_content_fit(Gtk.ContentFit.COVER)
+            picture.set_size_request(size, size)
+            picture.set_alternative_text('Attached image preview')
+            frame.append(picture)
+        image_texture_async(block, loaded, size, size)
+    return frame
+
+
 class Desktop:
     def setup_desktop(self):
         self.generation = 0
         self._modals = set()
+        self._preferences_dialog = self._shortcuts_dialog = self._about_dialog = None
+        self._dialog_hosts = set()
         self.pinned = self.recording = False
         self.capture = None
         self.mic_timer = self.record_timer = None
@@ -188,6 +461,9 @@ class Desktop:
                 return
             self.themes = Themes(display)
         self.themes.apply(self.settings.appearance.style, self.settings.appearance.theme)
+        host = getattr(self, "card_host", None)
+        if host is not None and hasattr(host, "retint"):
+            host.retint()
 
     def protected(self, app_name):
         """Whether to refuse direct paste into this app. Advisory: older Shell extensions
@@ -195,34 +471,156 @@ class Desktop:
         name = app_name.casefold()
         return any(word in name for word in self.settings.capture.protected_apps)
 
+    def dialog_visible(self):
+        """The modal dialog currently open over the launcher, in-window or in a compact host."""
+        if self.window is None:
+            return None
+        visible = self.window.get_visible_dialog()
+        if visible is not None:
+            return visible
+        for attr in ('_preferences_dialog', '_shortcuts_dialog', '_about_dialog'):
+            dialog = getattr(self, attr, None)
+            if dialog is not None and dialog.get_visible() and dialog.get_root() is not None:
+                return dialog
+        return None
+
+    def raise_dialog(self, dialog):
+        """Bring an already-open dialog forward; compact dialogs live in a transient window."""
+        root = dialog.get_root()
+        if isinstance(root, Adw.Window) and root is not self.window:
+            root.present()
+
+    def present_dialog(self, dialog, *, title=None, width=None, height=None):
+        """Present an Adw.Dialog on the resizable app window, or inside a modal transient
+        Adw.Window over the compact launcher (libadwaita refuses to present a dialog on a
+        non-resizable toplevel). Returns the host window, or None for an in-window dialog."""
+        if self.window.get_resizable():
+            dialog.present(self.window)
+            return None
+        if width is None:
+            width = dialog.get_content_width()
+        if height is None:
+            height = dialog.get_content_height()
+        width = width if width and width > 0 else 640
+        height = height if height and height > 0 else 480
+        hosts = getattr(self, '_dialog_hosts', None)
+        if hosts is None:
+            hosts = self._dialog_hosts = set()
+        host = Adw.Window(title=title or dialog.get_title() or 'Gnopilot',
+                          application=self.window.get_application(),
+                          transient_for=self.window, modal=True, destroy_with_parent=True,
+                          resizable=True, default_width=width, default_height=height)
+        host.set_content(Adw.ToolbarView())
+        hosts.add(host)
+        # Keep the host reachable from its dialog so dialog_closed(token) can tear it down
+        # before any close_then() callback runs; clear the attribute on close.
+        dialog._gnopilot_host = host
+        dialog_ref = weakref.ref(dialog)
+
+        def close_request(*_):
+            active = dialog_ref()
+            if active is not None and active.get_visible():
+                active.close()
+                return True
+            return False
+        host.connect('close-request', close_request)
+        host.present()
+        dialog.present(host)
+        return host
+
+    def close_dialog_host(self, host):
+        if host is None:
+            return
+        hosts = getattr(self, '_dialog_hosts', None)
+        if hosts is not None:
+            hosts.discard(host)
+        # Hide and un-modal immediately so close_then() callbacks can switch modes / open
+        # dialogs; dispose the window on the next idle turn after the closed signal returns.
+        host.set_modal(False)
+        if host.get_visible():
+            host.hide()
+        GLib.idle_add(self._destroy_dialog_host, host)
+
+    @staticmethod
+    def _destroy_dialog_host(host):
+        if host is not None:
+            host.destroy()
+        return False
+
+    def _clear_dialog(self, token):
+        """Forget a closed dialog and destroy its compact host before after_close callbacks."""
+        if token is None:
+            return
+        for attr in ('_preferences_dialog', '_shortcuts_dialog', '_about_dialog'):
+            if getattr(self, attr, None) is token:
+                setattr(self, attr, None)
+        host = getattr(token, '_gnopilot_host', None)
+        if host is not None:
+            try:
+                token._gnopilot_host = None
+            except Exception:
+                pass
+            self.close_dialog_host(host)
+
     def preferences(self, page=None):
         if not self.window:
             return
         if not self.window.get_visible() and hasattr(self, 'present_launcher'):
             self.present_launcher()
-        visible = self.window.get_visible_dialog()
-        if isinstance(visible, Preferences):
-            if page:
-                visible.stack.set_visible_child_name(page)
-            return
+        visible = self.dialog_visible()
         if visible is not None:
+            if isinstance(visible, Preferences):
+                if page:
+                    visible.stack.set_visible_child_name(page)
+                self.raise_dialog(visible)
             return
         dialog = Preferences(self)
         if page:
             dialog.stack.set_visible_child_name(page)
-        dialog.present(self.window)
+        self._preferences_dialog = dialog
+        # Preferences calls app.dialog_closed(self) from its own closed handler before
+        # running after_close(), which clears this attribute and destroys any host.
+        self.present_dialog(dialog, title="Preferences", width=900, height=660)
 
     def show_shortcuts(self):
         if not self.window:
             return
         if not self.window.get_visible() and hasattr(self, 'present_launcher'):
             self.present_launcher()
-        if self.window.get_visible_dialog() is not None:
+        visible = self.dialog_visible()
+        if visible is not None:
+            if visible is getattr(self, '_shortcuts_dialog', None):
+                self.raise_dialog(visible)
             return
         dialog = shortcuts_dialog()
+        self._shortcuts_dialog = dialog
         self.open_modal(dialog)
         dialog.connect('closed', self.dialog_closed)
-        dialog.present(self.window)
+        self.present_dialog(dialog, title=dialog.get_title() or "Keyboard Shortcuts",
+                            width=640, height=860)
+
+    def show_about(self):
+        if not self.window:
+            return
+        if not self.window.get_visible() and hasattr(self, 'present_launcher'):
+            self.present_launcher()
+        visible = self.dialog_visible()
+        if visible is not None:
+            if visible is getattr(self, '_about_dialog', None):
+                self.raise_dialog(visible)
+            return
+        dialog = Adw.AboutDialog(
+            application_icon='io.github.Gnopilot',
+            application_name='Gnopilot',
+            developer_name='Gnopilot contributors',
+            version=doctor.VERSION,
+            comments='A compact desktop launcher and chat window for AI agents.',
+            copyright='© 2026 Gnopilot contributors',
+            license_type=Gtk.License.GPL_3_0)
+        self._about_dialog = dialog
+        self.open_modal(dialog)
+        dialog.connect('closed', self.dialog_closed)
+        self.present_dialog(dialog, title="About Gnopilot", width=400, height=500)
 
     def save_settings(self, failure='Could not save preferences. Changes apply this session only.'):
         """Write settings.ini. On failure, say so once unless the caller reports it itself."""
@@ -235,6 +633,7 @@ class Desktop:
             return False
 
     def dialog_closed(self, token=None):
+        self._clear_dialog(token)
         self.close_modal(token)
         if not self.modal:
             self.editor.grab_focus()
@@ -259,15 +658,18 @@ class Desktop:
         self.draw_chips(added=True)
         return True
 
-    def offer_action(self, message, label, action, secondary=None):
-        """A notice with one action, and optionally a second that keeps the notice (like Copy link)."""
-        self.notice(message)
+    def offer_action(self, message, label, action, secondary=None, *, show_message=True):
+        """A notice with one action, and optionally a second that keeps the notice (like Copy link).
+        Pass show_message=False when the same sentence is already shown in the thread."""
+        if show_message:
+            self.notice(message)
         if getattr(self, 'notice_timer', None) is not None:
             GLib.source_remove(self.notice_timer)
             self.notice_timer = None
         generation = self.generation
         def run(_):
             self.notice('')
+            self.dismiss_offer()
             if generation == self.generation:
                 action()
         self.dismiss_offer()
@@ -323,7 +725,72 @@ class Desktop:
             not self.busy and not self.buffer.get_char_count() and not self.reveal.get_reveal_child())
         if visible != self.suggestions.get_visible():
             self.suggestions.set_visible(visible)
-            self.resize_thread()
+            self.compact_fit()
+
+    def schedule_compact_fit(self):
+        """Coalesce compact height refits after content or layout changes."""
+        if getattr(self, '_compact_idle', None) is not None:
+            return
+        if getattr(self, 'window', None) is None:
+            return
+
+        def run():
+            self._compact_idle = None
+            self.compact_fit()
+            return False
+
+        self._compact_idle = GLib.idle_add(run)
+
+    def compact_fit(self):
+        """Resize the non-resizable compact window to its content, bounding wrapped chips."""
+        resize = getattr(self, 'resize_thread', None)
+        if resize:
+            try:
+                resize(schedule=False)
+            except TypeError:
+                resize()
+        scroll = getattr(self, 'chips_scroll', None)
+        if getattr(self, 'app_mode', False):
+            if scroll is not None and scroll.get_max_content_height() != -1:
+                scroll.set_max_content_height(-1)
+            return
+        root = getattr(self, 'root', None)
+        window = getattr(self, 'window', None)
+        width = getattr(self, 'launcher_width', 0)
+        if root is None or window is None or not width:
+            return
+        room = getattr(self, 'compact_room', getattr(self, 'room', 0))
+        if not window.get_mapped() or room <= 0:
+            return
+        history = getattr(self, 'history', None)
+        history_parent = history.get_parent() if history is not None else None
+        chrome = 0
+        child = root.get_first_child()
+        reveal = getattr(self, 'reveal', None)
+        while child:
+            if child.get_visible() and child is not history_parent:
+                widget = child
+                if (child is reveal and reveal.get_child() is not None
+                        and reveal.get_reveal_child()):
+                    widget = reveal.get_child()
+                chrome += widget.measure(Gtk.Orientation.VERTICAL, width).natural
+            child = child.get_next_sibling()
+        history_height = 0
+        if history is not None and history.get_visible():
+            thread = getattr(self, 'thread', None)
+            thread_natural = (thread.measure(Gtk.Orientation.VERTICAL, width).natural
+                              if thread is not None else 0)
+            target_history = getattr(self, '_history_target', None)
+            if target_history is None:
+                target_history = history.get_max_content_height()
+            history_height = min(thread_natural, max(0, target_history))
+        target_natural = chrome + history_height
+        minimum = root.measure(Gtk.Orientation.VERTICAL, width).minimum
+        target = max(COMPACT_MIN_HEIGHT, minimum, min(room, target_natural))
+        if abs(window.get_height() - target) > 1 or window.get_default_size()[1] != target:
+            window.set_default_size(width, target)
+            if window.get_size_request()[1] != target:
+                window.set_size_request(width, target)
 
     def draw_suggestions(self):
         while child := self.suggestions.get_first_child():
@@ -332,7 +799,8 @@ class Desktop:
             choices = [('Extract text', 'Extract the text from the attached image.'),
                        ('Explain error', 'Explain the error in this image and suggest a fix.'),
                        ('Describe', 'Describe the attached image.')]
-        elif any(block.get('text', '').startswith(('Selection:', 'Clipboard:')) for _, block in self.items):
+        elif any(is_text_blob(name, block) or block.get('text', '').startswith(('Selection:', 'Clipboard:'))
+                 for name, block in self.items):
             choices = [('Rewrite', 'Rewrite the attached text for clarity.'),
                        ('Explain', 'Explain the attached text in simple terms.'),
                        ('Summarize', 'Summarize the attached text.'),
@@ -351,17 +819,9 @@ class Desktop:
             self.suggestions.append(button)
         self.update_suggestions()
 
-    def attachment_chip(self, name, block):
-        chip = Gtk.Box(css_classes=['chip'])
-        content = Gtk.Box(spacing=6)
-        icon = Gtk.Image(icon_name=chip_icon(name, block), pixel_size=14)
-        content.append(icon)
-        content.append(Gtk.Label(label=name, max_width_chars=22, ellipsize=Pango.EllipsizeMode.END))
-        if block['type'] == 'image':
-            chip.image_warning = Gtk.Label(label='Unsupported', visible=False,
-                css_classes=['warning', 'caption'], tooltip_text='Remove the image or choose an agent that supports images.')
-            content.append(chip.image_warning)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    def preview_popover(self, name, block, draft=True):
+        """Shared preview popover for composer chips and the In draft panel. Body fills on open."""
+        blob = is_text_blob(name, block)
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         preview = Gtk.Popover(child=outer)
         # Focus a button on open so selectable labels don't replace the primary selection.
@@ -371,9 +831,11 @@ class Desktop:
         header.append(heading)
         dismiss = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat', 'circular'],
                              valign=Gtk.Align.CENTER, tooltip_text='Close preview')
+        dismiss.update_property([Gtk.AccessibleProperty.LABEL], ['Close preview'])
         dismiss.connect('clicked', lambda btn: btn.get_ancestor(Gtk.Popover).popdown())
         header.append(dismiss)
         outer.append(header)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         outer.append(Gtk.ScrolledWindow(child=box, propagate_natural_height=True,
             propagate_natural_width=True, max_content_width=410, max_content_height=330,
             hscrollbar_policy=Gtk.PolicyType.NEVER))
@@ -383,41 +845,134 @@ class Desktop:
         preview.connect('show', self.open_modal)
         preview.connect('hide', self.dialog_closed)
         preview.connect('destroy', self.close_modal)
-        if block['type'] == 'image':
-            image_preview(icon, box, block)
-        elif attachment_path(block):
-            def inspect(*_):
-                while child := box.get_last_child():
+        path = attachment_path(block)
+        if block['type'] != 'image' and path is None:
+            copy_text = copyable_text(block)
+            footer.append(CopyButton('Copy text', lambda t=copy_text: t))
+        if path is not None:
+            self.file_actions(footer.append, path)
+        if draft:
+            remove = Gtk.Button(label='Remove')
+            remove.connect('clicked', self.remove_item, (name, block))
+            footer.append(remove)
+
+        def fill(*_):
+            if blob:
+                if box.get_first_child() is not None:
+                    return
+                content = blob_content(block)
+                box.append(preview_text(blob_chip_meta(block), 'caption', 'dim-label'))
+                if not content:
+                    box.append(preview_text('Empty text.', 'caption', 'dim-label'))
+                    return
+                shown = content[:PREVIEW_CHAR_LIMIT]
+                # Hard-wrap long lines before Pango; wrapping one huge line is quadratic.
+                if len(shown) < len(content):
+                    box.append(preview_text(
+                        f'Showing the first {len(shown):,} of {len(content):,} characters. '
+                        'The full text is attached.', 'caption', 'dim-label'))
+                box.append(preview_text(wrap_preview(shown), 'monospace', 'caption', max_chars=52))
+            elif block['type'] == 'image':
+                if box.get_first_child() is not None:
+                    return
+                image_preview(box, block)
+            elif path is not None:
+                while child := box.get_first_child():
                     box.remove(child)
                 file_preview(box, block)
-            preview.connect('show', inspect)
+            elif box.get_first_child() is None:
+                box.append(preview_text(copyable_text(block)))
+
+        preview.connect('show', fill)
+        return preview
+
+    def attachment_chip(self, name, block):
+        blob = is_text_blob(name, block)
+        chip = Gtk.Box(css_classes=['attachment-chip', 'attachment-blob'] if blob
+                       else ['attachment-chip'])
+        card = Gtk.Box(spacing=8, css_classes=['attachment-card'])
+        card.append(attachment_thumb(name, block, 36 if blob else 32))
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, valign=Gtk.Align.CENTER)
+        title = Gtk.Label(label=name, xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                          single_line_mode=True, hexpand=True,
+                          max_width_chars=30 if blob else 20,
+                          css_classes=['attachment-title'])
+        meta = attachment_meta(name, block)
+        if blob:
+            content = blob_content(block)
+            header = Gtk.Box(spacing=8)
+            header.append(title)
+            header.append(Gtk.Label(label=blob_chip_meta(block), xalign=1,
+                                    single_line_mode=True, ellipsize=Pango.EllipsizeMode.END,
+                                    max_width_chars=24, css_classes=['caption', 'dim-label']))
+            text_box.append(header)
+            rows = preview_rows(content, 2, 34)
+            if content:
+                rows += [' '] * (2 - len(rows))
+            for line in rows[:2]:
+                text_box.append(Gtk.Label(label=line or ' ', xalign=0, wrap=False,
+                    single_line_mode=True, ellipsize=Pango.EllipsizeMode.END,
+                    max_width_chars=34, css_classes=['attachment-preview', 'monospace', 'caption']))
         else:
-            box.append(preview_text(block.get('text', '')))
-            text = block.get('text', '')
-            if text.startswith(('Selection:', 'Clipboard:')):
-                text = text.partition(':')[2].removeprefix('\n')
-            footer.append(CopyButton('Copy text', lambda t=text: t))
-        if path := attachment_path(block):
-            self.file_actions(footer.append, path)
-        remove = Gtk.Button(label='Remove')
-        remove.connect('clicked', self.remove_item, (name, block))
-        footer.append(remove)
-        chip.append(Gtk.MenuButton(child=content, popover=preview, has_frame=False,
-                                   tooltip_text='Preview ' + name))
+            text_box.append(title)
+            meta_row = Gtk.Box(spacing=4)
+            meta_row.append(Gtk.Label(label=meta, xalign=0, single_line_mode=True,
+                                      ellipsize=Pango.EllipsizeMode.END, max_width_chars=24,
+                                      css_classes=['caption', 'dim-label']))
+            if block['type'] == 'image':
+                chip.image_warning = Gtk.Label(label='Unsupported', visible=False,
+                    css_classes=['warning', 'caption'],
+                    tooltip_text='Remove the image or choose an agent that supports images.')
+                meta_row.append(chip.image_warning)
+            text_box.append(meta_row)
+        card.append(text_box)
+        preview = self.preview_popover(name, block)
+        open_button = Gtk.MenuButton(child=card, popover=preview, has_frame=False,
+                                     css_classes=['attachment-open'])
+        self.name_preview_control(open_button, name, meta)
+        chip.append(open_button)
         close = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat', 'chip-close'],
-                           focus_on_click=False, tooltip_text='Remove ' + name)
+                           focus_on_click=False, valign=Gtk.Align.CENTER, tooltip_text='Remove ' + name)
+        close.update_property([Gtk.AccessibleProperty.LABEL], ['Remove ' + name])
         close.connect('clicked', self.remove_item, (name, block))
         chip.append(close)
         return chip
 
-    def attachment_row_actions(self, row, name, block, draft):
+    def name_preview_control(self, button, name, description):
+        """Name and describe the focusable control inside a MenuButton, not just the wrapper."""
+        focus = button.get_first_child()
+        if isinstance(focus, Gtk.ToggleButton):
+            focus.set_tooltip_text('Preview ' + name)
+            focus.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
+                                  ['Preview ' + name, description])
+        button.set_tooltip_text('Preview ' + name)
+        button.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
+                               ['Preview ' + name, description])
+        return button
+
+    def attachment_row(self, name, block, draft):
+        """Panel row with thumb, one-line-per-field text and preview/remove/file actions."""
+        row = Adw.ActionRow(title=name, use_markup=False)
+        row.set_tooltip_text(name)
+        content = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        content.append(attachment_thumb(name, block, 36))
+        content.append(attachment_row_body(name, block))
+        preview = Gtk.MenuButton(popover=self.preview_popover(name, block, draft=draft),
+                                 has_frame=False, css_classes=['flat'], valign=Gtk.Align.CENTER)
+        preview.set_child(Gtk.Image(icon_name='view-reveal-symbolic', pixel_size=16))
+        self.name_preview_control(preview, name,
+                                  attachment_summary(name, block).replace('\n', ' · '))
+        content.append(preview)
         if draft:
-            button = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat'],
+            remove = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat'],
                                 valign=Gtk.Align.CENTER, tooltip_text='Remove ' + name)
-            button.connect('clicked', self.remove_item, (name, block))
-            row.add_suffix(button)
+            remove.update_property([Gtk.AccessibleProperty.LABEL], ['Remove ' + name])
+            remove.connect('clicked', self.remove_item, (name, block))
+            content.append(remove)
         elif path := attachment_path(block):
-            self.file_actions(row.add_suffix, path)
+            self.file_actions(content.append, path)
+        row.set_child(content)
+        return row
 
     def file_actions(self, append, path):
         if export_file(str(path)) == path:
@@ -467,8 +1022,11 @@ class Desktop:
                 self.chips.append(self.attachment_chip(*item))
         self.refresh_attachment_support()
         self.chips.set_visible(bool(self.items))
+        if getattr(self, 'chips_scroll', None) is not None:
+            self.chips_scroll.set_visible(bool(self.items))
         self.draw_suggestions()
         self.draw_context()
+        self.compact_fit()
 
     def remove_item(self, _, item):
         if item not in self.items:
@@ -484,8 +1042,11 @@ class Desktop:
                 self.close_modal(popover)
             self.chips.remove(chip)
         self.chips.set_visible(bool(self.items))
+        if getattr(self, 'chips_scroll', None) is not None:
+            self.chips_scroll.set_visible(bool(self.items))
         self.draw_suggestions()
         self.draw_context()
+        self.compact_fit()
         self.editor.grab_focus()
 
     def add_file(self, file):
@@ -534,6 +1095,57 @@ class Desktop:
         if image and not text:
             editor.stop_emission_by_name('paste-clipboard')
             self.read_image(clip)
+        elif text:
+            # Read text ourselves so long pastes can become attachment blobs instead of filling
+            # the editor. Short text is inserted at the cursor below.
+            editor.stop_emission_by_name('paste-clipboard')
+            self.read_paste(clip, editor)
+
+    def read_paste(self, clip, editor):
+        generation = self.generation
+
+        def read(source, result):
+            if generation != self.generation:
+                return
+            try:
+                text = source.read_text_finish(result)
+            except GLib.Error:
+                text = None
+            if not text:
+                if clipboard_formats(source)[1]:
+                    self.read_image(source)
+                else:
+                    self.notice('Clipboard has no text or image.')
+                return
+            self.insert_paste(text, editor)
+
+        clip.read_text_async(None, read)
+
+    def insert_paste(self, text, editor=None):
+        """Collapse long pasted text into a blob attachment; insert short text at the cursor."""
+        if not text:
+            return
+        editor = editor if editor is not None else getattr(self, 'editor', None)
+        if long_text(text):
+            block = TextBlock({'type': 'text', 'text': text}, text)
+            if self.attach(pasted_name(text), block):
+                self.catch_context('caught')
+                if editor is not None:
+                    buffer = editor.get_buffer()
+                    if buffer.get_has_selection():
+                        # Collapse a stale draft selection; the blob stays separate from the draft.
+                        buffer.place_cursor(buffer.get_iter_at_mark(buffer.get_insert()))
+            return
+        if editor is None:
+            return
+        buffer = editor.get_buffer()
+        # One undo step restores both the replaced selection and the pasted text.
+        buffer.begin_user_action()
+        try:
+            buffer.delete_selection(True, True)
+            buffer.insert_at_cursor(text)
+        finally:
+            buffer.end_user_action()
 
     def read_image(self, clip):
         generation = self.generation
@@ -621,8 +1233,13 @@ class Desktop:
                                   'Save and attach file…', lambda: self.save_selection(text))
             else:
                 name = 'Clipboard' if clipboard else 'Selection'
-                block = {'type': 'text', 'text': name + ':\n' + text}
-                if self.attach(f'{name} · {len(text)}', block):
+                if long_text(text):
+                    block = TextBlock({'type': 'text', 'text': name + ':\n' + text}, text, name)
+                    attach_name = pasted_name(text, 'Clipboard text' if clipboard else 'Selected text')
+                else:
+                    block = {'type': 'text', 'text': name + ':\n' + text}
+                    attach_name = f'{name} · {len(text)}'
+                if self.attach(attach_name, block):
                     self.catch_context('caught')
         clip.read_text_async(None, read)
 
@@ -855,7 +1472,7 @@ class Desktop:
 
     def set_pinned(self, active):
         self.pinned = active
-        self.pin_icon.set_tooltip_text('Unpin (Ctrl+P)' if active else 'Pin window (Ctrl+P)')
+        self.pin_icon.set_tooltip_text(action_tip('Unpin' if active else 'Pin Window', 'pin'))
         self.editor.grab_focus()
         self.bridge('Pin', GLib.Variant('(b)', (self.pinned,)), lambda: None)
 
@@ -879,7 +1496,7 @@ class Desktop:
 
     def paste_button(self, text):
         button = Gtk.Button(label='Paste…', visible=False, css_classes=['flat'], focus_on_click=False,
-                            tooltip_text='Review and paste into the previous window')
+                            tooltip_text='Review and Paste into the Previous Window')
         self.latest_paste = button
         button.connect('clicked', lambda _: self.replace(text))
         bus = self.get_dbus_connection()

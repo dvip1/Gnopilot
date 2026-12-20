@@ -16,7 +16,7 @@ from gi.repository import Gdk  # noqa: E402
 
 from gnopilot import actions, api_agent, credentials, theme  # noqa: E402
 from gnopilot.settings import Provider, Settings, secure_url, Voice  # noqa: E402
-from gnopilot.shortcuts import GROUPS, LOCAL, local_action, shortcuts_dialog  # noqa: E402
+from gnopilot.shortcuts import DISPLAY, GROUPS, LOCAL, local_action, shortcuts_dialog  # noqa: E402
 
 LEGACY = """[settings]
 notify=false
@@ -115,12 +115,20 @@ class ThemeTests(unittest.TestCase):
         self.assertIn("--window-bg-color: #f5f8f4", light)
         self.assertIn("--window-bg-color: #191f1b", dark)
         self.assertIn("--accent-bg-color", dark)
+        for name in ("window-fg", "view-fg", "headerbar-fg", "headerbar-border", "headerbar-backdrop",
+                     "headerbar-shade", "headerbar-darker-shade", "sidebar-fg", "sidebar-backdrop",
+                     "sidebar-border", "sidebar-shade", "secondary-sidebar-fg",
+                     "secondary-sidebar-backdrop", "secondary-sidebar-border",
+                     "secondary-sidebar-shade", "card-fg", "card-shade", "dialog-fg", "popover-fg",
+                     "popover-shade", "thumbnail-bg", "thumbnail-fg", "shade"):
+            self.assertIn(f"--{name}-color:", light, name)
+            self.assertIn(f"--{name}-color:", dark, name)
 
 
 class ShortcutsTests(unittest.TestCase):
     def test_window_lists_every_local_shortcut(self):
-        listed = {name for _, items in GROUPS for name, _ in items} - {"quick"}
-        self.assertEqual(listed, set(LOCAL))
+        listed = {entry[0] for _, items in GROUPS for entry in items} - {"quick"}
+        self.assertEqual(listed, set(LOCAL) | set(DISPLAY))
         self.assertEqual(local_action(Gdk.KEY_question, Gdk.ModifierType.CONTROL_MASK), "shortcuts")
         self.assertEqual(local_action(Gdk.KEY_question,
                                       Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK), "shortcuts")

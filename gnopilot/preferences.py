@@ -5,6 +5,7 @@ Keyboard shortcuts have their own window (shortcuts.py); API keys go to the keyr
 """
 import re
 import subprocess
+import weakref
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 from pydantic import ValidationError
@@ -74,8 +75,7 @@ class Preferences(Adw.Dialog):
                 ("providers", "API Providers", "network-server-symbolic", self.providers),
                 ("replies", "Replies", "chat-message-new-symbolic", self.replies),
                 ("voice", "Voice", "audio-input-microphone-symbolic", self.voice),
-                ("privacy", "Capture & Privacy", "security-medium-symbolic", self.privacy),
-                ("about", "About", "help-about-symbolic", self.about)):
+                ("privacy", "Capture & Privacy", "security-medium-symbolic", self.privacy)):
             page = Adw.PreferencesPage(title=title, icon_name=icon)
             build(page)
             self.stack.add_titled_with_icon(page, name, title, icon)
@@ -104,18 +104,27 @@ class Preferences(Adw.Dialog):
         self.set_child(split)
 
         self._closed = False
+        self_ref = weakref.ref(self)
+        manager, css = self.manager, self.css
 
         def closed(_):
-            self._closed = True
-            self.manager.disconnect(dark_handler)
-            self.manager.disconnect(accent_handler)
-            for preview in self.previews:
+            # Avoid a strong self-reference cycle through our own closed signal.
+            pref = self_ref()
+            if pref is None:
+                return
+            pref._closed = True
+            manager.disconnect(dark_handler)
+            manager.disconnect(accent_handler)
+            for preview in pref.previews:
                 preview.set_draw_func(None)
-            self.previews.clear()
-            Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(), self.css)
-            app.dialog_closed(self)
-            if self.after_close:
-                self.after_close()
+            pref.previews.clear()
+            Gtk.StyleContext.remove_provider_for_display(Gdk.Display.get_default(), css)
+            app.dialog_closed(pref)
+            if pref.after_close:
+                # Defer links until the closed signal returns and the compact host has been
+                # destroyed (so switching to app mode / opening another dialog can resize).
+                action, pref.after_close = pref.after_close, None
+                GLib.timeout_add(50, lambda: (action(), False)[-1])
         app.open_modal(self)
         self.connect("closed", closed)
 
@@ -246,14 +255,37 @@ class Preferences(Adw.Dialog):
     def general(self, page):
         group = Adw.PreferencesGroup(title="Behaviour")
         page.add(group)
-        self.switch(group, "general", "notify", "Notify when hidden",
+        self.switch(group, "general", "notify", "Notify When Hidden",
                     "Show a notification when a reply finishes while Gnopilot is hidden")
-        self.switch(group, "general", "dismiss", "Hide on focus loss",
+        self.switch(group, "general", "dismiss", "Hide on Focus Loss",
                     "Hide the compact launcher unless it is pinned")
         agents = Adw.PreferencesGroup(title="Agent")
         page.add(agents)
         self.link(agents, "Agents and models", "Choose an agent, sign in and pick a default model",
                   lambda: self.close_then(self.app.show_setup))
+
+        shortcuts = Adw.PreferencesGroup(title="Shortcuts")
+        page.add(shortcuts)
+        self.link(shortcuts, "Keyboard shortcuts", "Ctrl+?",
+                  lambda: self.close_then(self.app.show_shortcuts))
+
+        def keyboard():
+            from .onboarding import spawn_reaped
+            try:
+                spawn_reaped(["gnome-control-center", "keyboard"])
+            except OSError:
+                self.toast("Could not open GNOME Keyboard settings.")
+        self.link(shortcuts, "Global shortcuts", "GNOME Settings → Keyboard → Custom Shortcuts", keyboard)
+
+        checks = doctor.report().get("checks", [])
+        health = Adw.PreferencesGroup(title="Diagnostics")
+        page.add(health)
+        if not checks:
+            health.add(Adw.ActionRow(title="No problems found",
+                                     subtitle="Desktop libraries and portals are in place"))
+        for code in checks:
+            health.add(Adw.ActionRow(title=code.replace("_", " ").capitalize(), use_markup=False,
+                                     subtitle=doctor.FIXES.get(code, "Check your installation.")))
 
     def appearance(self, page):
         def halves(*modes):
@@ -333,8 +365,8 @@ class Preferences(Adw.Dialog):
         sides = Adw.PreferencesGroup(title="Side panels")
         page.add(sides)
 
-        self.combo(sides, "layout", "context_panel", "“In this chat” panel",
-                   {None: "Show when the chat has attachments", True: "Always show", False: "Hide"},
+        self.combo(sides, "layout", "context_panel", "Workspace sidebar",
+                   {None: "With attachments", True: "Always show", False: "Hide"},
                    then=lambda: hasattr(self.app, "apply_context_panel") and self.app.apply_context_panel())
 
         window = Adw.PreferencesGroup(title="Window")
@@ -443,9 +475,11 @@ class Preferences(Adw.Dialog):
             entry.connect("apply", lambda e, f=field, p=parse: save(e, f, p(e.get_text())))
             row.add_row(entry)
         self.key_rows(row.add_row, credentials.provider_id(ident), provider.name)
-        remove = Adw.ButtonRow(title="Remove provider", css_classes=["destructive-action"])
-        remove.connect("activated", lambda *_: self.remove_provider(ident))
-        row.add_row(remove)
+        remove = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER,
+                            css_classes=["destructive-action"], tooltip_text="Remove Provider")
+        remove.update_property([Gtk.AccessibleProperty.LABEL], [f"Remove {provider.name}"])
+        remove.connect("clicked", lambda *_: self.remove_provider(ident))
+        row.add_suffix(remove)
 
     def provider_form(self, group):
         kinds = list(PROVIDER_KINDS)
@@ -494,9 +528,10 @@ class Preferences(Adw.Dialog):
             else:
                 self.toast(f"{provider.name} added. Add its API key before chatting.")
                 self.fill_providers()
-        button = Adw.ButtonRow(title="Add provider", css_classes=["suggested-action"])
-        button.connect("activated", add)
-        group.add(button)
+        button = Gtk.Button(label="Add Provider", valign=Gtk.Align.CENTER,
+                            css_classes=["suggested-action"])
+        button.connect("clicked", add)
+        group.set_header_suffix(button)
 
     def provider_ident(self, name):
         base = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:30] or "provider"
@@ -558,11 +593,11 @@ class Preferences(Adw.Dialog):
                 host.probe()
             refresh()
 
-        self.switch(visuals, "replies", "visuals", "Request visual replies",
+        self.switch(visuals, "replies", "visuals", "Request Visual Replies",
                     "Ask for native tables, bar charts and steps", changed)
-        interactive = self.switch(visuals, "replies", "interactive", "Allow interactive illustrations",
+        interactive = self.switch(visuals, "replies", "interactive", "Allow Interactive Illustrations",
                                   then=changed)
-        self.switch(visuals, "replies", "display_bridge", "Local visuals bridge",
+        self.switch(visuals, "replies", "display_bridge", "Local Visuals Bridge",
                     "Experimental: lets supported agents draw visuals through a local server")
         refresh()
         self.connect("closed", lambda *_: checking and GLib.source_remove(checking))
@@ -667,7 +702,7 @@ class Preferences(Adw.Dialog):
         settings_row = Adw.ActionRow(title="Settings", subtitle=str(self.app.preferences_path),
                                      use_markup=False, subtitle_selectable=True)
         open_folder = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
-                                 tooltip_text="Open folder", css_classes=["flat"])
+                                 tooltip_text="Open Folder", css_classes=["flat"])
         open_folder.connect("clicked", lambda *_: Gtk.FileLauncher.new(
             Gio.File.new_for_path(str(self.app.preferences_path))).open_containing_folder(self.app.window, None, None))
         settings_row.add_suffix(open_folder)
@@ -677,28 +712,6 @@ class Preferences(Adw.Dialog):
                                           "index of chat titles and Spaces, not messages."))
         stored.add(Adw.ActionRow(title="API keys", use_markup=False,
                                  subtitle="In GNOME Keyring only, never in settings or logs"))
-
-    def about(self, page):
-        about = Adw.PreferencesGroup(title="Gnopilot")
-        page.add(about)
-        about.add(Adw.ActionRow(title="Version", subtitle=doctor.VERSION, use_markup=False))
-        self.link(about, "Keyboard shortcuts", "Ctrl+?", lambda: self.close_then(self.app.show_shortcuts))
-
-        def keyboard():
-            from .onboarding import spawn_reaped
-            try:
-                spawn_reaped(["gnome-control-center", "keyboard"])
-            except OSError:
-                self.toast("Could not open GNOME Keyboard settings.")
-        self.link(about, "Global shortcuts", "GNOME Settings → Keyboard → Custom Shortcuts", keyboard)
-        checks = doctor.report().get("checks", [])
-        health = Adw.PreferencesGroup(title="Diagnostics")
-        page.add(health)
-        if not checks:
-            health.add(Adw.ActionRow(title="No problems found", subtitle="Desktop libraries and portals are in place"))
-        for code in checks:
-            health.add(Adw.ActionRow(title=code.replace("_", " ").capitalize(), use_markup=False,
-                                     subtitle=doctor.FIXES.get(code, "Check your installation.")))
 
 
 def buffer_text(view):

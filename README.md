@@ -39,22 +39,22 @@ Codex and Claude Code use their native protocols with the installed CLI (verifie
 | From any app | With the launcher focused | Action |
 | --- | --- | --- |
 | Copilot | Copilot | Show or hide Gnopilot |
-| Ctrl+Copilot | Alt+S | Attach the selected text |
-| Alt+Copilot | Alt+A | Open the screenshot chooser and attach a capture |
+| Ctrl+Copilot | Shift+Ctrl+S | Attach the selected text |
+| Alt+Copilot | Shift+Ctrl+A | Open the screenshot chooser and attach a capture |
 
-Hold the modifier, then tap the physical Copilot key. The two capture actions preserve your draft. Nothing is sent until you press Enter. Some apps don't expose a primary selection on Wayland. In those apps, copy the text, tap Copilot and press Alt+V.
+Hold the modifier, then tap the physical Copilot key. The two capture actions preserve your draft. Nothing is sent until you press Enter. Some apps don't expose a primary selection on Wayland. In those apps, copy the text, tap Copilot and press Shift+Ctrl+V.
 
 The installer adds the two capture shortcuts when the toggle uses the Shift+Super+F23 or Shift+Super+XF86TouchpadOff mapping. It skips combinations already assigned to other GNOME custom shortcuts. If your keyboard sends a different combination, edit the Gnopilot bindings in **Settings → Keyboard → Custom Shortcuts**. The capture commands are `launcher.py --selection` and `launcher.py --screen` using the same Python and script paths as the toggle.
 
 ## Everyday use
 
-**Fullscreen** works from either the launcher or the app window. Press **F11** to enter fullscreen. Switch chats with **Ctrl+H** or start a new one with **Ctrl+N** without changing the window mode. Press **F11** again to return to the window, or **Ctrl+E** to collapse to the launcher.
+**Fullscreen** works from either the launcher or the app window. Press **F11** to enter fullscreen. Switch chats with **Ctrl+F** or start a new one with **Ctrl+N** without changing the window mode. Press **F11** again to return to the window, or **Ctrl+E** to collapse to the launcher.
 
 **Top bar** shows Pip when the GNOME extension is enabled. Click Pip to bring Hermes forward. To attach files, hold them over Pip briefly, then move into the Hermes window and release. Keep holding until you reach the window. Releasing on the top bar cancels the drag. You can also open files with `./launcher.py "/path/to/file"`. Files join your draft and wait for you to press Enter.
 
-When a reply mentions an existing local document or media file, click **Open** below the reply to use its default desktop app. The folder icon opens its containing directory. Paths with spaces work inside backticks or Markdown links. Files open only when clicked.
+When a reply mentions an existing local file, click its link below the reply. In the app window, text and code files open in the **Files** tab at the mentioned line; documents and media open in their default desktop app. The folder icon opens the containing directory. Paths with spaces work inside backticks or Markdown links. Files open only when clicked.
 
-The launcher is one composer card: type on the top line and press Enter. The quiet row underneath attaches files (Ctrl+O), clipboard text (Alt+V) or a screenshot (Alt+A) and opens recent chats (Ctrl+H); hover an icon to see its shortcuts, including global ones. Click the microphone to dictate, or hold Ctrl+Space. Click the pin beside Send or press Ctrl+P to keep Hermes open while you work elsewhere.
+The launcher is one composer card: type on the top line and press Enter. The quiet row underneath opens an attach menu with files (Ctrl+O), clipboard text (Shift+Ctrl+V), the selection (Shift+Ctrl+S) or a screenshot (Shift+Ctrl+A), and searches recent chats (Ctrl+F); hover an icon to see its shortcuts, including global ones. Click the microphone to dictate, or hold Ctrl+Space. Click Open in a Window (Ctrl+E) or Pin Window (Shift+Ctrl+P) beside Send to expand the app window or keep the launcher open while you work elsewhere.
 
 **Agent, model and thinking.** The pill beside the microphone shows the current model and thinking level, such as `<model> · High`. Click it to open a centered agent and model dialog, where you can switch agent (Hermes, Antigravity, Codex, Claude Code or local actions), model, thinking level and mode. A change applies to the open chat at once and is remembered for new chats. The launcher remembers the choices each agent advertised in `$XDG_STATE_HOME/gnopilot/agent-catalog.json` (names only, readable only by you), so they show immediately after a restart. Before an agent's first chat, **Load models** asks the agent for its catalog, using an empty temporary session when required. Opening the launcher never creates a conversation. **Account & setup…** at the bottom of the menu handles sign-in, the working folder and dependencies. When an agent prints a sign-in link, choose **Open sign-in link** or **Copy link** to paste it into the browser profile you use for that account. The optional Shell extension keeps the compact launcher centered on the focused monitor and keeps pinned windows above other apps.
 
@@ -74,13 +74,20 @@ Pip is the small winged character beside the prompt. Pip stays still while you d
 
 Click Pip or type `/` to see the available actions. Type a few letters in order, such as `sshot` for screenshot. Actions you use often or recently move up the list. Ranking remembers only the last 40 action names until you quit. Use Up and Down to select a result. The footer shows what Enter will do.
 
-Click the recent chats icon in the composer or press Ctrl+H to search and resume a conversation. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
+Click the recent chats icon in the composer or press Ctrl+F to search and resume a conversation. Escape brings back the draft, cursor and selection even when there are no results. Attachments stay with your draft when you resume a conversation. Choosing New conversation clears the draft.
 
-Click an attachment to preview it and use × to remove it. Text selections and images offer suggestions when the input is empty. A suggestion fills the editor for review. Press Enter to send.
+Attachment cards show image thumbnails, the name and type or size, and wrap above the composer; many attachments scroll inside their own area so the editor and toolbar stay visible. Long pasted or copied text (over 12 lines or 1,200 characters) becomes a compact read-only blob card such as `Pasted text · 1,000 lines` instead of filling the editor. The card shows the first two lines and character/size counts; click it to review up to the first 6,000 characters in a hard-wrapped preview and use **Copy text** to copy the full text. The full text is attached when you send. Text selections and images offer suggestions when the input is empty. A suggestion fills the editor for review. Press Enter to send.
 
 While Hermes works, the send button becomes a red stop button. Consecutive completed tools fold into an expandable group. Active and failed actions stay visible. Expand a tool to read its output. Scroll up to pause automatic scrolling and use the down arrow to jump to the latest reply.
 
-**App window.** Click the expand button beside the pin, or press **Ctrl+E**, to turn the launcher into a normal, resizable window. The same chat, draft and attachments move with it. Recent chats sit in a sidebar, and the **In this chat** panel lists your draft and sent attachments plus files Hermes mentioned, each with **Open**. In the app window, Copilot brings Hermes to the front, or minimizes it if it's already in front. Escape never hides it and clicking elsewhere doesn't dismiss it. Press Ctrl+E or the collapse button to return to the launcher. Closing the window does the same and hides Hermes. A running reply carries on, and the next Copilot press opens the launcher on that chat. The window remembers its size and whether the panel was open. Narrow or tiled windows fold the sidebars over the conversation. With the extension, the window is centered once when it opens and then left where you put it. Run `./setup --extension` and sign in again to get that.
+**App window.** Choose **Open in a Window** from the overflow menu beside Send, or press **Ctrl+E**, to turn the launcher into a normal, resizable window. The same chat, draft and attachments move with it. Recent chats sit in a sidebar. On the right, the **workspace sidebar** follows the project the agent is working in and has four tabs along the bottom: **Context**, **Files**, **Changes** and **Subagents**.
+
+- **Context** shows the Space and its loaded context, your draft attachments (each with a remove button), and sent attachments and files mentioned in replies (with **Open** and an **Open folder** button when they point at a local file). When the agent works in a project, a **Working folder** card appears: its folder button opens that folder in your file manager. A project Space's **Linked repository** row opens the Files tab.
+- **Files** lists the project's files. Type in **Search files** to narrow the list and press Enter to open the first match, or choose a file to read it with line numbers and syntax highlighting. While reading a file the header offers **Open externally** (an installed editor, the default app or the containing folder) and **Browse files** (Ctrl+P) to return to the list; Escape there moves focus back to the chat without closing the file. In the list, **Refresh** reloads the folder, Escape clears the search first, and **Back** (or Escape again) returns to the file you had open.
+- **Changes** lists staged, unstaged and untracked files from Git with their status. Choose a file to read its diff with old and new line numbers; **Open working file** jumps from an unstaged change to the changed line in the code viewer, and Escape or **Back** returns to the list.
+- **Subagents** lists the child tasks the agent delegates in this chat, running first, with their model and status. Open one to read its task, result and related files, each with the line number when the agent reported one.
+
+In the app window, Copilot brings Hermes to the front, or minimizes it if it's already in front. Escape steps back inside the sidebar as described above — clearing the file search, returning from a diff or subagent detail to its list, or from the file list to the file you had open — and otherwise moves focus to the chat without closing the file; it never hides the window, and clicking elsewhere doesn't dismiss it. Press Ctrl+E or the collapse button to return to the launcher. Closing the window does the same and hides Hermes. A running reply carries on, and the next Copilot press opens the launcher on that chat. The window remembers its size and whether the sidebar was open. Narrow or tiled windows fold the sidebars over the conversation. With the extension, the window is centered once when it opens and then left where you put it. Run `./setup --extension` and sign in again to get that.
 
 Use **Copy code** for a single fenced block or **Copy** for the full answer. With the extension, **Paste…** offers a preview and destination confirmation. **Edit prompt** restores the latest prompt and attachments. **Retry** sends them again as a new turn and asks for confirmation if the previous turn used tools. Neither action overwrites a different draft.
 
@@ -91,14 +98,14 @@ The launcher follows GNOME's animation setting. You can also turn off **Animatio
 | Copilot, Escape | Toggle or dismiss. Escape closes open results first. Clicking another window hides an unpinned launcher by default. |
 | Enter, Shift+Enter | Send, insert a newline |
 | Ctrl+. | Request cancellation |
-| Ctrl+N, Ctrl+H | Start a new chat, search and resume recent Hermes ACP conversations by title or preview |
-| Ctrl+O, drag and drop | Attach files. Drop a folder to include its path. Click a chip to preview it. Use × to remove it. |
-| Alt+V, `/clipboard` | Attach copied text |
-| Alt+W, `/window` | Attach the previous app and window title with the extension |
+| Ctrl+N, Ctrl+F | Start a new chat, search and resume recent Hermes ACP conversations by title or preview |
+| Ctrl+O, drag and drop, Shift+Ctrl+V, Shift+Ctrl+S, Shift+Ctrl+A | Attach files, copied text, the selection or a screenshot. Drop a folder to include its path. Click a chip to preview it. Use × to remove it. The attach menu groups all four actions. Long pasted or attached text becomes a blob card. |
+| Shift+Ctrl+W, `/window` | Attach the previous app and window title with the extension |
 | Hold Ctrl+Space | Dictate into the draft. Watch the microphone level as you speak. Release to transcribe or press Escape to discard. Review before sending. |
 | F11 | Enter or leave fullscreen |
 | Ctrl+E | Open the app window, or collapse it back to the launcher |
-| Ctrl+P | Keep the launcher visible on focus loss. The extension also keeps it above other windows. |
+| Ctrl+P | In the app window, open the workspace **Files** tab and focus its search |
+| Shift+Ctrl+P | Keep the launcher visible on focus loss. The extension also keeps it above other windows. |
 | Ctrl+, | Preferences: appearance and app themes, layout, agents, API providers, replies, voice, capture and privacy |
 | Ctrl+? | Keyboard shortcuts |
 | Ctrl+Q | Quit the launcher and close the session |
@@ -119,7 +126,7 @@ Settings are in `~/.config/gnopilot/settings.ini`, readable only by you. Earlier
 
 ## Context and permissions
 
-- Attachments are sent with the prompt. Review the chips first. Up to eight items are allowed. Text files use ACP resource links. PDFs and files over 512 KiB are passed as paths for Hermes tools. PNG, JPEG, GIF and WebP images up to 4 MiB use ACP image input. Image interpretation depends on the configured model. The launcher does not change DeepSeek or route images to a second provider. GNOME may retain screenshots in Pictures.
+- Attachments are sent with the prompt. Review the cards first. Up to eight items are allowed. Pasted, copied or selected text over 12 lines or 1,200 characters is sent as a text attachment named `Pasted text · N lines` (or `Clipboard text` / `Selected text`); the preview is read-only and does not replace the draft. Text files use ACP resource links. PDFs and files over 512 KiB are passed as paths for Hermes tools. PNG, JPEG, GIF and WebP images up to 4 MiB use ACP image input. Image interpretation depends on the configured model. The launcher does not change DeepSeek or route images to a second provider. GNOME may retain screenshots in Pictures.
 - The extension sees window focus and checks the target and clipboard before simulating Ctrl+V. Check the destination and selection before confirming. A paste may insert at the caret if a selection was lost. It replaces the clipboard, sends no Enter and declines common terminal and password-manager windows. Use `/copy` for manual paste.
 - Hidden requests continue. Notifications contain a status only. Hermes may time out a pending permission prompt. Only actions that Hermes submits for approval show a prompt. It appears as a highlighted card above the input with the tool name and details. Choose **Allow once** or **Deny**. Stopping cannot undo completed work.
 - Search lists up to 500 recent ACP sessions, with 40 matching results shown at once. Restoring one reuses the saved working directory and session context. The launcher has no separate conversation database.

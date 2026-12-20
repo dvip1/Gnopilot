@@ -8,10 +8,13 @@ Run headless checks from the repository root:
 Pass --gui on an isolated display with a private session bus (see docs/plans/plan.md) for the GTK scenario.
 Everything uses the fake agent from tests/test_launcher.py and synthetic text; no clipboard contents are read.
 """
+import gc
 import re
 import sys
+import tempfile
 import threading
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -19,9 +22,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from tests import test_launcher as tests  # noqa: E402  (fake agent command and GTK setup)
-from gnopilot.launcher import CSS, PHASES, PHASE_TEXT, Launcher, Hermes, Adw, GLib, Gtk, Gdk  # noqa: E402
+from gnopilot.launcher import CSS, PHASES, PHASE_TEXT, Launcher, Hermes, Adw, GLib, Gtk, Gdk, Gio  # noqa: E402
 from gnopilot import companion, desktop, launcher as launcher_mod, shortcuts  # noqa: E402
-from gnopilot.shortcuts import LOCAL, KEYS, action_tip, binding_label  # noqa: E402
+from gnopilot.shortcuts import LOCAL, KEYS, action_tip, binding_label, local_action  # noqa: E402
+
+
+def iter_children(widget):
+    child = widget.get_first_child()
+    while child:
+        yield child
+        child = child.get_next_sibling()
 
 
 def rules(css):
@@ -40,9 +50,9 @@ class Headless(unittest.TestCase):
                         self.assertTrue(selector.strip().startswith(".motion"), selectors)
 
     def test_tooltips_name_working_shortcuts(self):
-        self.assertEqual(action_tip("Capture screen", "screen"), "Capture screen (Alt+A)")
+        self.assertEqual(action_tip("Capture screen", "screen"), "Capture screen (Shift+Ctrl+A)")
         self.assertEqual(action_tip("Attach selected text", "selection", {"selection": "Ctrl+Copilot"}),
-                         "Attach selected text (Alt+S · Ctrl+Copilot from any app)")
+                         "Attach selected text (Shift+Ctrl+S · Ctrl+Copilot from any app)")
         self.assertEqual(action_tip("Agent", "nothing"), "Agent")
         # No start-view prose names one agent while another is active.
         self.assertFalse(hasattr(shortcuts, "empty_hint"))
@@ -55,12 +65,39 @@ class Headless(unittest.TestCase):
             self.assertNotIn(mod_key, KEYS)
         self.assertNotIn("Alt+D", [keys for keys, _ in LOCAL.values()])
 
+    def test_pin_and_browse_shortcuts_are_distinct(self):
+        # Pin moved off GNOME's Print binding; Ctrl+P browses workspace files in the app window.
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        shift_ctrl = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        self.assertEqual(LOCAL["pin"][0], "Shift+Ctrl+P")
+        self.assertEqual(LOCAL["browse"][0], "Ctrl+P")
+        self.assertEqual(local_action(Gdk.KEY_p, ctrl), "browse")
+        self.assertEqual(local_action(Gdk.KEY_p, shift_ctrl), "pin")
+        self.assertEqual(action_tip("Pin window", "pin"), "Pin window (Shift+Ctrl+P)")
+        self.assertEqual(action_tip("Browse files", "browse"), "Browse files (Ctrl+P)")
+        # The shortcuts window names every group action once with a distinct accelerator.
+        seen = {}
+        for _, items in shortcuts.GROUPS:
+            for entry in items:
+                name = entry[0]
+                label = entry[1]
+                key = ("slash" if name == "quick" else
+                       shortcuts.DISPLAY[name] if name in shortcuts.DISPLAY else LOCAL[name][1])
+                accel = Gtk.accelerator_parse(key)[1:]
+                self.assertNotIn(accel, seen, f"{label} duplicates {seen.get(accel)}")
+                seen[accel] = label
+        browse_accel = Gtk.accelerator_parse("<Ctrl>p")[1:]
+        self.assertEqual(seen.get(browse_accel), "Browse files")
+        self.assertIn("Pin window", seen.values())
+
     def test_phases_are_static(self):
         # Status text is derived from events, never chosen at random.
         self.assertFalse(hasattr(launcher_mod, "WORKING"))
         self.assertEqual(PHASE_TEXT["Restoring conversation…"], "restoring")
         for phase in ("connecting", "waiting", "thinking", "writing", "tool", "approval", "stopping"):
             self.assertIn(phase, PHASES)
+        self.assertEqual(PHASES["tool"][0].format("Run shell command"), "Run shell command…")
+        self.assertNotIn("Running", PHASES["tool"][0])
 
     def test_navigation_guard_reasons(self):
         app = Mock(busy=False, recording=False, capture=None, screenshot_pending=False,
@@ -74,6 +111,44 @@ class Headless(unittest.TestCase):
             self.assertTrue(Launcher.navigation_blocked(app, "starting a new chat"))
             self.assertIn(reason, app.notice.call_args.args[0])
             setattr(app, field, None if field == "capture" else False)
+
+    def test_paste_thresholds_collapse_to_blob(self):
+        from gnopilot.desktop import (TextBlock, attachment_meta, attachment_summary,
+                                      blob_content, long_text)
+        self.assertFalse(long_text('\n'.join('x' for _ in range(12))))
+        self.assertTrue(long_text('\n'.join('x' for _ in range(13))))
+        self.assertFalse(long_text('a' * 1200))
+        self.assertTrue(long_text('a' * 1201))
+        app = desktop.Desktop()
+        app.items, app.paths = [], ()
+        app.generation = 0
+        app.notice = app.draw_chips = app.catch_context = Mock()
+        app.window = Mock()
+        clip = app.window.get_display.return_value.get_clipboard.return_value
+        formats = clip.get_formats.return_value
+        formats.get_mime_types.return_value = ['text/plain;charset=utf-8']
+        editor = Mock()
+        text = '\n'.join(f'line {i}' for i in range(1000))
+        clip.read_text_finish.return_value = text
+        app.paste_clipboard(editor)
+        editor.stop_emission_by_name.assert_called_once_with('paste-clipboard')
+        clip.read_text_async.call_args.args[-1](clip, Mock())
+        name, block = app.items[0]
+        self.assertEqual(name, 'Pasted text · 1,000 lines')
+        self.assertIsInstance(block, TextBlock)
+        self.assertEqual(block['text'], text)
+        self.assertEqual(blob_content(block), text)
+        editor.get_buffer.return_value.insert_at_cursor.assert_not_called()
+        self.assertIn('1,000 lines', attachment_meta(name, block))
+        self.assertIn('line 0', attachment_summary(name, block))
+        # Short paste still goes into the editor at the cursor.
+        clip.read_text_finish.return_value = 'short'
+        app.paste_clipboard(editor)
+        clip.read_text_async.call_args.args[-1](clip, Mock())
+        buffer = editor.get_buffer.return_value
+        buffer.delete_selection.assert_called_once_with(True, True)
+        buffer.insert_at_cursor.assert_called_once_with('short')
+        self.assertEqual(len(app.items), 1)
 
     def test_pip_timer_stops_once(self):
         pip = Mock(perk_timer=None)
@@ -117,6 +192,19 @@ def gui():
         focus = app.window.get_focus()
         return focus is widget or bool(focus and focus.is_ancestor(widget))  # focus inside widget
 
+    def activate_row(dialog, title):
+        def walk(widget):
+            if isinstance(widget, Adw.ActionRow) and widget.get_title() == title:
+                widget.emit("activated")
+                return True
+            child = widget.get_first_child()
+            while child:
+                if walk(child):
+                    return True
+                child = child.get_next_sibling()
+            return False
+        assert walk(dialog), f"missing Preferences row {title!r}"
+
     def exercise():
         try:
             while not app.window.get_height():
@@ -127,12 +215,147 @@ def gui():
             # 1.3 Empty state: one calm composer card. Real shortcuts live in tooltips.
             for _ in range(3):
                 yield
-            assert 80 <= app.window.get_height() <= 120, app.window.get_height()
+            assert 80 <= app.window.get_height() <= 130, app.window.get_height()
             tips = {name: button.get_tooltip_text() for name, button in app.tool_buttons.items()}
-            assert "Ctrl+O" in tips["attach"] and "Alt+V" in tips["clipboard"], tips
-            assert "Alt+S" in tips["clipboard"] and "Alt+A" in tips["screen"] and "Ctrl+H" in tips["history"], tips
+            assert "Ctrl+O" in tips["attach"] and "Ctrl+O" in tips["files"], tips
+            assert "Shift+Ctrl+V" in tips["clipboard"] and "Shift+Ctrl+S" not in tips["clipboard"], tips
+            assert "Shift+Ctrl+S" in tips["selection"] and "Shift+Ctrl+V" not in tips["selection"], tips
+            assert "Shift+Ctrl+A" in tips["screen"] and "Ctrl+F" in tips["history"], tips
+            assert tips["history"].startswith("Search Chats (Ctrl+F)"), tips
             assert "Ctrl+Space" in app.mic_button.get_tooltip_text()
-            assert "Ctrl+E" in app.expand.get_tooltip_text() and "Ctrl+P" in app.pin_icon.get_tooltip_text()
+            assert "Ctrl+E" in app.expand.get_tooltip_text() and "Shift+Ctrl+P" in app.pin_icon.get_tooltip_text()
+            # Compact launcher: Ctrl+, Ctrl+? and palette actions open Preferences, Shortcuts
+            # and About in a modal transient window (the compact window cannot host a dialog),
+            # blocking launcher keys and other dialogs, and closing clears modal bookkeeping
+            # so the launcher can still expand.
+            from gnopilot.preferences import Preferences
+            assert not app.window.get_resizable()
+            app.fill("Keep draft")
+            assert press(Gdk.KEY_comma, ctrl)
+            for _ in range(4):
+                yield
+            prefs = app._preferences_dialog
+            assert isinstance(prefs, Preferences) and prefs.get_visible() and app.modal
+            assert app.window.get_visible_dialog() is None
+            host = prefs.get_root()
+            assert isinstance(host, Adw.Window) and host is not app.window
+            assert host.get_modal() and host.get_transient_for() is app.window
+            assert host.get_application() is app and host in app._dialog_hosts
+            # Modal: launcher shortcuts are blocked, and only one modal dialog can be open.
+            assert not press(Gdk.KEY_e, ctrl) and not app.app_mode
+            assert not press(Gdk.KEY_n, ctrl) and app.input() == "Keep draft"
+            assert not press(Gdk.KEY_question, ctrl | Gdk.ModifierType.SHIFT_MASK)
+            app.show_shortcuts()
+            app.show_about()
+            assert app._shortcuts_dialog is None and app._about_dialog is None
+            assert len(app._dialog_hosts) == 1
+            # Ctrl+, again reuses and raises the same Preferences window.
+            app.preferences("appearance")
+            for _ in range(3):
+                yield
+            assert app._preferences_dialog is prefs and len(app._dialog_hosts) == 1
+            assert prefs.stack.get_visible_child_name() == "appearance"
+            prefs.close()
+            for _ in range(6):
+                yield
+            assert not app.modal and app._preferences_dialog is None and not app._dialog_hosts
+            assert not host.get_visible() and app.window.get_sensitive()
+            assert app.input() == "Keep draft"
+            weak_prefs_host = weakref.ref(host)
+            del host
+            gc.collect()
+            gc.collect()
+            for _ in range(3):
+                yield
+            gc.collect()
+            assert weak_prefs_host() is None, "Preferences host retained"
+            app.fill("")
+            assert press(Gdk.KEY_question, ctrl | Gdk.ModifierType.SHIFT_MASK)
+            for _ in range(4):
+                yield
+            shortcuts_win = app._shortcuts_dialog
+            assert shortcuts_win is not None and shortcuts_win.get_visible() and app.modal
+            assert shortcuts_win.get_root().get_modal()
+            shortcuts_host = shortcuts_win.get_root()
+            weak_shortcuts, weak_shortcuts_host = weakref.ref(shortcuts_win), weakref.ref(shortcuts_host)
+            shortcuts_win.close()
+            for _ in range(6):
+                yield
+            assert not app.modal and app._shortcuts_dialog is None and not app._dialog_hosts
+            del shortcuts_win, shortcuts_host
+            gc.collect()
+            gc.collect()
+            for _ in range(3):
+                yield
+            gc.collect()
+            assert weak_shortcuts() is None and weak_shortcuts_host() is None, "Shortcuts/host retained"
+            app.toggle_menu()
+            app.fill("/")
+            for _ in range(3):
+                yield
+            listed = {row[1] for row in app.rows}
+            assert {"/preferences", "/shortcuts", "/about", "/quit"} <= listed, listed
+            app.fill("/preferences")
+            app.run_action("preferences")
+            for _ in range(4):
+                yield
+            assert app._preferences_dialog is not None and app._preferences_dialog.get_visible()
+            app._preferences_dialog.close()
+            for _ in range(6):
+                yield
+            assert not app.modal
+            app.fill("/about")
+            app.run_action("about")
+            for _ in range(4):
+                yield
+            about = app._about_dialog
+            assert isinstance(about, Adw.AboutDialog) and about.get_visible() and app.modal
+            about_host = about.get_root()
+            weak_about, weak_about_host = weakref.ref(about), weakref.ref(about_host)
+            assert about_host.get_modal()
+            # Closing the transient host window closes its dialog and cleans up too.
+            about_host.close()
+            for _ in range(6):
+                yield
+            assert not app.modal and app._about_dialog is None and not app._dialog_hosts
+            del about, about_host
+            gc.collect()
+            gc.collect()
+            for _ in range(3):
+                yield
+            gc.collect()
+            assert weak_about() is None and weak_about_host() is None, "About/host retained"
+            # The compact primary menu's app actions reach the same dialogs.
+            assert app.lookup_action("preferences") is not None and app.lookup_action("about") is not None
+            app.activate_action("preferences", None)
+            for _ in range(4):
+                yield
+            assert app._preferences_dialog is not None and app._preferences_dialog.get_visible()
+            app._preferences_dialog.close()
+            for _ in range(6):
+                yield
+            assert not app.modal
+            app.activate_action("about", None)
+            for _ in range(4):
+                yield
+            assert isinstance(app._about_dialog, Adw.AboutDialog) and app._about_dialog.get_visible()
+            app._about_dialog.close()
+            for _ in range(6):
+                yield
+            assert not app.modal
+            # Offer dismissal with show_message=False and reset cleanup.
+            app.notice("")
+            app.offer_action("Sign in to continue.", "Sign in", Mock(), show_message=False)
+            assert app.offer_button.get_visible() and app.note.get_label() == ""
+            app.reset()
+            assert not app.offer_button.get_visible() and app.offer_handler is None
+            # Ctrl+F searches chats: palette history in compact, the dialog in app mode.
+            app.fill("")
+            assert press(Gdk.KEY_f, ctrl)
+            assert app.reveal.get_reveal_child() and app.input().startswith("/history ")
+            press(Gdk.KEY_Escape)
+            assert not app.reveal.get_reveal_child() and app.input() == ""
+            app.fill("")
             # Clicking the mic records until clicked again, like holding Ctrl+Space.
             with patch.object(desktop.subprocess, "Popen", return_value=FakeProc()), \
                     patch.object(desktop, "transcribe", return_value=""), \
@@ -204,6 +427,134 @@ def gui():
             app.new_chat()
             assert app.undo is None, "an empty draft offers nothing to undo"
 
+            # Long pasted text collapses into a blob card and never floods the editor.
+            app.fill("")
+            pasted = "\n".join(f"code line {i} = {i}" for i in range(400))
+            app.insert_paste(pasted, app.editor)
+            assert app.input() == "" and len(app.items) == 1 and not app.undo
+            assert app.items[0][0] == "Pasted text · 400 lines"
+            chip = app.chips.get_first_child()
+            assert chip.has_css_class("attachment-chip") and chip.has_css_class("attachment-blob")
+            assert app.suggestions.get_visible()
+            menu = chip.get_first_child()
+            assert isinstance(menu, Gtk.MenuButton) and menu.get_tooltip_text() == "Preview Pasted text · 400 lines"
+            popover = menu.get_popover()
+            popover.popup()
+            for _ in range(3):
+                yield
+            labels = []
+
+            def walk(widget):
+                child = widget.get_first_child()
+                while child:
+                    if isinstance(child, Gtk.Label):
+                        labels.append(child.get_label())
+                    walk(child)
+                    child = child.get_next_sibling()
+
+            walk(popover.get_child())
+            assert any("code line 0" in text and "code line 1" in text for text in labels), labels
+            assert any("400 lines" in text for text in labels), labels
+            assert any("chars" in text for text in labels), labels
+            popover.popdown()
+            popover.set_visible(False)
+            close = chip.get_last_child()
+            assert close.get_tooltip_text() == "Remove Pasted text · 400 lines"
+            close.emit("clicked")
+            assert not app.items and not app.chips.get_visible()
+            for _ in range(3):
+                yield
+
+            # The compact window grows with wrapped chips (4 and 8 mixed attachments) without
+            # pushing the composer or its toolbar outside the window.
+            def bottom(widget):
+                ok, rect = widget.compute_bounds(app.root)
+                return rect.get_y() + rect.get_height() if ok else 10 ** 6
+
+            def root_dimensions():
+                minimum, natural, _, _ = app.root.measure(Gtk.Orientation.VERTICAL, app.launcher_width)
+                return minimum, natural
+
+            def find_buttons(widget):
+                found = []
+
+                def walk(w):
+                    child = w.get_first_child()
+                    while child:
+                        if isinstance(child, Gtk.Button):
+                            found.append(child)
+                        walk(child)
+                        child = child.get_next_sibling()
+
+                walk(widget)
+                return found
+
+            with tempfile.TemporaryDirectory() as compact_tmp:
+                base = Path(compact_tmp)
+
+                def attach_mixed(index):
+                    if index % 4 == 0:
+                        app.insert_paste("\n".join(f"mixed {index} line {i}" for i in range(40)),
+                                         app.editor)
+                    elif index % 4 == 1:
+                        pixels = GLib.Bytes.new(bytes((50 + index * 10, 80, 125, 255)) * 4)
+                        texture = Gdk.MemoryTexture.new(2, 2, Gdk.MemoryFormat.R8G8B8A8, pixels, 8)
+                        app.attach_texture(texture)
+                    elif index % 4 == 2:
+                        path = base / f"mixed{index}.txt"
+                        path.write_text("sample")
+                        app.add_file(Gio.File.new_for_path(str(path)))
+                    else:
+                        path = base / f"folder{index}"
+                        path.mkdir()
+                        app.add_file(Gio.File.new_for_path(str(path)))
+
+                for count in (4, 8):
+                    while len(app.items) < count:
+                        attach_mixed(len(app.items))
+                    for _ in range(8):
+                        yield
+                    height = app.window.get_height()
+                    assert height <= app.compact_room + 1, (count, height, app.compact_room)
+                    assert bottom(app.composer) <= height + 0.5, (count, bottom(app.composer), height)
+                    assert bottom(app.tool_buttons["attach"]) <= height + 0.5, count
+                    assert app.button.get_visible() and bottom(app.button) <= height + 0.5, count
+                assert app.chips_scroll.get_max_content_height() > 0
+                while app.items:
+                    app.remove_item(None, app.items[0])
+                    yield
+                for _ in range(4):
+                    yield
+                assert bottom(app.composer) <= app.window.get_height() + 0.5
+                assert app.window.get_height() <= 200, app.window.get_height()
+
+                # Palette open with 4 attachments: palette reveal is budgeted, cards stay usable
+                # (not a sliver) and the composer/Send remain inside the window.
+                for index in range(4):
+                    app.insert_paste("\n".join(f"palette {index} line {i}" for i in range(40)),
+                                     app.editor)
+                for _ in range(4):
+                    yield
+                app.toggle_menu()
+                for _ in range(6):
+                    yield
+                height = app.window.get_height()
+                minimum, _ = root_dimensions()
+                assert height + 0.5 >= minimum, (height, minimum)
+                assert app.reveal.get_reveal_child()
+                assert app.chips_scroll.get_height() >= 100, app.chips_scroll.get_height()
+                assert bottom(app.composer) <= height + 0.5
+                assert bottom(app.button) <= height + 0.5
+                app.leave_search()
+                for _ in range(5):
+                    yield
+                while app.items:
+                    app.remove_item(None, app.items[0])
+                    yield
+                for _ in range(4):
+                    yield
+                assert bottom(app.composer) <= app.window.get_height() + 0.5
+
             # Switches are blocked while recording, transcribing or capturing.
             app.fill("Keep me")
             for field, value in (("recording", True), ("capture", ("p", "t", "w", 0)),
@@ -252,6 +603,19 @@ def gui():
             assert app.status_phase[0] in ("connecting", "waiting"), app.status_phase
             while not app.approvals:
                 yield
+            for _ in range(3):
+                yield
+            # First-turn permission card, composer and Send stay inside the compact window.
+            height = app.window.get_height()
+            minimum, _ = root_dimensions()
+            assert height + 0.5 >= minimum, ("approval window clipped", height, minimum)
+            assert bottom(app.permissions) <= height + 0.5, (bottom(app.permissions), height)
+            assert bottom(app.composer) <= height + 0.5, (bottom(app.composer), height)
+            assert bottom(app.button) <= height + 0.5, (bottom(app.button), height)
+            approval_buttons = find_buttons(app.permissions)
+            assert len(approval_buttons) >= 2, approval_buttons
+            for button in approval_buttons:
+                assert button.get_visible() and bottom(button) <= height + 0.5, button.get_label()
             assert app.status_phase[0] == "approval" and app.permissions.get_visible()
             assert "Alt+D" in app.status.get_label() and "approval" in app.last_announcement
             assert focused(app.editor), "approval must not steal focus"
@@ -279,6 +643,34 @@ def gui():
             while app.busy:
                 yield
             assert app.last_answer.endswith("no"), app.last_answer
+            for _ in range(3):
+                yield
+            # First reply with no attachments: the window tracks the thread instead of pinning
+            # to the pre-message height; the composer and Send stay inside.
+            height = app.window.get_height()
+            minimum, natural = root_dimensions()
+            assert height + 0.5 >= minimum, ("first reply clipped", height, minimum)
+            assert app.history.get_height() >= 100, app.history.get_height()
+            assert bottom(app.composer) <= height + 0.5, (bottom(app.composer), height)
+            assert bottom(app.button) <= height + 0.5, (bottom(app.button), height)
+            assert height + 0.5 >= natural or height >= app.compact_room - 1, (height, natural)
+
+            # Removing chips with history visible refits to the settled thread height, not an
+            # animated intermediate height.
+            for index in range(4):
+                app.insert_paste("\n".join(f"history {index} line {i}" for i in range(40)),
+                                 app.editor)
+            for _ in range(4):
+                yield
+            while app.items:
+                app.remove_item(None, app.items[0])
+            for _ in range(4):
+                yield
+            height = app.window.get_height()
+            minimum, natural = root_dimensions()
+            assert height + 0.5 >= minimum, (height, minimum)
+            assert height + 0.5 >= natural or height >= app.compact_room - 1, (height, natural)
+            assert bottom(app.composer) <= height + 0.5, (bottom(app.composer), height)
             # Permission card omits redundant detail frame when details duplicate the title,
             # and tall 12-line details stay within compact_room without overflowing off-screen.
             app.approvals["dup"] = {"title": "Run tool", "rawInput": {}}
@@ -299,6 +691,21 @@ def gui():
             for _ in range(3):
                 yield
             assert app.window.get_height() <= app.compact_room + 16, (app.window.get_height(), app.compact_room)
+            tall_detail = next(child for child in iter_children(app.permissions)
+                               if child.has_css_class("permission-detail"))
+            assert isinstance(tall_detail.get_first_child(), Gtk.ScrolledWindow)
+            assert tall_detail.get_first_child().get_min_content_height() <= 88
+            app.approvals.clear()
+            app.approvals["short"] = {"title": "Run shell command",
+                                      "rawInput": {"command": "ls -la"}}
+            app.show_permission()
+            for _ in range(3):
+                yield
+            short_detail = next(child for child in iter_children(app.permissions)
+                                if child.has_css_class("permission-detail"))
+            assert isinstance(short_detail.get_first_child(), Gtk.Label)
+            assert short_detail.get_first_child().get_text() == "ls -la"
+            assert short_detail.get_height() <= 64, short_detail.get_height()
             app.approvals.clear()
             app.show_permission()
             # Motion off: a still icon instead of a spinner.
@@ -348,6 +755,16 @@ def gui():
             assert press(Gdk.KEY_BackSpace, plain) and press(Gdk.KEY_BackSpace, plain) and app.input() == "", app.input()
             for _ in range(3):
                 yield
+            assert app.window.get_width() > app.launcher_width, app.window.get_width()
+            assert len(app.start_buttons) == 4
+            for button in app.start_buttons:
+                first = button.get_child().get_first_child()
+                assert isinstance(first, Gtk.Label), "start cards are label-only buttons"
+                assert button.get_property("accessible-role") == Gtk.AccessibleRole.BUTTON
+                child = first
+                while child:
+                    assert not isinstance(child, Gtk.Image), "start cards are label-only buttons"
+                    child = child.get_next_sibling()
             assert focused(app.editor), "App Mode expansion dropped editor focus"
             assert not app.inner.get_show_sidebar(), "empty context panel should stay closed by default"
             app.app_layout.set_collapsed(True)
@@ -360,12 +777,73 @@ def gui():
             for _ in range(4):
                 yield
             assert focused(app.editor), "closing narrow context overlay must return focus to editor"
+
+            # In draft/Sent rows use one-line ellipsized labels, at most two subtitle lines,
+            # and their preview control names its focusable ToggleButton.
+            with tempfile.TemporaryDirectory() as panel_tmp:
+                panel = Path(panel_tmp)
+                long_dir = (panel / "a_very_long_directory_name_that_should_ellipsize"
+                            / "nested_folder")
+                long_dir.mkdir(parents=True)
+                long_file = long_dir / "an_extremely_long_attachment_filename_for_panel_testing.txt"
+                long_file.write_text("sample\n")
+                app.inner.set_show_sidebar(True)
+                app.fill("")
+                app.insert_paste("\n".join(f"panel line {i}" for i in range(60)), app.editor)
+                pixels = GLib.Bytes.new(bytes((50, 80, 125, 255)) * 4)
+                app.attach_texture(Gdk.MemoryTexture.new(2, 2, Gdk.MemoryFormat.R8G8B8A8, pixels, 8))
+                app.add_file(Gio.File.new_for_path(str(long_file)))
+                app.add_file(Gio.File.new_for_path(str(long_dir)))
+                for _ in range(8):
+                    yield
+
+                def collect(widget, kind, out):
+                    child = widget.get_first_child()
+                    while child:
+                        if isinstance(child, kind):
+                            out.append(child)
+                        collect(child, kind, out)
+                        child = child.get_next_sibling()
+
+                rows = []
+                collect(app.context_box, Adw.ActionRow, rows)
+                names = {name for name, _ in app.items}
+                attachment_rows = [row for row in rows if row.get_title() in names]
+                assert len(attachment_rows) == 4, [row.get_title() for row in rows]
+                for row in attachment_rows:
+                    labels = []
+                    collect(row, Gtk.Label, labels)
+                    subs = [label for label in labels if label.has_css_class("subtitle")]
+                    assert 1 <= len(subs) <= 2, [label.get_label() for label in subs]
+                    for label in subs:
+                        assert label.get_single_line_mode() and not label.get_wrap()
+                        assert label.get_height() <= 22, label.get_height()
+                    assert row.get_height() <= 64, row.get_height()
+                    for label in subs:
+                        ok, label_bounds = label.compute_bounds(row)
+                        assert ok and label_bounds.get_x() + label_bounds.get_width() <= row.get_width() + 1
+                    buttons = []
+                    collect(row, Gtk.MenuButton, buttons)
+                    assert buttons
+                    for button in buttons:
+                        focus = button.get_first_child()
+                        assert isinstance(focus, Gtk.ToggleButton)
+                        assert focus.get_tooltip_text().startswith("Preview "), focus.get_tooltip_text()
+                        assert focus.get_has_tooltip()
+                while app.items:
+                    app.remove_item(None, app.items[0])
+                    yield
+                for _ in range(4):
+                    yield
+                app.inner.set_show_sidebar(False)
+
             app.sessions = [{"instance": "hermes", "sessionId": "s0", "title": "Alpha",
                              "updatedAt": "2026-12-19T10:00:00Z"}]
             app.draw_chats()
             assert app.chats_status.get_parent() is app.chat_list
+            assert "Ctrl+F" in app.chat_search_button.get_tooltip_text()
             # Search opens in a dialog; Escape clears the field, then closes it and folds the sidebar.
-            app.focus_chats()
+            assert press(Gdk.KEY_f, ctrl)
             for _ in range(3):
                 yield
             assert app.window.get_visible_dialog() is app.search_dialog
@@ -473,7 +951,77 @@ def gui():
             app.fill("draft words")
             app.buffer.select_range(app.buffer.get_iter_at_offset(0), app.buffer.get_iter_at_offset(5))
             assert not press(Gdk.KEY_c, ctrl)
+            # Preferences rows work after the dialog closes: Keyboard shortcuts opens Shortcuts,
+            # and Agents and models keeps the normal app window size.
+            normal_size = (app.window.get_width(), app.window.get_height())
+            assert normal_size[0] > app.launcher_width and normal_size[1] > 480, normal_size
+            app.preferences()
+            for _ in range(4):
+                yield
+            dialog = app.window.get_visible_dialog()
+            assert isinstance(dialog, Preferences)
+            activate_row(dialog, "Keyboard shortcuts")
+            for _ in range(6):
+                yield
+            assert app._shortcuts_dialog is not None and app._shortcuts_dialog.get_visible()
+            assert app.window.get_visible_dialog() is app._shortcuts_dialog
+            app._shortcuts_dialog.close()
+            for _ in range(6):
+                yield
+            assert not app.modal and app.window.get_visible_dialog() is None
+            app.preferences()
+            for _ in range(4):
+                yield
+            dialog = app.window.get_visible_dialog()
+            assert isinstance(dialog, Preferences)
+            activate_row(dialog, "Agents and models")
+            for _ in range(8):
+                yield
+            assert app.app_mode and app.agent_dialog is not None and app.agent_dialog.get_visible()
+            assert (app.window.get_width(), app.window.get_height()) == normal_size, (
+                app.window.get_width(), app.window.get_height(), normal_size)
+            app.agent_dialog.close()
+            for _ in range(6):
+                yield
+            assert not app.modal
             app.reset()
+            app.set_app_mode(False)
+            for _ in range(40):
+                if app.window.get_width() <= app.launcher_width:
+                    break
+                yield
+            assert not app.app_mode and not app.window.get_resizable()
+            # Same two Preferences rows from the compact launcher (hosted modal).
+            app.preferences()
+            for _ in range(4):
+                yield
+            prefs = app._preferences_dialog
+            assert isinstance(prefs, Preferences) and prefs.get_visible()
+            activate_row(prefs, "Keyboard shortcuts")
+            for _ in range(6):
+                yield
+            assert app._shortcuts_dialog is not None and app._shortcuts_dialog.get_visible()
+            assert app._shortcuts_dialog.get_root().get_modal()
+            assert not app._preferences_dialog and len(app._dialog_hosts) == 1
+            app._shortcuts_dialog.close()
+            for _ in range(6):
+                yield
+            assert not app.modal and not app._dialog_hosts
+            app.preferences()
+            for _ in range(4):
+                yield
+            prefs = app._preferences_dialog
+            assert isinstance(prefs, Preferences) and prefs.get_visible()
+            activate_row(prefs, "Agents and models")
+            for _ in range(10):
+                yield
+            assert app.app_mode and app.agent_dialog is not None and app.agent_dialog.get_visible()
+            assert app.window.get_width() > app.launcher_width and app.window.get_height() > 480, (
+                app.window.get_width(), app.window.get_height())
+            assert not app._preferences_dialog and not app._dialog_hosts
+            app.agent_dialog.close()
+            for _ in range(6):
+                yield
             app.set_app_mode(False)
         except Exception as exc:
             failures.append(exc)
@@ -485,7 +1033,7 @@ def gui():
     def timed_out():
         failures.append(TimeoutError(f"GUI stalled at line {steps.gi_frame.f_lineno}"))
         app.quit()
-    GLib.timeout_add_seconds(40, timed_out)
+    GLib.timeout_add_seconds(90, timed_out)
     app.run([sys.argv[0]])
     if failures:
         raise failures[0]

@@ -1,6 +1,7 @@
 """Exercise only trusted fixtures. Run with python3 trials/isolation.py on GTK4 Linux."""
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -8,10 +9,13 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gi
 gi.require_version("Adw", "1")
+from gnopilot import card_web
 from gnopilot.card_web import GLib, load, make_view, probe, theme
+from gnopilot.const import THEMES, DEFAULT_THEME
 from gi.repository import Adw, Gdk, Gtk
 from gnopilot.answers import AnswerView, CodeBlock
-from gnopilot.interactive import Card, CardHost
+from gnopilot.interactive import Card, CardHost, probe_command
+from gnopilot.theme import palette
 from unittest.mock import Mock, patch
 
 
@@ -24,6 +28,22 @@ def wait(ms):
 class Isolation(unittest.TestCase):
     def test_sandbox(self):
         self.assertTrue(probe())
+
+    def test_probe_command(self):
+        result = subprocess.run(probe_command(), capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_studio_accent_contrast(self):
+        for name in THEMES:
+            for dark in (False, True):
+                _, _, card, accent = palette(name, dark)
+                if name == DEFAULT_THEME:
+                    accent = "#3584e4"  # GNOME's default system accent
+                text, on_accent = card_web._accent_colours(accent, dark, card_web._rgb(card))
+                self.assertGreaterEqual(card_web._contrast(card_web._rgb(text), card_web._rgb(card)),
+                                        4.5, f"{name} {'dark' if dark else 'light'} accent text")
+                self.assertGreaterEqual(card_web._contrast(card_web._rgb(on_accent), card_web._rgb(accent)),
+                                        4.5, f"{name} {'dark' if dark else 'light'} on accent")
 
     def test_restrictions(self):
         with socket.socket() as listener, tempfile.TemporaryDirectory() as directory:
@@ -56,7 +76,7 @@ class Isolation(unittest.TestCase):
                 "onmessage=e=>document.title+=e.data;")
             wait(1000)
             self.assertEqual(failures, [])
-            self.assertEqual(view.get_title(), '#29292d')
+            self.assertEqual(view.get_title(), '#38383c')
             self.assertEqual(view.get_uri(), 'about:blank')
             with self.assertRaises(BlockingIOError):
                 listener.accept()

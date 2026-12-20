@@ -508,6 +508,22 @@ class SubagentTests(unittest.TestCase):
             })
             self.assertEqual(extract_related_files(rec, ws), [("src/app.py", 7)])
 
+    def test_extract_related_files_keeps_most_precise_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            (ws / "src").mkdir()
+            (ws / "src" / "app.py").write_text("pass\n")
+            store = SubagentStore()
+            # The result mentions the file without a line first; the task names line 3.
+            rec = store.apply("codex", "p1", {
+                "subagentId": "c1",
+                "agentStatus": "completed",
+                "prompt": "Check src/app.py:3 for the change",
+                "message": "Edited src/app.py",
+            })
+            self.assertEqual(extract_related_files(rec, ws), [("src/app.py", 3)])
+
     def test_codex_adapter_subagent_live_replay_and_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "codex"

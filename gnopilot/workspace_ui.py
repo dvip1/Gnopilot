@@ -1,4 +1,4 @@
-"""Native GTK4/libadwaita workspace utility pane: Context, Files, Diff, and Subagents.
+"""Native GTK4/libadwaita workspace utility pane: Context, Files, Changes, and Subagents.
 
 Follows trials/workspace_sidebar.py with native GNOME spacing, stock symbolic icons,
 optional GtkSourceView 5 (with plain Gtk.TextView fallback), and system light/dark styling.
@@ -7,11 +7,12 @@ from pathlib import Path, PurePosixPath
 import threading
 
 import gi
-from gi.repository import Adw, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from .agents import driver_name
 from .answers import export_file
 from .palette import clear
+from .shortcuts import action_tip
 from .workspace_files import (
     WorkspaceRoot,
     discover_external_editors,
@@ -96,6 +97,43 @@ def _content_column(*children):
 def _clear_listbox(listbox):
     while row := listbox.get_row_at_index(0):
         listbox.remove(row)
+
+
+def _walk(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child is not None:
+        yield from _walk(child)
+        child = child.get_next_sibling()
+
+
+def _row_with(container, attribute, value):
+    for child in _walk(container):
+        if isinstance(child, Adw.ActionRow) and getattr(child, attribute, None) == value:
+            return child
+    return None
+
+
+def _focused_value(container, attribute):
+    """Key of the row that holds keyboard focus inside `container`, for rebuilds."""
+    root = container.get_root()
+    focus = root.get_focus() if root is not None else None
+    if focus is None or not focus.is_ancestor(container):
+        return None
+    return getattr(focus, attribute, None)
+
+
+def _scheme_colour(scheme, style_name, alpha=1.0):
+    """A colour from the active GtkSourceView style scheme, so diff rows follow light and dark."""
+    style = scheme.get_style(style_name) if scheme is not None else None
+    text = style.get_property("foreground") if style is not None else None
+    if not text:
+        return None
+    rgba = Gdk.RGBA()
+    if not rgba.parse(text):
+        return None
+    rgba.alpha = alpha
+    return rgba
 
 
 def _make_text_view(gtksource, *, show_line_numbers=True, highlight_current_line=True):
@@ -209,7 +247,7 @@ class WorkspacePane:
         for child, name, title, icon in (
             (self.context_scroll, "context", "Context", "view-list-symbolic"),
             (self.files_stack, "files", "Files", "folder-symbolic"),
-            (self.diff_stack, "diff", "Diff", "document-edit-symbolic"),
+            (self.diff_stack, "diff", "Changes", "document-edit-symbolic"),
             (self.subagents_stack, "subagents", "Subagents", "system-users-symbolic"),
         ):
             self.views.add_titled_with_icon(child, name, title, icon)
@@ -217,7 +255,7 @@ class WorkspacePane:
         # HeaderBar
         self.title_widget = Adw.WindowTitle(title="Context", subtitle="")
         self.header = Adw.HeaderBar(title_widget=self.title_widget, show_start_title_buttons=False)
-        self.browse_button = _icon_button("folder-open-symbolic", "Browse files (Ctrl+P)", self.browse_files)
+        self.browse_button = _icon_button("folder-open-symbolic", action_tip("Browse files", "browse"), self.browse_files)
         self.back_button = _icon_button("go-previous-symbolic", "Back (Esc)", self.go_back)
         self.refresh_button = _icon_button("view-refresh-symbolic", "Refresh", self.refresh_current)
         self.source_button = _icon_button("document-open-symbolic", "Open working file", self.open_changed_file)
@@ -230,15 +268,16 @@ class WorkspacePane:
         self.header.pack_end(self.refresh_button)
 
         self.switcher = Adw.ViewSwitcherBar(stack=self.views, reveal=True)
+        # Toasts live inside the toolbar content so they rise above the switcher bar instead of covering it.
+        self.toasts = Adw.ToastOverlay(child=self.views)
         self.toolbar = Adw.ToolbarView(
-            content=self.views,
+            content=self.toasts,
             top_bar_style=Adw.ToolbarStyle.RAISED,
             bottom_bar_style=Adw.ToolbarStyle.RAISED,
         )
         self.toolbar.add_top_bar(self.header)
         self.toolbar.add_bottom_bar(self.switcher)
-        self.toasts = Adw.ToastOverlay(child=self.toolbar)
-        self.widget = self.toasts
+        self.widget = self.toolbar
 
         self.views.connect("notify::visible-child-name", self._on_view_changed)
         for stack in (self.files_stack, self.diff_stack, self.subagents_stack):
@@ -252,13 +291,15 @@ class WorkspacePane:
     # --- Widget builders ---
 
     def _build_file_browser(self):
-        self.search_entry = Gtk.SearchEntry(placeholder_text="Search files")
+        self.search_entry = Gtk.SearchEntry(placeholder_text="Search files",
+                                            margin_top=12, margin_bottom=6, margin_start=12, margin_end=12)
         self.search_entry.update_property([Gtk.AccessibleProperty.LABEL], ["Search workspace files"])
         self.search_entry.connect("search-changed", lambda *_: self._render_file_rows())
         self.search_entry.connect("activate", lambda *_: self._open_first_file_row())
         self.search_entry.connect("stop-search", lambda *_: self._handle_search_stop())
 
         self.files_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+        self.files_list.update_property([Gtk.AccessibleProperty.LABEL], ["Workspace files"])
         self.files_placeholder = Gtk.Label(
             label="No files in this folder",
             margin_top=18, margin_bottom=18,
@@ -267,18 +308,34 @@ class WorkspacePane:
         self.files_list.set_placeholder(self.files_placeholder)
         self.files_footer = Gtk.Label(
             visible=False, xalign=0, wrap=True,
+            margin_top=6, margin_bottom=8, margin_start=16, margin_end=16,
             css_classes=["caption", "dim-label"],
         )
-        return _content_column(self.search_entry, self.files_list, self.files_footer)
+
+        # Keep the search entry and the scan summary fixed; only the file rows scroll.
+        rows = Gtk.Box(orientation=VERTICAL, spacing=0,
+                       margin_top=6, margin_bottom=12, margin_start=14, margin_end=14)
+        rows.append(self.files_list)
+        column = Gtk.Box(orientation=VERTICAL)
+        column.append(self.search_entry)
+        self.files_scroll = Gtk.ScrolledWindow(
+            child=Adw.Clamp(child=rows, maximum_size=520),
+            vexpand=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+        )
+        column.append(self.files_scroll)
+        column.append(self.files_footer)
+        return column
 
     def _build_source_pane(self):
         box = Gtk.Box(orientation=VERTICAL, vexpand=True)
         self.source_fallback_banner = Adw.Banner(
-            title="Plain text view — install GtkSourceView 5 for syntax highlighting",
+            title="Plain text view — install GtkSourceView 5 for syntax highlighting.",
             revealed=(self.gtksource is None),
         )
         box.append(self.source_fallback_banner)
         self.source_view = _make_text_view(self.gtksource, show_line_numbers=True, highlight_current_line=True)
+        self.source_view.update_property([Gtk.AccessibleProperty.LABEL], ["File contents"])
         self.source_scroll = Gtk.ScrolledWindow(
             child=self.source_view,
             vexpand=True,
@@ -292,13 +349,15 @@ class WorkspacePane:
         self.patch_banner = Adw.Banner(title="", revealed=False)
         box.append(self.patch_banner)
         self.patch_view = _make_text_view(self.gtksource, show_line_numbers=False, highlight_current_line=False)
-        self.patch_view.set_cursor_visible(False)
+        # The caret stays enabled: it is the visible focus cue when a patch is opened from the keyboard.
+        self.patch_view.update_property([Gtk.AccessibleProperty.LABEL], ["Changes in this file"])
+        self.patch_gutter = None
         if self.gtksource is not None:
             gutter = self.gtksource.GutterRendererText(xpad=6, xalign=1, css_classes=["monospace"])
-            gutter.set_size_request(76, -1)
             gutter.set_alignment_mode(self.gtksource.GutterRendererAlignmentMode.FIRST)
             gutter.connect("query-data", self._query_patch_number)
             self.patch_view.get_gutter(Gtk.TextWindowType.LEFT).insert(gutter, 0)
+            self.patch_gutter = gutter
         self.patch_scroll = Gtk.ScrolledWindow(
             child=self.patch_view,
             vexpand=True,
@@ -317,6 +376,7 @@ class WorkspacePane:
             css_classes=["flat"],
         )
         btn.update_property([Gtk.AccessibleProperty.LABEL], ["Open externally"])
+        btn.set_focusable(True)  # Gtk.MenuButton is not a tab stop by default.
         btn.insert_action_group("workspace", self._action_group)
         btn.set_create_popup_func(lambda *_: self._refresh_external_menu())
         return btn
@@ -474,7 +534,7 @@ class WorkspacePane:
                 record = self._active_subagent_record(self._selected_subagent_id)
                 if record is not None:
                     title = record.title
-                    subtitle = record.model or record.status_label
+                    subtitle = " · ".join(p for p in (record.model, record.status_label) if p)
                 else:
                     title, subtitle = "Subagent", ""
             else:
@@ -650,32 +710,25 @@ class WorkspacePane:
             self._cancel_patch()
             self.diff_stack.set_visible_child_name("list")
             self.sync_header()
+            # Return keyboard focus to the change the patch was opened from.
+            row = _row_with(self.diff_list_box, "_workspace_change", self._current_change)
+            if row is not None:
+                row.grab_focus()
             return True
         if page == "subagents" and self.subagents_stack.get_visible_child_name() == "detail":
+            selected = self._selected_subagent_id
             self._selected_subagent_id = None
             self.subagents_stack.set_visible_child_name("list")
             self.sync_header()
+            row = _row_with(self.subagents_list_box, "_subagent_id", selected)
+            if row is not None:
+                row.grab_focus()
             return True
         return False
 
     def handle_escape(self, focus):
         """Step back inside workspace views when focused; return True if handled."""
-        page = self.views.get_visible_child_name()
-        if page == "files" and self.files_stack.get_visible_child_name() == "browse":
-            if self.search_entry.get_text():
-                self.search_entry.set_text("")
-                return True
-            if self._current_file_rel is not None:
-                self.files_stack.set_visible_child_name("source")
-                self.sync_header()
-                self.browse_button.grab_focus()
-                return True
-            return False
-        if page == "diff" and self.diff_stack.get_visible_child_name() == "patch":
-            return self.go_back()
-        if page == "subagents" and self.subagents_stack.get_visible_child_name() == "detail":
-            return self.go_back()
-        return False
+        return self.go_back()
 
     def _handle_search_stop(self):
         if not self.handle_escape(self.search_entry):
@@ -711,9 +764,11 @@ class WorkspacePane:
         gen = self._gen
         root_resolved = self._root.resolved
 
-        _clear_listbox(self.files_list)
-        self.files_placeholder.set_label("Scanning files…")
-        self.files_footer.set_visible(False)
+        # Keep rows on screen during a rescan so tool completions do not flash the list.
+        if not self._scanned_files:
+            _clear_listbox(self.files_list)
+            self.files_placeholder.set_label("Scanning files…")
+            self.files_footer.set_visible(False)
         if self.files_stack.get_visible_child_name() != "source":
             self.files_stack.set_visible_child_name("browse")
 
@@ -734,11 +789,15 @@ class WorkspacePane:
         if result.error:
             self._show_files_empty("Cannot Browse Files", result.error)
             return False
-        self._render_file_rows()
+        self._render_file_rows(keep_position=True)
         self.sync_header()
         return False
 
-    def _render_file_rows(self):
+    def _render_file_rows(self, *, keep_position=False):
+        # A rescan rebuilds the rows; keep the focused file and scroll offset so a background
+        # refresh never moves a keyboard user off the file they are on.
+        focused = _focused_value(self.files_list, "_workspace_path")
+        offset = self.files_scroll.get_vadjustment().get_value() if keep_position else 0.0
         _clear_listbox(self.files_list)
         if not self._scanned_files:
             self.files_placeholder.set_label(
@@ -774,11 +833,24 @@ class WorkspacePane:
 
         notes = []
         if len(matches) > MAX_VISIBLE_FILE_ROWS:
-            notes.append(f"Showing {MAX_VISIBLE_FILE_ROWS} of {len(matches)} files · Type to narrow")
+            notes.append(f"Showing {MAX_VISIBLE_FILE_ROWS} of {len(matches)} files · Type to filter")
         if self._files_truncated:
             notes.append("Scan capped for large folders")
         self.files_footer.set_label(" · ".join(notes))
         self.files_footer.set_visible(bool(notes))
+
+        if focused is not None:
+            row = _row_with(self.files_list, "_workspace_path", focused)
+            if row is not None:
+                row.grab_focus()
+        if keep_position:
+            def restore_scroll():
+                adjust = self.files_scroll.get_vadjustment()
+                low, high = adjust.get_lower(), max(adjust.get_lower(), adjust.get_upper() - adjust.get_page_size())
+                adjust.set_value(min(max(offset, low), high))
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(restore_scroll)
 
     def _open_first_file_row(self):
         row = self.files_list.get_row_at_index(0)
@@ -809,13 +881,14 @@ class WorkspacePane:
             self._current_file_abs = result.abs_path
             self._current_file_line = 1
             self._current_file_base = root
-            box = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+            # Stack the actions vertically so two pills never dictate the pane's minimum width.
+            box = Gtk.Box(orientation=VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
             if self._root.available:
-                browse = Gtk.Button(label="Browse files")
+                browse = Gtk.Button(label="Browse files", css_classes=["pill"])
                 browse.connect("clicked", lambda *_: self.browse_files())
                 box.append(browse)
             if result.abs_path is not None:
-                ext = Gtk.Button(label="Open externally")
+                ext = Gtk.Button(label="Open externally", css_classes=["pill"])
                 ext.connect("clicked", lambda *_: self._open_current_default())
                 box.append(ext)
             heading = {
@@ -928,13 +1001,14 @@ class WorkspacePane:
             branch_note = f"Working tree clean on {status.branch}." if status.branch else "Working tree is clean."
             self._show_diff_empty("No Local Changes", branch_note)
         elif selected in (*status.staged, *status.unstaged, *status.untracked):
-            self.open_patch(selected, refresh=True)
+            self.open_patch(selected, refresh=True, focus=False)
         elif status != previous or self.diff_stack.get_visible_child_name() != "list":
             self._render_diff_list(status)
         self.sync_header()
         return False
 
     def _render_diff_list(self, status):
+        focused = _focused_value(self.diff_list_box, "_workspace_change")
         clear(self.diff_list_box)
         sections = (
             ("Staged Changes", status.staged),
@@ -962,6 +1036,7 @@ class WorkspacePane:
                     suffix_text=change_status_label(change),
                     activate=lambda ch=change: self.open_patch(ch),
                 )
+                row._workspace_change = change
                 group.add(row)
             self.diff_list_box.append(group)
 
@@ -971,8 +1046,12 @@ class WorkspacePane:
                 xalign=0, wrap=True, css_classes=["caption", "dim-label"],
             ))
         self.diff_stack.set_visible_child_name("list")
+        if focused is not None:
+            row = _row_with(self.diff_list_box, "_workspace_change", focused)
+            if row is not None:
+                row.grab_focus()
 
-    def open_patch(self, change, *, refresh=False):
+    def open_patch(self, change, *, refresh=False, focus=True):
         if self._git_status is None or self._git_status.worktree_root is None:
             return
         self._cancel_patch()
@@ -992,6 +1071,8 @@ class WorkspacePane:
         self.views.set_visible_child_name("diff")
         self.diff_stack.set_visible_child_name("patch")
         self.sync_header()
+        if focus:
+            self.patch_view.grab_focus()
 
         def worker():
             patch = read_git_patch(worktree_root, change, cancel_event=cancel)
@@ -1026,24 +1107,33 @@ class WorkspacePane:
             if old is not None:
                 tags.remove(old)
 
-        dark = self.style_manager.get_dark()
-        colors = {
-            "added": ("#8ff0a4", "#23392e") if dark else ("#1a663b", "#e6f5e9"),
-            "removed": ("#ffb2aa", "#432d2e") if dark else ("#a42126", "#f9e8e7"),
-            "hunk": ("#a7c7f7", "#292f3a") if dark else ("#245ca4", "#eaf0f9"),
-            "meta": ("#9a9996", None) if dark else ("#5e5c64", None),
-            "gutter": ("#77767b", None) if dark else ("#77767b", None),
+        # Diff rows keep the theme's text colour and take a soft tint from the active
+        # GtkSourceView style scheme, so added, removed and hunk lines follow light and dark
+        # (the view paints the scheme's own background; custom app themes are not followed)
+        # without hard-coded colours. The +/-/@@ prefixes carry the meaning.
+        scheme = buf.get_style_scheme() if self.gtksource is not None else None
+        tints = {
+            "added": _scheme_colour(scheme, "diff:added-line", 0.22),
+            "removed": _scheme_colour(scheme, "diff:removed-line", 0.22),
+            "hunk": _scheme_colour(scheme, "diff:location", 0.14),
         }
-        for name, (fg, bg) in colors.items():
-            if bg:
-                buf.create_tag(name, foreground=fg, paragraph_background=bg)
+        comment = _scheme_colour(scheme, "def:comment")
+        for name, tint in tints.items():
+            if tint is not None:
+                buf.create_tag(name, paragraph_background_rgba=tint)
             else:
-                buf.create_tag(name, foreground=fg)
+                buf.create_tag(name)
+        for name in ("meta", "gutter"):
+            if comment is not None:
+                buf.create_tag(name, foreground_rgba=comment)
+            else:
+                buf.create_tag(name)
 
         if patch.state != "ok":
             self.patch_banner.set_revealed(False)
             self._patch_numbers.append("")
             buf.insert_with_tags_by_name(buf.get_end_iter(), patch.message or "No diff available.", "meta")
+            buf.place_cursor(buf.get_start_iter())
             return
 
         if patch.truncated:
@@ -1058,6 +1148,10 @@ class WorkspacePane:
         )
         width = max(3, len(str(max_num)))
         inline_gutter = self.gtksource is None
+        if self.patch_gutter is not None:
+            # Both line-number columns plus their padding; the gutter must never clip wide numbers.
+            digit = max(6, self.patch_view.create_pango_layout("0").get_pixel_size()[0])
+            self.patch_gutter.set_size_request(digit * (width * 2 + 1) + 14, -1)
 
         for entry in patch.lines:
             left = str(entry.old_num) if entry.old_num is not None else ""
@@ -1074,6 +1168,8 @@ class WorkspacePane:
             else:
                 buf.insert(end, entry.text + "\n")
 
+        # Leave the caret at the top so the focused patch view shows its cue where reading starts.
+        buf.place_cursor(buf.get_start_iter())
         self.patch_scroll.get_vadjustment().set_value(0)
 
     def open_changed_file(self):
@@ -1163,6 +1259,7 @@ class WorkspacePane:
             self.sync_header()
             return
 
+        focused = _focused_value(self.subagents_list_box, "_subagent_id")
         clear(self.subagents_list_box)
         reported = [record for record in finished if record.status == "unknown"]
         terminal = [record for record in finished if record.status != "unknown"]
@@ -1178,6 +1275,7 @@ class WorkspacePane:
                     icon=rec.status_icon,
                     activate=lambda sid=rec.subagent_id: self.open_subagent(sid),
                 )
+                row._subagent_id = rec.subagent_id
                 group.add(row)
             self.subagents_list_box.append(group)
 
@@ -1192,6 +1290,10 @@ class WorkspacePane:
 
         self.subagents_stack.set_visible_child_name("list")
         self.sync_header()
+        if focused is not None:
+            row = _row_with(self.subagents_list_box, "_subagent_id", focused)
+            if row is not None:
+                row.grab_focus()
 
     def open_subagent(self, subagent_id):
         record = self._active_subagent_record(subagent_id)
@@ -1202,6 +1304,7 @@ class WorkspacePane:
         self.views.set_visible_child_name("subagents")
         self.subagents_stack.set_visible_child_name("detail")
         self.sync_header()
+        self.back_button.grab_focus()
 
     def _render_subagent_detail(self, record):
         clear(self.subagent_detail)
@@ -1220,7 +1323,6 @@ class WorkspacePane:
             result_row = Adw.ActionRow(title="Result", subtitle=record.result, use_markup=False)
             result_row.set_title_lines(1)
             result_row.set_subtitle_lines(12)
-            result_row.add_prefix(Gtk.Image(icon_name="object-select-symbolic"))
             activity.add(result_row)
         sections.append(activity)
 

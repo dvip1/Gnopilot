@@ -251,7 +251,7 @@ def extract_related_files(record, workspace_root_resolved, *, max_files=6):
     except (OSError, RuntimeError):
         return []
     found = []
-    seen = set()
+    index = {}  # path -> position in `found`, keeping only the most precise line reference
     for text in (record.result, record.task):
         if not text:
             continue
@@ -273,9 +273,13 @@ def extract_related_files(record, workspace_root_resolved, *, max_files=6):
                 rel = resolved.relative_to(root).as_posix()
             except ValueError:
                 continue
-            if rel not in seen:
-                seen.add(rel)
-                found.append((rel, line))
-                if len(found) >= max_files:
-                    return found
+            if rel in index:
+                i = index[rel]
+                if line > found[i][1]:
+                    found[i] = (rel, line)
+                continue
+            if len(found) >= max_files:
+                return found
+            index[rel] = len(found)
+            found.append((rel, line))
     return found

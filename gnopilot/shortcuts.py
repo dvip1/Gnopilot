@@ -16,13 +16,15 @@ CAPTURES = (("selection", "Attach selection", "Ctrl"),
             ("screen", "Capture screen", "Alt"))
 
 LOCAL = {
-    "selection": ("Alt+S", "<Alt>s"),
-    "screen": ("Alt+A", "<Alt>a"),
-    "window": ("Alt+W", "<Alt>w"),
-    "clipboard": ("Alt+V", "<Alt>v"),
+    "selection": ("Shift+Ctrl+S", "<Shift><Ctrl>s"),
+    "screen": ("Shift+Ctrl+A", "<Shift><Ctrl>a"),
+    "window": ("Shift+Ctrl+W", "<Shift><Ctrl>w"),
+    "clipboard": ("Shift+Ctrl+V", "<Shift><Ctrl>v"),
     "attach": ("Ctrl+O", "<Ctrl>o"),
-    "history": ("Ctrl+H", "<Ctrl>h"),
-    "pin": ("Ctrl+P", "<Ctrl>p"),
+    "history": ("Ctrl+F", "<Ctrl>f"),
+    "pin": ("Shift+Ctrl+P", "<Shift><Ctrl>p"),
+    # Ctrl+P opens the workspace Files tab in the app window (compact mode keeps it free).
+    "browse": ("Ctrl+P", "<Ctrl>p"),
     "preferences": ("Ctrl+,", "<Ctrl>comma"),
     "voice": ("Ctrl+Space", "<Ctrl>space"),
     "new": ("Ctrl+N", "<Ctrl>n"),
@@ -33,16 +35,22 @@ LOCAL = {
     "shortcuts": ("Ctrl+?", "<Ctrl>question"),
 }
 # The Keyboard Shortcuts window, in reading order. "slash" opens quick actions from the composer.
+# Items are (name, title) or (name, title, subtitle); "pin" and "browse" are deliberately distinct keys.
 GROUPS = (
-    ("Compose", (("quick", "Quick actions"), ("attach", "Choose files"),
+    ("Compose", (("quick", "Quick actions"), ("newline", "New line"), ("attach", "Choose files"),
                  ("selection", "Attach selection"), ("clipboard", "Attach clipboard"),
                  ("screen", "Capture screen"), ("window", "Attach window title"),
                  ("voice", "Dictate while held"))),
-    ("Conversation", (("new", "New conversation"), ("history", "Previous conversations"),
+    ("Conversation", (("new", "New conversation"), ("history", "Search Chats"),
                       ("stop", "Stop response"), ("expand", "Open in a window or collapse"),
-                      ("fullscreen", "Toggle fullscreen"), ("pin", "Pin window"))),
-    ("Gnopilot", (("preferences", "Preferences"), ("shortcuts", "Keyboard shortcuts"), ("quit", "Quit"))),
+                      ("fullscreen", "Toggle fullscreen"), ("pin", "Pin window", "Launcher only"))),
+    ("App window", (("browse", "Browse files"),)),
+    ("General", (("preferences", "Preferences"), ("shortcuts", "Keyboard shortcuts"),
+                 ("escape", "Hide or dismiss"), ("quit", "Quit"))),
 )
+# Keys shown in the dialog that are handled directly by widgets instead of LOCAL.
+# GTK 4.24 renders "Escape" as Escape and "<Shift>Return" as Shift+↵ in Adw.ShortcutsItem.
+DISPLAY = {"newline": "<Shift>Return", "escape": "Escape"}
 QUICK = "slash"
 KEYS = {tuple(Gtk.accelerator_parse(accel)[1:]): name for name, (_, accel) in LOCAL.items()}
 KEYS[(Gdk.KEY_question, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)] = "shortcuts"
@@ -121,9 +129,12 @@ def shortcuts_dialog():
         dialog.add(section)
     for title, items in GROUPS:
         section = Adw.ShortcutsSection(title=title)
-        for name, item_title in items:
-            accelerator = QUICK if name == "quick" else LOCAL[name][1]
-            section.add(Adw.ShortcutsItem(title=item_title, accelerator=accelerator))
+        for entry in items:
+            name, item_title, *rest = entry
+            accelerator = (QUICK if name == "quick" else
+                           DISPLAY[name] if name in DISPLAY else LOCAL[name][1])
+            kwargs = {"subtitle": rest[0]} if rest else {}
+            section.add(Adw.ShortcutsItem(title=item_title, accelerator=accelerator, **kwargs))
         dialog.add(section)
     return dialog
 

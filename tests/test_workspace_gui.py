@@ -15,6 +15,18 @@ from gnopilot.launcher import Launcher, Hermes, Adw, Gdk, Gio, GLib, Gtk  # noqa
 from gnopilot.workspace_ui import WorkspacePane  # noqa: E402
 
 
+def _first_listbox(widget):
+    if isinstance(widget, Gtk.ListBox) and widget.get_row_at_index(0) is not None:
+        return widget
+    child = widget.get_first_child()
+    while child:
+        found = _first_listbox(child)
+        if found is not None:
+            return found
+        child = child.get_next_sibling()
+    return None
+
+
 def _git(repo, *args):
     env = {
         **os.environ,
@@ -37,6 +49,7 @@ def run():
     (repo / "gnopilot" / "answers.py").write_text("line 1\nline 2\nline 3\nline 4\nline 5\n")
     (repo / "old_name.py").write_text("alpha = 1\nbeta = 2\n")
     (repo / "report.pdf").write_bytes(b"%PDF-1.4\n")
+    (repo / "blob.bin").write_bytes(b"\x00\x01\x02binary\n")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "initial")
 
@@ -76,9 +89,11 @@ def run():
             for _ in range(3):
                 yield
 
-            # 1. Compact mode remains untouched; Ctrl+P still pins in compact mode.
+            # 1. Compact mode remains untouched; Shift+Ctrl+P pins, Ctrl+P is not a launcher action.
             assert not app.app_mode
-            assert press(Gdk.KEY_p, ctrl)
+            assert not press(Gdk.KEY_p, ctrl)
+            assert app.pinned
+            assert press(Gdk.KEY_p, ctrl | Gdk.ModifierType.SHIFT_MASK)
             assert not app.pinned  # toggled off from True
             app.pin_icon.set_active(True)
 
@@ -128,6 +143,7 @@ def run():
                 yield
             assert app.workspace._git_status.worktree_root == repo
             assert app.space_crumb_label.get_label() == repo.name
+            assert isinstance(app.space_crumb, Adw.SplitButton)
             app.reset()
             app.set_app_mode(False)
 
@@ -153,6 +169,9 @@ def run():
             # Wide split leaves chat readable alongside open workspace
             assert app.clamp.get_width() >= 480, app.clamp.get_width()
             assert app.workspace_panel.get_width() >= 300, app.workspace_panel.get_width()
+            # Toasts float above the switcher bar, and the header menu is a keyboard tab stop.
+            assert app.workspace.toolbar.get_content() is app.workspace.toasts
+            assert app.workspace.external_button.get_focusable()
 
             # Breadcrumb always opens Context tab and preserves Space/Context UI
             app.workspace.show_page("files")
@@ -170,6 +189,28 @@ def run():
             while app.workspace._files_loading:
                 yield
             assert "gnopilot/answers.py" in app.workspace._scanned_files
+            # Search stays pinned above the scrolling list; a rescan keeps the current rows.
+            assert app.workspace.search_entry.get_ancestor(Gtk.ScrolledWindow) is None
+            first_row = app.workspace.files_list.get_row_at_index(0)
+            app.workspace.refresh_files()
+            assert app.workspace.files_list.get_row_at_index(0) is first_row
+            while app.workspace._files_loading:
+                yield
+            assert app.workspace.files_list.get_row_at_index(0) is not first_row
+            # A rescan rebuilds rows but keeps keyboard focus on the same file.
+            row = app.workspace.files_list.get_row_at_index(3)
+            row.grab_focus()
+            for _ in range(2):
+                yield
+            focused_path = row._workspace_path
+            app.workspace.refresh_files()
+            while app.workspace._files_loading:
+                yield
+            for _ in range(2):
+                yield
+            focus = app.window.get_focus()
+            assert getattr(focus, "_workspace_path", None) == focused_path, getattr(focus, "_workspace_path", None)
+            assert focus is not row
 
             # Search filters rows; Enter opens first matching file; Escape backs out step by step
             app.workspace.search_entry.set_text("answers")
@@ -208,6 +249,32 @@ def run():
             assert app.workspace.files_stack.get_visible_child_name() == "browse"
             assert press(Gdk.KEY_Escape)
             assert app.workspace.files_stack.get_visible_child_name() == "source"
+
+            # Binary file: empty state with vertically stacked pill actions; Browse files returns
+            # to the list, and the hidden empty state never widens the pane.
+            width_before = app.workspace_panel.get_width()
+            assert app.workspace.open_file("blob.bin")
+            for _ in range(3):
+                yield
+            assert app.workspace.files_stack.get_visible_child_name() == "empty"
+            assert app.workspace.files_empty.get_title() == "Binary File"
+            assert app.workspace_panel.get_width() == width_before, (width_before, app.workspace_panel.get_width())
+            box = app.workspace.files_empty.get_child()
+            assert box.get_orientation() == Gtk.Orientation.VERTICAL
+            buttons = []
+            child = box.get_first_child() if box else None
+            while child is not None:
+                buttons.append(child)
+                child = child.get_next_sibling()
+            assert [b.get_label() for b in buttons] == ["Browse files", "Open externally"]
+            assert all(b.has_css_class("pill") for b in buttons)
+            buttons[0].emit("clicked")
+            while app.workspace._files_loading:
+                yield
+            for _ in range(2):
+                yield
+            assert app.workspace.files_stack.get_visible_child_name() == "browse"
+            assert app.workspace_panel.get_width() == width_before, (width_before, app.workspace_panel.get_width())
 
             # 4. File/line link from chat AnswerView opens code in Files at line 3,
             # while binary PDF still opens externally via Gio.AppInfo.launch_default_for_uri.
@@ -249,10 +316,13 @@ def run():
                 yield
             assert app.workspace.diff_stack.get_visible_child_name() == "patch"
             assert not app.workspace.source_button.get_visible()
-            # Escape from patch goes back to diff list when workspace focused
-            app.workspace.patch_view.grab_focus()
+            assert focused(app.workspace.patch_view)
+            # The patch view must show a visible focus cue (the caret) while it holds focus.
+            assert app.workspace.patch_view.get_cursor_visible()
+            # Escape from patch goes back to diff list and returns focus to the same change row
             assert press(Gdk.KEY_Escape)
             assert app.workspace.diff_stack.get_visible_child_name() == "list"
+            assert getattr(app.window.get_focus(), "_workspace_change", None) == status.staged[0]
 
             # Unstaged patch shows "Open working file" button and opens working file at changed line 3
             app.workspace.open_patch(status.unstaged[0])
@@ -305,10 +375,24 @@ def run():
             app.workspace.open_subagent("child-1")
             yield
             assert app.workspace.subagents_stack.get_visible_child_name() == "detail"
+            assert focused(app.workspace.back_button)
+            assert "Completed" in app.workspace.title_widget.get_subtitle()
+            subtitles = []
+            stack = [app.workspace.subagent_detail]
+            while stack:
+                node = stack.pop()
+                child = node.get_first_child()
+                while child is not None:
+                    if hasattr(child, "get_subtitle"):
+                        subtitles.append(child.get_subtitle())
+                    stack.append(child)
+                    child = child.get_next_sibling()
+            assert "gnopilot/answers.py:3" in subtitles, subtitles
             app.workspace.subagent_detail.grab_focus()
             app.workspace.back_button.grab_focus()
             assert press(Gdk.KEY_Escape)
             assert app.workspace.subagents_stack.get_visible_child_name() == "list"
+            assert getattr(app.window.get_focus(), "_subagent_id", None) == "child-1"
 
             # 7. Replay with missing recorded cwd shows unavailable empty state (does not silently mount scratch)
             app.sync_workspace(cwd=None, is_replay=True, explicit_cwd=False)
@@ -326,6 +410,16 @@ def run():
             assert fallback.open_file("gnopilot/answers.py", line=2, reveal=False)
             fallback_buf = fallback.source_view.get_buffer()
             assert "LINE THREE" in fallback_buf.get_text(fallback_buf.get_start_iter(), fallback_buf.get_end_iter(), False)
+            # Diff patches render in the plain-text fallback too (untinted, +/- prefixes)
+            fallback.show_page("diff")
+            while fallback._git_loading or fallback._git_status is None:
+                yield
+            fallback.open_patch(fallback._git_status.unstaged[0])
+            while fallback._current_patch is None:
+                yield
+            patch_buf = fallback.patch_view.get_buffer()
+            patch_text = patch_buf.get_text(patch_buf.get_start_iter(), patch_buf.get_end_iter(), False)
+            assert "+LINE THREE" in patch_text, patch_text
             fallback.close()
 
             # 9. Adaptive narrow layout: collapsed overlays remain mutually exclusive & Escape returns focus to editor
@@ -341,6 +435,33 @@ def run():
             for _ in range(4):
                 yield
             assert focused(app.editor)
+
+            # Space chooser dropdown survives picking a space and reopening: the SplitButton's
+            # persistent popover must never be unparented.
+            pop = app.space_crumb_pop
+            assert app.space_crumb.get_popover() is pop
+            for _ in range(3):
+                pop.popup()
+                for _ in range(4):
+                    yield
+                assert pop.get_visible() and pop.get_child() is not None
+                listbox = _first_listbox(pop.get_child())
+                assert listbox is not None
+                rows = []
+                index = 0
+                while row := listbox.get_row_at_index(index):
+                    rows.append(row)
+                    index += 1
+                pick = next((r for r in rows if getattr(r, "space_value", object()) == app.active_space), rows[0])
+                listbox.emit("row-activated", pick)
+                for _ in range(4):
+                    yield
+                assert app.space_crumb.get_popover() is pop
+                assert pop.get_parent() is not None and app._popover_in_split(pop)
+            pop.popdown()
+            for _ in range(3):
+                yield
+            assert pop.get_child() is None and app._popover_in_split(pop)
 
             app.set_app_mode(False)
         except Exception as exc:

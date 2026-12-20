@@ -130,7 +130,7 @@ class SpacesUI:
         content.append(self.space_button_label)
         content.append(arrow)
         btn = Gtk.Button(child=content, valign=CENTER, focus_on_click=False,
-                         css_classes=["flat", "space-pill"], tooltip_text="Choose topic space for this chat")
+                         css_classes=["flat", "space-pill"], tooltip_text="Choose Topic Space for This Chat")
         btn.connect("clicked", lambda b: self.open_space_popover(b))
         self.space_button = btn
         return btn
@@ -161,9 +161,10 @@ class SpacesUI:
             self.space_crumb_icon.set_from_icon_name(icon)
             self.space_crumb_label.set_label(text)
             crumb.set_tooltip_text(
-                f"Working folder: {shorten_home(project)}" if project is not None
-                else f"Space: {text} — click to inspect context, arrow to change"
+                f"Working Folder: {shorten_home(project)}" if project is not None
+                else f"Space: {text} — Click to Inspect Context, Arrow to Change"
             )
+            crumb.update_property([Gtk.AccessibleProperty.LABEL], [f"Space: {text}"])
 
         # The expanded header already provides a space selector. Keep the composer chip
         # for compact new chats assigned to a topic.
@@ -300,12 +301,32 @@ class SpacesUI:
         pop, self._space_popover = self._space_popover, None
         if pop is not None:
             pop.popdown()
-            pop.unparent()
+            if not getattr(pop, "_space_split", False) and not self._popover_in_split(pop):
+                pop.unparent()
+
+    @staticmethod
+    def _popover_in_split(pop):
+        """A SplitButton's popover is parented to its internal MenuButton, not the SplitButton."""
+        parent = pop.get_parent()
+        while parent is not None:
+            if isinstance(parent, Adw.SplitButton):
+                return True
+            parent = parent.get_parent()
+        return False
 
     def open_space_popover(self, anchor):
         self.close_space_popover()
-        pop = Gtk.Popover(has_arrow=True, autohide=True, css_classes=["agent-popover", "space-popover"])
-        pop.set_parent(anchor)
+        split = isinstance(anchor, Adw.SplitButton)
+        if split and anchor.get_popover() is not None:
+            pop = anchor.get_popover()
+            pop.set_child(None)
+        else:
+            pop = Gtk.Popover(has_arrow=True, autohide=True, css_classes=["agent-popover", "space-popover"])
+            if split:
+                anchor.set_popover(pop)
+            else:
+                pop.set_parent(anchor)
+        pop._space_split = split
         pop.set_size_request(300, -1)
 
         stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
@@ -588,14 +609,33 @@ class SpacesUI:
 
         def closed(*_):
             if picking[0]:
-                return
+                return True
             if self._space_popover is pop:
                 self._space_popover = None
-            pop.unparent()
+            if attached_split or getattr(pop, "_space_split", False):
+                pop.set_child(None)
+            else:
+                pop.unparent()
 
-        pop.connect("closed", closed)
+        attached_split = split or bool(getattr(pop, "_space_split", False)) or self._popover_in_split(pop)
+        if attached_split:
+            if not getattr(pop, "_space_closed_connected", False):
+                pop.connect("closed", self._space_popover_closed)
+                pop._space_closed_connected = True
+            pop._space_closed = closed
+        else:
+            pop.connect("closed", closed)
         self._space_popover = pop
-        pop.popup()
+        if not pop.get_visible():
+            pop.popup()
+
+    def _space_popover_closed(self, pop):
+        """Single persistent closed handler for the SplitButton's reused popover."""
+        callback = getattr(pop, "_space_closed", None)
+        if callback is None:
+            return
+        if not callback():
+            pop._space_closed = None
 
     # Right Context Panel: Space card & layered README.md viewer/editor
 
@@ -664,7 +704,7 @@ class SpacesUI:
         if not info:
             box.append(_heading("Loaded context"))
             empty_card = Gtk.Box(orientation=VERTICAL, spacing=6, halign=Gtk.Align.FILL,
-                                 css_classes=["boxed-list", "space-empty-card"])
+                                 css_classes=["card", "space-empty-card"])
             empty_card.append(Gtk.Label(label="No topic context", css_classes=["heading"]))
             empty_card.append(Gtk.Label(
                 label="One-off chats stay in General so scratch/ stays uncluttered.",

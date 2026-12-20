@@ -135,9 +135,9 @@ class Sidebar:
         self._search_open = False
         self._search_topic = None  # Set when "Show more" opened the dialog for one topic.
         self._picking_filter = False
-        self.chat_search = Gtk.SearchEntry(placeholder_text="Search chats", hexpand=True,
+        self.chat_search = Gtk.SearchEntry(placeholder_text="Search Chats", hexpand=True,
                                            css_classes=["search-dialog-entry"])
-        self.chat_search.update_property([Gtk.AccessibleProperty.LABEL], ["Search chats"])
+        self.chat_search.update_property([Gtk.AccessibleProperty.LABEL], ["Search Chats"])
         self.chat_search.connect("search-changed", lambda *_: self._search_open and self.draw_search())
         self.chat_search.connect("stop-search", self._stop_search)
         self.chat_search.connect("activate", lambda *_: self._open_first_result())
@@ -167,8 +167,8 @@ class Sidebar:
         self.search_dialog = Adw.Dialog(child=view, title="Search Chats", content_width=640, content_height=560,
                                         css_classes=["search-dialog"])
         self.search_dialog.connect("closed", self._search_closed)
-        self.chat_search_button = Gtk.Button(icon_name="system-search-symbolic", tooltip_text="Search Chats (Ctrl+H)")
-        self.chat_search_button.update_property([Gtk.AccessibleProperty.LABEL], ["Search chats"])
+        self.chat_search_button = Gtk.Button(icon_name="system-search-symbolic", tooltip_text="Search Chats (Ctrl+F)")
+        self.chat_search_button.update_property([Gtk.AccessibleProperty.LABEL], ["Search Chats"])
         self.chat_search_button.connect("clicked", lambda *_: self.focus_chats())
 
         # Filter by agent, offered once chats come from more than one
@@ -185,7 +185,7 @@ class Sidebar:
         self.filter_button.update_property([Gtk.AccessibleProperty.LABEL], ["Filter chats by agent"])
         self.filter_button.set_create_popup_func(lambda *_: self.draw_filter())
 
-        new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New chat (Ctrl+N)")
+        new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New Chat (Ctrl+N)")
         new.update_property([Gtk.AccessibleProperty.LABEL], ["New chat"])
         new.connect("clicked", lambda *_: self.new_chat())
         self.new_button = new
@@ -396,7 +396,7 @@ class Sidebar:
         head = Gtk.Box(spacing=2, css_classes=["topic-header"])
         outer.append(head)
         toggle = Gtk.Button(css_classes=["flat", "topic-header-btn"], hexpand=True, focus_on_click=False,
-                            tooltip_text=("Show" if row.group_collapsed else "Hide") + " chats in this topic")
+                            tooltip_text=("Show" if row.group_collapsed else "Hide") + " Chats in This Topic")
         content = Gtk.Box(spacing=6)
         content.append(Gtk.Label(label=row.group_title, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
                                  css_classes=["topic-name"]))
@@ -409,8 +409,8 @@ class Sidebar:
         toggle.update_state([Gtk.AccessibleState.EXPANDED], [int(not row.group_collapsed)])
         head.append(toggle)
         add = Gtk.Button(icon_name="list-add-symbolic", css_classes=["flat", "topic-add"], focus_on_click=False,
-                         tooltip_text=f"New chat in {row.group_title}")
-        add.update_property([Gtk.AccessibleProperty.LABEL], [f"New chat in {row.group_title}"])
+                         tooltip_text=f"New Chat in {row.group_title}")
+        add.update_property([Gtk.AccessibleProperty.LABEL], [f"New Chat in {row.group_title}"])
         add.connect("clicked", lambda *_, k=(None if gkey == "general" else gkey): self.new_chat_in_space(k))
         head.append(add)
         row.set_header(outer)
@@ -433,13 +433,13 @@ class Sidebar:
     # Search
 
     def focus_chats(self, topic=None):
-        """Ctrl+H and the search button: search chats, starting from the recent ones.
+        """Ctrl+F and the search button: search chats, starting from the recent ones.
         With a topic, "Show more": that topic's chats, searchable among themselves."""
         if self._search_open or not self.app_mode:
             return
         self._search_topic = topic
         title = self._topic_title(topic, self._catalog()) if topic else ""
-        self.chat_search.set_placeholder_text(f"Search {title}" if topic else "Search chats")
+        self.chat_search.set_placeholder_text(f"Search {title}" if topic else "Search Chats")
         self.search_dialog.set_title(title or "Search Chats")
         if self.chat_search.get_text():
             self.chat_search.set_text("")

@@ -16,7 +16,7 @@ from . import companion
 from .answers import AnswerView, export_file, tool_text
 from .const import (CHATS_SIDEBAR_WIDTH, COMPACT_MIN_HEIGHT, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW,
                     WINDOW_MIN_SIZE, WINDOW_SIZE, WORKSPACE_SIDEBAR_FRACTION)
-from .desktop import background, chip_icon, keycap
+from .desktop import background, home_path as home, keycap
 from .palette import clear
 from .shortcuts import LOCAL
 from .workspace_files import is_external_document, resolve_within_root
@@ -24,26 +24,6 @@ from .workspace_ui import WorkspacePane
 from .workspace_tracking import locate_project, tool_workspace
 
 VERTICAL = Gtk.Orientation.VERTICAL
-
-
-def home(path):
-    text = str(path)
-    root = str(Path.home())
-    return "~" + text[len(root):] if text == root or text.startswith(root + "/") else text
-
-
-def summary(block):
-    """One line describing an attachment, without its full contents."""
-    if block["type"] == "image":
-        return block.get("mimeType", "Image")
-    if block["type"] == "resource_link":
-        return home(Gio.File.new_for_uri(block["uri"]).get_path() or block["uri"])
-    text = block.get("text", "")
-    if text.startswith(("Attached file path: ", "Attached folder path: ")):
-        return home(text.partition(": ")[2])
-    if text.startswith(("Selection:", "Clipboard:", "Previous window:")):
-        text = text.partition(":")[2]
-    return " ".join(text.split())[:120]
 
 
 class _AppTitle(Gtk.Box):
@@ -127,21 +107,22 @@ class AppMode:
                                            max_width_chars=34)
         crumb_box.append(self.space_crumb_icon)
         crumb_box.append(self.space_crumb_label)
-        self.space_crumb = Gtk.Box(spacing=0, halign=Gtk.Align.CENTER, css_classes=["space-crumb"])
-        crumb_main = Gtk.Button(child=crumb_box, css_classes=["flat", "crumb-main"], focus_on_click=False)
-        crumb_main.connect("clicked", lambda *_: self.focus_space_panel())
-        crumb_drop = Gtk.Button(icon_name="pan-down-symbolic", css_classes=["flat", "crumb-drop"],
-                                focus_on_click=False, tooltip_text="Change space")
-        crumb_drop.connect("clicked", lambda b: self.open_space_popover(b))
-        self.space_crumb.append(crumb_main)
-        self.space_crumb.append(crumb_drop)
+        self.space_crumb = Adw.SplitButton(child=crumb_box, halign=Gtk.Align.CENTER,
+                                           focus_on_click=False, css_classes=["space-crumb"])
+        self.space_crumb.set_dropdown_tooltip("Change space")
+        self.space_crumb.connect("clicked", lambda *_: self.focus_space_panel())
+        self.space_crumb_pop = Gtk.Popover(has_arrow=True, autohide=True,
+                                           css_classes=["agent-popover", "space-popover"])
+        self.space_crumb_pop.connect("show", lambda pop: self.open_space_popover(self.space_crumb)
+                                     if pop.get_child() is None else None)
+        self.space_crumb.set_popover(self.space_crumb_pop)
         self.app_title.append(self.space_crumb)
         self.center_bar = Adw.HeaderBar(show_start_title_buttons=False, title_widget=self.app_title)
         self.panel_toggle = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic",
                                              valign=Gtk.Align.CENTER,
                                              tooltip_text="Workspace")
         collapse = Gtk.Button(icon_name="focus-windows-symbolic", valign=Gtk.Align.CENTER,
-                              tooltip_text="Collapse to launcher (Ctrl+E)")
+                              tooltip_text="Collapse to Launcher (Ctrl+E)")
         collapse.connect("clicked", lambda *_: self.set_app_mode(False))
         self.center_bar.pack_end(self.panel_toggle)
         self.center_bar.pack_end(collapse)
@@ -179,7 +160,7 @@ class AppMode:
                                                min_sidebar_width=CHATS_SIDEBAR_WIDTH[0],
                                                max_sidebar_width=CHATS_SIDEBAR_WIDTH[1])
         chats_button = Gtk.ToggleButton(icon_name="sidebar-show-symbolic",
-                                         tooltip_text="Toggle chats sidebar")
+                                         tooltip_text="Toggle Chats Sidebar")
         self.center_bar.pack_start(chats_button)
         self.app_layout.bind_property("collapsed", chats_button, "visible", GObject.BindingFlags.SYNC_CREATE)
         self.app_layout.bind_property("show-sidebar", chats_button, "active",
@@ -218,7 +199,7 @@ class AppMode:
         for label, name, accel, callback in (
                 ("_Preferences", "preferences", LOCAL["preferences"][1], self.preferences),
                 ("_Keyboard Shortcuts", "shortcuts", LOCAL["shortcuts"][1], self.show_shortcuts),
-                ("_About Gnopilot", "about", None, lambda: self.preferences("about"))):
+                ("_About Gnopilot", "about", None, self.show_about)):
             if not self.lookup_action(name):
                 action = Gio.SimpleAction.new(name, None)
                 action.connect("activate", lambda *_, run=callback: run())
@@ -228,8 +209,10 @@ class AppMode:
                 # Shown in the menu only; the window's key handler already runs these.
                 item.set_attribute_value("accel", GLib.Variant.new_string(accel))
             app.append_item(item)
-        return Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True,
-                              tooltip_text="Main Menu")
+        menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True,
+                                     tooltip_text="Main Menu")
+        menu_button.update_property([Gtk.AccessibleProperty.LABEL], ["Main Menu"])
+        return menu_button
 
     # The empty chat: Pip, a question, and a few ways to start
 
@@ -255,21 +238,24 @@ class AppMode:
                                      justify=Gtk.Justification.CENTER)
         self.empty_detail = Gtk.Label(css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER)
         starts = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
-        for index, (icon, title, keys, action) in enumerate((
-                ("selection-mode-symbolic", "Attach what’s selected in another app", LOCAL["selection"][0],
+        self.start_buttons = []
+        for index, (title, keys, action) in enumerate((
+                ("Attach what’s selected in another app", LOCAL["selection"][0],
                  lambda: self.run_action("selection")),
-                ("applets-screenshooter-symbolic", "Ask about a screenshot", LOCAL["screen"][0],
+                ("Ask about a screenshot", LOCAL["screen"][0],
                  lambda: self.run_action("screen")),
-                ("system-search-symbolic", "Find a local file", "/find", lambda: self.fill("/find ")),
-                ("x-office-spreadsheet-symbolic", "Compare numbers in a bar chart", None,
+                ("Find a local file", "/find", lambda: self.fill("/find ")),
+                ("Compare numbers in a bar chart", None,
                  lambda: self.fill("Compare these numbers in a bar chart: ")))):
+            # HIG: buttons outside header bars carry either an icon or a label, not both.
             content = Gtk.Box(spacing=12)
-            content.append(Gtk.Image(icon_name=icon))
             content.append(Gtk.Label(label=title, xalign=0, hexpand=True, wrap=True))
             if keys:
                 content.append(keycap(keys))
             button = Gtk.Button(child=content, css_classes=["card", "start"])
+            button.update_property([Gtk.AccessibleProperty.LABEL], [title])
             button.connect("clicked", lambda _, act=action: (act(), self.editor.grab_focus()))
+            self.start_buttons.append(button)
             starts.attach(button, index % 2, index // 2, 1, 1)
         for widget in (stage, self.empty_title, self.empty_detail,
                        Adw.Clamp(child=starts, maximum_size=640, margin_top=14)):
@@ -321,7 +307,7 @@ class AppMode:
     def sync_fullscreen(self, *_):
         active = self.window.is_fullscreen()
         self.fullscreen_button.set_icon_name("view-restore-symbolic" if active else "view-fullscreen-symbolic")
-        self.fullscreen_button.set_tooltip_text("Leave fullscreen (F11)" if active else "Fullscreen (F11)")
+        self.fullscreen_button.set_tooltip_text("Leave Fullscreen (F11)" if active else "Fullscreen (F11)")
 
     def focus_editor(self):
         folded = False
@@ -450,6 +436,7 @@ class AppMode:
             return False
         GLib.idle_add(restore)
         GLib.timeout_add(60, restore)
+        GLib.timeout_add(160, restore)
 
     def set_app_mode(self, on, *, closing=False):
         if on == self.app_mode or self.window is None:
@@ -504,7 +491,7 @@ class AppMode:
             widget.set_visible(not on)
         self.search_title(self.reveal)
         self.update_divider()
-        self.resize_thread()
+        self.compact_fit() if hasattr(self, "compact_fit") else self.resize_thread()
         self.update_space_ui()
         self.update_agent_button()
         self.draw_chats()
@@ -665,11 +652,7 @@ class AppMode:
             self.context_box.append(header(title))
             rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
             for name, block in items:
-                row = Adw.ActionRow(title=name, subtitle=summary(block), use_markup=False,
-                                    title_lines=1, subtitle_lines=3)
-                row.add_prefix(Gtk.Image(icon_name=chip_icon(name, block)))
-                self.attachment_row_actions(row, name, block, items is self.items)
-                rows.append(row)
+                rows.append(self.attachment_row(name, block, items is self.items))
             self.context_box.append(rows)
         if files:
             self.context_box.append(header("Mentioned in replies"))
