@@ -14,7 +14,8 @@ from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 
 from .onboarding import Onboarding
 from .mcp_bridge import Bridge, strip_hint
-from .answers import AnswerView, SelectableLabel, SelectionManager, Visual, VISUAL_HINT, Answers, tool_text
+from .answers import (AnswerView, SelectableLabel, SelectionManager, Visual, VISUAL_HINT, Answers,
+                      strip_visual_hint, tool_text)
 from .backend import Hermes
 from .interactive import CARD_HINT, LEGACY_HINT, CardHost
 from . import companion
@@ -104,8 +105,8 @@ CSS = """
 .md-h1 { font-size: 1.25em; }
 .md-h2 { font-size: 1.125em; }
 .md-h3 { font-size: 1.0em; }
-.md-h4, .md-h5, .md-h6 { font-size: 0.92em; }
-.md-h6 { opacity: 0.72; }
+.md-h4, .md-h5, .md-h6 { font-size: 1em; }
+.md-h5, .md-h6 { font-weight: 500; }
 .md-list { margin: 2px 0; }
 .md-marker { min-width: 14px; font-variant-numeric: tabular-nums; opacity: 0.78; }
 .md-marker-task { opacity: 0.9; }
@@ -131,12 +132,14 @@ CSS = """
 .visual .node { color: var(--accent-color); box-shadow: inset 0 0 0 1px var(--accent-color);
     min-width: 26px; min-height: 26px; border-radius: 13px; font-weight: 600; }
 .visual progressbar trough, .visual progressbar progress { min-height: 10px; border-radius: 5px; }
-.md-table { margin: 2px 0; }
-.md-table .cell { padding: 6px 10px; font-size: 0.9em;
-                  border-bottom: 1px solid color-mix(in srgb, var(--border-color) 65%, transparent); }
-.md-table .cell.col-first { padding-left: 0; }
-.md-table .cell.col-last { padding-right: 0; }
-.md-table .cell.heading { font-weight: 600; border-bottom: 1px solid var(--border-color); }
+.reply-table { margin: 2px 0; }
+.reply-table .cell { padding: 5px 10px; font-size: 0.94em; line-height: 1.25;
+                     border-bottom: 1px solid var(--border-color); }
+.reply-table .cell.heading { font-weight: 600;
+                             background: color-mix(in srgb, currentColor 6%, transparent); }
+.reply-table .cell.heading.col-first { border-top-left-radius: 7px; }
+.reply-table .cell.heading.col-last { border-top-right-radius: 7px; }
+.reply-table .cell.row-last { border-bottom-color: transparent; }
 .code { background: color-mix(in srgb, var(--card-bg-color) 70%, var(--view-bg-color));
         box-shadow: inset 0 0 0 1px var(--border-color); border-radius: 10px; padding: 0; }
 .code-header { padding: 4px 6px 0 12px; }
@@ -151,8 +154,7 @@ CSS = """
 .md-alert-note .md-alert-title { color: var(--accent-color); }
 .md-alert-tip { border-left-color: var(--success-color); }
 .md-alert-tip .md-alert-title { color: var(--success-color); }
-.md-alert-important { border-left-color: #a371f7; }
-.md-alert-important .md-alert-title { color: #a371f7; }
+.md-alert-important { border-left-color: color-mix(in srgb, currentColor 50%, #a371f7); }
 .md-alert-warning { border-left-color: var(--warning-color); }
 .md-alert-warning .md-alert-title { color: var(--warning-color); }
 .md-alert-caution { border-left-color: var(--error-color); }
@@ -1399,7 +1401,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if self.last_answer:
                 self.add(self.copy_bar(self.last_answer))
                 self.last_answer = ""
-            message = self.bubble(strip_instructions(strip_hint(strip_space_hint(text)).removesuffix(CARD_HINT).removesuffix(LEGACY_HINT).removesuffix(VISUAL_HINT).removesuffix(VISUAL_HINT.replace("Launcher GUI", "Hermes GUI"))))
+            prompt = strip_hint(strip_space_hint(text)).removesuffix(CARD_HINT).removesuffix(LEGACY_HINT)
+            message = self.bubble(strip_instructions(strip_visual_hint(prompt)))
         else:
             message = self.answer_view(text, replay=True)
             self.last_answer = text

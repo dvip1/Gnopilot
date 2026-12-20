@@ -1,8 +1,12 @@
 """Selectable, streaming Markdown replies and compact tool activity."""
+from dataclasses import dataclass
 import difflib
+from functools import lru_cache
+from html import unescape
 import os
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
+from weakref import WeakKeyDictionary
 import re
 import xml.etree.ElementTree as ET
 from itertools import groupby
@@ -13,8 +17,8 @@ from .const import TOOL_OUTPUT_LIMIT, TOOL_PANEL_HEIGHT
 from .interactive import Card
 
 VERTICAL = Gtk.Orientation.VERTICAL
-CODE = '<span font_family="monospace" size="90%" background="#808080" bgalpha="12%">'
-FILE_CHIP = '<span font_family="monospace" size="90%" background="#808080" bgalpha="11%">'
+CODE = '<span font_family="monospace" size="90%" background="#808080" bgalpha="16%">'
+FILE_CHIP = '<span font_family="monospace" size="90%" background="#808080" bgalpha="14%">'
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 RULE_LINE = re.compile(r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 QUOTE_LINE = re.compile(r"^ {0,3}>[ ]?(.*)$")
@@ -36,8 +40,28 @@ ALERT = object()
 HEADING = object()
 LIST = object()
 TABLE_RULE = re.compile(r":?-{1,}:?")
+SETEXT_LINE = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 ALERT_MARKER = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\n|$)", re.I)
 MAX_INLINE_DEPTH = 16
+MAX_BLOCK_DEPTH = 16
+
+
+@dataclass
+class MarkdownTable:
+    rows: list[list[str]]
+    alignments: tuple[float | None, ...]
+
+
+def _code_spans(text):
+    """Index the next matching backtick run for each opener."""
+    ends = {}
+    spans = {}
+    for run in reversed(list(re.finditer(r"`+", text))):
+        width = len(run[0])
+        if width in ends:
+            spans[run.start()] = (run.end(), ends[width], ends[width] + width)
+        ends[width] = run.start()
+    return spans
 
 
 def _heading_match(line):
@@ -60,14 +84,49 @@ def _heading_match(line):
     return level, text
 
 
+def _list_marker(line):
+    return BULLET_LINE.match(line) or NUMBERED_LINE.match(line)
+
+
+def _list_fence_lines(lines):
+    """Find fenced code owned by list items before parsing top-level blocks."""
+    indent = None
+    fence = None
+    protected = set()
+    for i, raw in enumerate(lines):
+        line = raw.expandtabs(4)
+        if fence:
+            if not line.strip() or len(line) - len(line.lstrip()) >= indent:
+                protected.add(i)
+                close = FENCE.match(line[indent:])
+                if close and close[1].startswith(fence) and not close[2].strip():
+                    fence = None
+                continue
+            fence = None
+        if marker := _list_marker(line):
+            indent = marker.start(marker.lastindex)
+        elif indent is not None and line[:indent] == " " * indent:
+            opening = FENCE.match(line[indent:])
+            if opening and (opening[1][0] == "~" or "`" not in opening[2]):
+                protected.add(i)
+                fence = opening[1]
+        elif line.strip():
+            indent = None
+    return protected
+
+
 def blocks(text, streaming=False):
     """Yield (language or None for prose, content), including an open streaming fence."""
     lines = []
     fence = None
-    for line in text.replace("\r\n", "\n").split("\n"):
-        match = FENCE.match(line)
+    fence_indent = 0
+    source = text.replace("\r\n", "\n").split("\n")
+    protected = _list_fence_lines(source)
+    for i, line in enumerate(source):
+        match = FENCE.match(line) if fence is not None or i not in protected else None
         if not match:
-            lines.append(line)
+            strip = min(fence_indent, len(line) - len(line.lstrip(" "))) if fence else 0
+            lines.append(line[strip:])
         elif fence is None:
             cand_fence, info = match.groups()
             # CommonMark §4.5: backtick fence info strings cannot contain backticks.
@@ -79,13 +138,15 @@ def blocks(text, streaming=False):
                 yield None, prose
             lines = []
             fence = cand_fence
+            fence_indent = match.start(1)
             language = info.strip().split(maxsplit=1)[0] if info.strip() else ""
         elif match[1].startswith(fence) and not match[2].strip():
             yield PENDING if streaming and language == "hermes-ui" else language, "\n".join(lines)
             lines = []
             fence = None
         else:
-            lines.append(line)
+            strip = min(fence_indent, len(line) - len(line.lstrip(" ")))
+            lines.append(line[strip:])
     tail = "\n".join(lines)
     if fence:
         if streaming and language in ("hermes-ui", "hermes-html"):
@@ -106,7 +167,7 @@ def web_link(url):
         return False
 
 
-def parse_file_link(url):
+def parse_file_link(url, base_dir=None):
     """Parse a file:// or local path Markdown link into (Path, line_suffix) or None."""
     if not url or any(ord(c) < 32 or c == "\x7f" for c in url):
         return None
@@ -123,7 +184,8 @@ def parse_file_link(url):
             m = LINE_FRAGMENT.match(parsed.fragment)
             if m:
                 line_suffix = f"{m[1]}-{m[2]}" if m[2] else m[1]
-    elif url.startswith("/") and not url.startswith("//") or url.startswith("~/"):
+    elif (url.startswith("/") and not url.startswith("//") or url.startswith("~/")
+          or (base_dir is not None and not url.startswith(("/", "#")) and "://" not in url)):
         raw_path = url
         m = PATH_LINE_SUFFIX.search(raw_path)
         if m:
@@ -134,7 +196,12 @@ def parse_file_link(url):
     if not raw_path or "\x00" in raw_path:
         return None
     try:
-        return Path(raw_path).expanduser(), line_suffix
+        path = Path(raw_path).expanduser()
+        if not path.is_absolute():
+            if base_dir is None or ":" in raw_path:
+                return None
+            path = Path(base_dir) / path
+        return path, line_suffix
     except (OSError, ValueError):
         return None
 
@@ -165,22 +232,17 @@ def format_file_label(label, path, line_suffix):
     return text
 
 
-def _match_brackets_on_line(text, start, end):
-    """Precompute matching '[' -> ']' indices on one line in O(N), skipping escapes and code spans."""
+def _bracket_pairs(text, code_spans):
     pairs = {}
     stack = []
-    i = start
-    while i < end:
+    i = 0
+    while i < len(text):
         ch = text[i]
-        if ch == "\\" and i + 1 < end:
+        if ch == "\\" and i + 1 < len(text):
             i += 2
             continue
-        if ch == "`":
-            close = text.find("`", i + 1, end)
-            if close == -1:
-                i += 1
-            else:
-                i = close + 1
+        if span := code_spans.get(i):
+            i = span[2]
             continue
         if ch == "[":
             stack.append(i)
@@ -190,221 +252,244 @@ def _match_brackets_on_line(text, start, end):
     return pairs
 
 
-def _scan_link(text, pos, pairs=None, eol=None):
-    """Scan [label](dest) at pos, supporting nested brackets, <dest> and balanced parens."""
-    n = len(text) if eol is None else eol
-    if pos >= n or text[pos] != "[":
+def _scan_link(text, start, close):
+    """Read an inline link destination with balanced parentheses or angle brackets."""
+    if close is None or text[close + 1:close + 2] != "(":
         return None
-    if pairs is not None:
-        i = pairs.get(pos)
-        if i is None or i + 1 >= n or text[i + 1] != "(":
-            return None
-    else:
-        i = pos + 1
-        depth = 1
-        while i < n and text[i] != "\n":
-            ch = text[i]
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == "`":
-                end = text.find("`", i + 1, n)
-                if end == -1 or "\n" in text[i:end]:
-                    i += 1
-                else:
-                    i = end + 1
-                continue
-            if ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-                if depth == 0:
-                    break
-            i += 1
-        if depth != 0 or i + 1 >= n or text[i + 1] != "(":
-            return None
-    label = text[pos + 1:i]
-    j = i + 2
-    if j < n and text[j] == "<":
-        end = text.find(">", j + 1, n)
-        if end == -1 or "\n" in text[j:end] or end + 1 >= n or text[end + 1] != ")":
-            return None
-        return label, text[j + 1:end], end + 2
-    paren = 0
-    k = j
-    while k < n and text[k] != "\n":
-        ch = text[k]
-        if ch == "\\" and k + 1 < n:
-            k += 2
+    label = text[start + 1:close]
+    j = close + 2
+    if text[j:j + 1] == "<":
+        end = text.find(">", j + 1)
+        if end != -1 and text[end + 1:end + 2] == ")" and "\n" not in text[j:end]:
+            return label, text[j + 1:end], end + 2
+        return None
+    depth = 0
+    i = j
+    while i < len(text) and text[i] != "\n":
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            i += 2
             continue
         if ch == "(":
-            paren += 1
+            depth += 1
         elif ch == ")":
-            if paren == 0:
-                return label, text[j:k], k + 1
-            paren -= 1
-        k += 1
+            if not depth:
+                return label, text[j:i], i + 1
+            depth -= 1
+        i += 1
     return None
 
 
-def _find_delim(text, start, delim, word_boundary=False, eol=None):
-    """Find matching closing delimiter on the same line, skipping code spans."""
-    n = len(text) if eol is None else eol
-    dlen = len(delim)
-    i = start
-    while i < n and text[i] != "\n":
-        ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            i += 2
+@dataclass
+class _Delimiter:
+    marker: str
+    count: int
+    can_open: bool
+    can_close: bool
+    before: str = ""
+    after: str = ""
+
+    def markup(self):
+        return self.before + self.marker * self.count + self.after
+
+
+_EMPHASIS = {1: ("<i>", "</i>"), 2: ("<b>", "</b>"), 3: ("<b><i>", "</i></b>")}
+_ESCAPE = frozenset(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~""")
+_ENTITY = re.compile(r"&(?:#[0-9]{1,8}|#[xX][0-9a-fA-F]{1,8}|[A-Za-z][A-Za-z0-9]{1,32});")
+_INLINE_TAG = re.compile(r"<(br\s*/?|/?(?:sup|sub))>", re.IGNORECASE)
+_WEB_URL = re.compile(r"""https?://[^\s<>"\\]+""", re.IGNORECASE)
+
+
+def _inline_tags(text):
+    """Index line breaks and matching pairs without interpreting arbitrary HTML."""
+    tags = {}
+    stack = []
+    for match in _INLINE_TAG.finditer(text):
+        tag = match[1].lower()
+        if tag.startswith("br"):
+            tags[match.start()] = ("br", match.end(), match.end(), match.end())
+        elif tag.startswith("/"):
+            if stack and stack[-1][0] == tag[1:]:
+                name, start, content = stack.pop()
+                tags[start] = (name, content, match.start(), match.end())
+        else:
+            stack.append((tag, match.start(), match.end()))
+    return tags
+
+
+def _emphasis(parts):
+    active = []
+    openers = {ch: [] for ch in "*_~"}
+    for part in parts:
+        if not isinstance(part, _Delimiter):
             continue
-        if ch == "`":
-            ticks = 1
-            while i + ticks < n and text[i + ticks] == "`":
-                ticks += 1
-            close = text.find("`" * ticks, i + ticks, n)
-            if close != -1 and "\n" not in text[i:close]:
-                i = close + ticks
-                continue
-        if text.startswith(delim, i) and i > start and not text[i - 1].isspace():
-            # Do not split a '**' or '__' run when looking for single '*' or '_'.
-            if dlen == 1 and (text[i - 1] == delim or (i + 1 < n and text[i + 1] == delim)):
-                i += 1
-                continue
-            after = i + dlen
-            if not word_boundary or after >= n or not (text[after].isalnum() or text[after] == "_"):
-                return i
-        i += 1
-    return -1
+        candidates = openers[part.marker]
+        while part.can_close and candidates and part.count:
+            opener = candidates[-1]
+            if part.marker == "~":
+                if part.count < 2 or opener.count < 2:
+                    break
+                width, tags = 2, ("<s>", "</s>")
+            else:
+                width = min(opener.count, part.count)
+                if width > 3:
+                    break
+                tags = _EMPHASIS[width]
+            while active[-1] is not opener:
+                skipped = active.pop()
+                openers[skipped.marker].pop()
+            opener.count -= width
+            part.count -= width
+            opener.after = tags[0] + opener.after
+            part.before += tags[1]
+            if not opener.count:
+                active.pop()
+                candidates.pop()
+        if part.can_open and part.count:
+            active.append(part)
+            candidates.append(part)
+    return "".join(part if isinstance(part, str) else part.markup() for part in parts)
 
 
-def inline_markup(text, links=False, _depth=0):
-    """Recursive inline Markdown to Pango/Gtk.Label markup with safe web and file links."""
+def _web_destination(text, index):
+    if text[max(0, index - 2):index] == "](":
+        return None
+    if text[index] == "<":
+        match = _WEB_URL.match(text, index + 1)
+        if match and text[match.end():match.end() + 1] == ">" and web_link(match[0]):
+            return match[0], match.end() + 1
+    elif (index == 0 or not (text[index - 1].isalnum() or text[index - 1] in "_/")):
+        if match := _WEB_URL.match(text, index):
+            url = match[0].rstrip(".,:;!?*_~")
+            for opening, closing in (("(", ")"), ("[", "]")):
+                excess = url.count(closing) - url.count(opening)
+                while excess > 0 and url.endswith(closing):
+                    url = url[:-1]
+                    excess -= 1
+            if web_link(url):
+                return url, index + len(url)
+    return None
+
+
+def inline_markup(text, links=False, *, flow=False, file_lookup=existing_local_path,
+                  base_dir=None, _depth=0):
+    """Convert inline Markdown to escaped Pango markup, with validated link destinations."""
     if _depth >= MAX_INLINE_DEPTH:
         return GLib.markup_escape_text(text)
     parts = []
-    n = len(text)
-    i = 0
     buf = []
-    line_start = 0
-    line_end = text.find("\n")
-    if line_end == -1:
-        line_end = n
-    bracket_pairs = None
-    missing_delims = set()
+    spans = _code_spans(text) if "`" in text else {}
+    pairs = _bracket_pairs(text, spans) if "[" in text else {}
+    tags = _inline_tags(text) if "<" in text else {}
 
     def flush():
         if buf:
             parts.append(GLib.markup_escape_text("".join(buf)))
             buf.clear()
 
-    def advance_line(pos):
-        nonlocal line_start, line_end, bracket_pairs, missing_delims
-        if pos > line_end:
-            line_start = pos
-            nxt = text.find("\n", pos)
-            line_end = n if nxt == -1 else nxt
-            bracket_pairs = None
-            missing_delims = set()
+    def render(inner, inner_links=links):
+        return inline_markup(inner, inner_links, flow=flow, file_lookup=file_lookup,
+                             base_dir=base_dir, _depth=_depth + 1)
 
-    while i < n:
-        if i > line_end:
-            advance_line(i)
+    def link(url, label):
+        return f'<a href="{GLib.markup_escape_text(url)}">{label}</a>' if links else label
+
+    i = 0
+    while i < len(text):
         ch = text[i]
-        # Backslash escape of ASCII punctuation
-        if ch == "\\" and i + 1 < n and text[i + 1] in r"\`*_{}[]()#+-.!~|":
-            buf.append(text[i + 1])
-            i += 2
-            continue
-        # Inline code span (`...` or ``...``)
-        if ch == "`":
-            ticks = 1
-            while i + ticks < line_end and text[i + ticks] == "`":
-                ticks += 1
-            close = text.find("`" * ticks, i + ticks, line_end)
-            if close != -1:
-                code = text[i + ticks:close]
-                if len(code) >= 2 and code.startswith(" ") and code.endswith(" ") and code.strip():
-                    code = code[1:-1]
-                flush()
-                parts.append(CODE + GLib.markup_escape_text(code) + "</span>")
-                i = close + ticks
+        escaped_break = False
+        if ch == "\\" and i + 1 < len(text):
+            if text[i + 1] in _ESCAPE:
+                buf.append(text[i + 1])
+                i += 2
                 continue
-        # Markdown link [label](url)
-        if ch == "[":
-            if bracket_pairs is None:
-                bracket_pairs = _match_brackets_on_line(text, line_start, line_end)
-            scanned = _scan_link(text, i, bracket_pairs, line_end)
+            if flow and text[i + 1] == "\n":
+                escaped_break = True
+                i += 1
+                ch = "\n"
+        if ch == "\n" and flow:
+            hard = escaped_break or text[max(0, i - 2):i] == "  "
+            while buf and buf[-1] in (" ", "\t"):
+                buf.pop()
+            buf.append("\n" if hard else " ")
+            i += 1
+            while i < len(text) and text[i] in (" ", "\t"):
+                i += 1
+            continue
+        if span := spans.get(i):
+            begin, end, i = span
+            code = text[begin:end].replace("\n", " ")
+            if code.startswith(" ") and code.endswith(" ") and code.strip():
+                code = code[1:-1]
+            flush()
+            parts.append(CODE + GLib.markup_escape_text(code) + "</span>")
+            continue
+        if ch == "[" or text.startswith("![", i):
+            image = ch == "!"
+            start = i + int(image)
+            scanned = _scan_link(text, start, pairs.get(start))
             if scanned is not None:
                 label, url, end = scanned
                 if web_link(url):
                     flush()
-                    rendered = inline_markup(label, links=False, _depth=_depth + 1)
-                    parts.append(f'<a href="{GLib.markup_escape_text(url)}">{rendered}</a>' if links else rendered)
+                    fallback = label or ("Image" if image else url)
+                    parts.append(link(url, render(fallback, False)))
                     i = end
                     continue
-                file_ref = parse_file_link(url)
-                if file_ref is not None:
+                if file_ref := parse_file_link(url, base_dir):
                     path, line_suffix = file_ref
                     flush()
                     display = GLib.markup_escape_text(format_file_label(label, path, line_suffix))
-                    resolved = existing_local_path(path) if links else None
+                    resolved = file_lookup(path) if links else None
                     if resolved is not None:
                         href = FILE_SCHEME + quote(str(resolved), safe="/")
                         if line_suffix:
                             href += "#L" + line_suffix
-                        parts.append(f'<a href="{GLib.markup_escape_text(href)}">'
-                                     f'{FILE_CHIP}{display}</span></a>')
+                        parts.append(link(href, f"{FILE_CHIP}{display}</span>"))
                     else:
                         parts.append(f"{FILE_CHIP}{display}</span>")
                     i = end
                     continue
-        # Strikethrough ~~...~~
-        if "~~" not in missing_delims and text.startswith("~~", i) and i + 2 < line_end and not text[i + 2].isspace():
-            close = _find_delim(text, i + 2, "~~", eol=line_end)
-            if close != -1:
-                flush()
-                parts.append("<s>" + inline_markup(text[i + 2:close], links=links, _depth=_depth + 1) + "</s>")
-                i = close + 2
+                buf.append(text[i:end])
+                i = end
                 continue
-            missing_delims.add("~~")
-        # Bold+Italic ***...***
-        if "***" not in missing_delims and text.startswith("***", i) and i + 3 < line_end and not text[i + 3].isspace():
-            close = _find_delim(text, i + 3, "***", eol=line_end)
-            if close != -1:
+        if ch in ("<", "h", "H") and (destination := _web_destination(text, i)):
+            url, i = destination
+            flush()
+            parts.append(link(url, GLib.markup_escape_text(url)))
+            continue
+        if match := tags.get(i):
+            tag, start, end, i = match
+            if tag == "br":
+                buf.append("\n")
+            else:
                 flush()
-                parts.append("<b><i>" + inline_markup(text[i + 3:close], links=links, _depth=_depth + 1) + "</i></b>")
-                i = close + 3
-                continue
-            missing_delims.add("***")
-        # Bold **...** or __...__
-        if text.startswith(("**", "__"), i) and i + 2 < line_end and not text[i + 2].isspace():
-            delim = text[i:i + 2]
-            boundary = delim == "__"
-            if delim not in missing_delims and (
-                    not boundary or i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-                close = _find_delim(text, i + 2, delim, word_boundary=boundary, eol=line_end)
-                if close != -1:
-                    flush()
-                    parts.append("<b>" + inline_markup(text[i + 2:close], links=links, _depth=_depth + 1) + "</b>")
-                    i = close + 2
-                    continue
-                missing_delims.add(delim)
-        # Italic *...* or _..._
-        if ch in ("*", "_") and i + 1 < line_end and text[i + 1] != ch and not text[i + 1].isspace():
-            boundary = ch == "_"
-            if ch not in missing_delims and (
-                    not boundary or i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-                close = _find_delim(text, i + 1, ch, word_boundary=boundary, eol=line_end)
-                if close != -1:
-                    flush()
-                    parts.append("<i>" + inline_markup(text[i + 1:close], links=links, _depth=_depth + 1) + "</i>")
-                    i = close + 1
-                    continue
-                missing_delims.add(ch)
+                parts.append(f"<{tag}>" + render(text[start:end]) + f"</{tag}>")
+            continue
+        if ch == "&" and (match := _ENTITY.match(text, i)):
+            buf.append(unescape(match[0]))
+            i = match.end()
+            continue
+        if ch in "*_~":
+            end = i + 1
+            while end < len(text) and text[end] == ch:
+                end += 1
+            prev = text[i - 1] if i else " "
+            next_char = text[end] if end < len(text) else " "
+            prev_punct = not (prev.isalnum() or prev.isspace())
+            next_punct = not (next_char.isalnum() or next_char.isspace())
+            left = not next_char.isspace() and (not next_punct or prev.isspace() or prev_punct)
+            right = not prev.isspace() and (not prev_punct or next_char.isspace() or next_punct)
+            can_open = left and (ch != "_" or not right or prev_punct)
+            can_close = right and (ch != "_" or not left or next_punct)
+            flush()
+            parts.append(_Delimiter(ch, end - i, can_open, can_close))
+            i = end
+            continue
         buf.append(ch)
         i += 1
     flush()
-    return "".join(parts)
+    return _emphasis(parts)
 
 
 def _indent_level(prefix):
@@ -447,21 +532,33 @@ def table_cells(line):
         return []
     cells = []
     buf = []
+    split = False
     i = 0
     n = len(line)
+    spans = _code_spans(line) if "`" in line else {}
     while i < n:
         ch = line[i]
-        if ch == "\\" and i + 1 < n and line[i + 1] in ("|", "\\"):
+        if span := spans.get(i):
+            end = span[2]
+            buf.append(line[i:end].replace(r"\|", "|"))
+            i = end
+            continue
+        if ch == "\\" and i + 1 < n and line[i + 1] in ("|", "\\", "`"):
+            if line[i + 1] == "`":
+                buf.append(ch)
             buf.append(line[i + 1])
             i += 2
             continue
         if ch == "|":
+            split = True
             cells.append("".join(buf).strip())
             buf.clear()
             i += 1
             continue
         buf.append(ch)
         i += 1
+    if not split:
+        return []
     cells.append("".join(buf).strip())
     if line.startswith("|"):
         cells.pop(0)
@@ -480,9 +577,13 @@ def table_cells(line):
 def markdown_tables(text, streaming=False):
     """Split prose into pipe tables and text once the delimiter line is complete."""
     lines = text.split("\n")
+    protected = _list_fence_lines(lines)
     stable = len(lines) - int(streaming)
     start = index = 0
     while index + 1 < stable:
+        if index in protected or index + 1 in protected or QUOTE_LINE.match(lines[index]):
+            index += 1
+            continue
         header = table_cells(lines[index])
         rule = table_cells(lines[index + 1])
         if not (header and len(header) == len(rule) and all(TABLE_RULE.fullmatch(c) for c in rule)):
@@ -491,15 +592,24 @@ def markdown_tables(text, streaming=False):
         prose = "\n".join(lines[start:index]).strip("\n")
         if prose:
             yield None, prose
+        alignments = tuple(
+            0.5 if cell.startswith(":") and cell.endswith(":") else
+            0.0 if cell.startswith(":") else 1.0 if cell.endswith(":") else None
+            for cell in rule
+        )
         rows = [header]
         index += 2
+        columns = len(header)
         while index < stable:
             row = table_cells(lines[index])
-            if len(row) != len(header):
+            if not row or index in protected or QUOTE_LINE.match(lines[index]):
                 break
-            rows.append(row)
+            rows.append((row + [""] * max(0, columns - len(row)))[:columns])
             index += 1
-        yield TABLE, rows
+        yield TABLE, MarkdownTable(rows, alignments)
+        # A partial pipe-delimited row belongs to this table once its newline arrives.
+        if index == stable < len(lines) and lines[index].lstrip().startswith("|"):
+            index += 1
         start = index
     prose = "\n".join(lines[start:]).strip("\n")
     if prose:
@@ -513,7 +623,8 @@ def markdown_blocks(text, streaming=False):
             yield kind, content
             continue
         lines = content.split("\n")
-        stable = len(lines) - int(streaming)
+        protected = _list_fence_lines(lines)
+        stable = len(lines) - int(streaming and text.endswith(content))
         prose = []
 
         def emit_prose():
@@ -525,6 +636,22 @@ def markdown_blocks(text, streaming=False):
         index = 0
         while index < len(lines):
             line = lines[index]
+            if index in protected:
+                prose.append(line)
+                index += 1
+                continue
+            if (index < stable and prose and prose[-1].strip() and (match := SETEXT_LINE.match(line))
+                    and not _heading_match(prose[-1])
+                    and not any(pattern.match(prose[-1]) for pattern in (BULLET_LINE, NUMBERED_LINE))):
+                title = []
+                while prose and prose[-1].strip() and not (
+                        _heading_match(prose[-1]) or BULLET_LINE.match(prose[-1])
+                        or NUMBERED_LINE.match(prose[-1])):
+                    title.append(prose.pop().strip())
+                yield from emit_prose()
+                yield HEADING, (1 if match[1][0] == "=" else 2, " ".join(reversed(title)))
+                index += 1
+                continue
             if index < stable and RULE_LINE.match(line):
                 yield from emit_prose()
                 yield RULE, ""
@@ -563,7 +690,16 @@ def split_prose_blocks(text):
             items.clear()
 
     lines = text.split("\n")
+    protected = _list_fence_lines(lines)
+    indent = 0
     for idx, line in enumerate(lines):
+        if items and idx in protected:
+            level, kind, marker, body = items[-1]
+            items[-1] = (level, kind, marker, body + "\n" + line.expandtabs(4)[indent:])
+            continue
+        list_match = _list_marker(line.expandtabs(4))
+        if list_match:
+            indent = list_match.start(list_match.lastindex)
         if heading := _heading_match(line):
             yield from flush_para()
             yield from flush_list()
@@ -581,10 +717,16 @@ def split_prose_blocks(text):
             items.append((_indent_level(match[1]), "ordered", match[2], match[3]))
         elif not line.strip():
             yield from flush_para()
-            # Keep a single blank line inside a list if another list item follows immediately.
             nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
-            if items and not (TASK_LINE.match(nxt) or BULLET_LINE.match(nxt) or NUMBERED_LINE.match(nxt)):
-                yield from flush_list()
+            if items and not _list_marker(nxt):
+                if nxt.expandtabs(4).startswith(" " * indent):
+                    level, kind, marker, body = items[-1]
+                    items[-1] = (level, kind, marker, body + "\n")
+                else:
+                    yield from flush_list()
+        elif items and line.expandtabs(4).startswith(" " * indent):
+            level, kind, marker, body = items[-1]
+            items[-1] = (level, kind, marker, body + "\n" + line.expandtabs(4)[indent:])
         else:
             yield from flush_list()
             para.append(line)
@@ -694,22 +836,37 @@ class SelectableLabel(Gtk.Label):
         Gtk.Label.do_snapshot(self, snapshot)
 
 
-def selectable(*styles):
+def selectable(*styles, **properties):
     return SelectableLabel(selectable=True, wrap=True, xalign=0, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                           css_classes=list(styles))
+                           css_classes=list(styles), **properties)
 
 
-VISUAL_HINT = """
+LEGACY_VISUAL_HINT = """
 
 [Launcher GUI formatting preference, unless the user requests otherwise: Keep simple replies short. For comparisons, numeric charts or procedures, include a fenced ```hermes-html block with one plain element: <table><tr><th>Label</th><th>Value</th></tr><tr><td>A</td><td>12</td></tr></table>, or <ol><li>First step</li><li>Next step</li></ol>. For bars use <table data-view="bars"> with two columns, units in the header and nonnegative numbers only in column two. Use real data only. Text only in cells, escape ampersands, no styles or scripts. Max 20 rows and 6 columns.]"""
+VISUAL_HINT = """
+
+[Launcher GUI formatting preference, unless the user requests otherwise: Use Markdown tables for comparisons and numbered lists for procedures. For a bar chart with real numeric data, use a fenced hermes-html block with <table data-view="bars">, two columns and units in the value header. Use <th> for headers, <td> for cells, and only nonnegative numbers in the second column. Use plain text, escape ampersands, and keep it to 20 rows.]"""
+
+
+def strip_visual_hint(text):
+    for hint in (VISUAL_HINT, LEGACY_VISUAL_HINT, LEGACY_VISUAL_HINT.replace("Launcher GUI", "Hermes GUI")):
+        if text.endswith(hint):
+            return text.removesuffix(hint)
+    return text
+
+
+@dataclass
+class LegacyCell:
+    markup: str
 
 
 def visual_data(body):
-    """Decode a small inert HTML subset. No browser, resource loading or markup in cells."""
+    """Decode a small inert HTML subset without loading resources."""
     if len(body) > 16000 or "<!" in body or "<?" in body:
         return None
     try:
-        root = ET.fromstring(body)
+        root = ET.fromstring(re.sub(r"<br\s*>", "<br/>", body))
     except (ET.ParseError, ValueError):
         return None
 
@@ -719,24 +876,57 @@ def visual_data(body):
     def leaf(node, tag):
         return node.tag == tag and not node.attrib and not len(node) and bool((node.text or "").strip())
 
+    styles = {"b": ("<b>", "</b>"), "strong": ("<b>", "</b>"), "i": ("<i>", "</i>"),
+              "em": ("<i>", "</i>"), "code": (CODE, "</span>"),
+              "sub": ("<sub>", "</sub>"), "sup": ("<sup>", "</sup>")}
+
+    def cell_markup(node, depth=0):
+        if node.attrib or depth >= MAX_INLINE_DEPTH:
+            return None
+        parts = [GLib.markup_escape_text(node.text or "")]
+        for child in node:
+            if child.tag == "br" and not (child.attrib or child.text or len(child)):
+                parts.append("\n")
+            elif child.tag in styles and (inner := cell_markup(child, depth + 1)) is not None:
+                opening, closing = styles[child.tag]
+                parts.extend((opening, inner, closing))
+            else:
+                return None
+            parts.append(GLib.markup_escape_text(child.tail or ""))
+        return "".join(parts)
+
     if not container(root) or not 1 <= len(root) <= 20:
         return None
     if root.tag == "ol" and not root.attrib and all(leaf(c, "li") for c in root):
         return "steps", [[c.text.strip()] for c in root]
     if root.tag != "table" or root.attrib not in ({}, {"data-view": "bars"}):
         return None
-    if len(root) < 2 or not 1 <= len(root[0]) <= 6:
+    table_rows = []
+    for node in root:
+        if node.tag in ("thead", "tbody") and not root.attrib and not node.attrib and container(node):
+            table_rows.extend(node)
+        else:
+            table_rows.append(node)
+    if not 2 <= len(table_rows) <= 20 or not 1 <= len(table_rows[0]) <= 6:
         return None
     rows = []
-    for i, row in enumerate(root):
-        if row.tag != "tr" or row.attrib or not container(row) or len(row) != len(root[0]):
+    for i, row in enumerate(table_rows):
+        if row.tag != "tr" or row.attrib or not container(row) or len(row) != len(table_rows[0]):
             return None
-        if not all(leaf(cell, "td" if i else "th") for cell in row):
-            return None
-        rows.append([cell.text.strip() for cell in row])
+        values = []
+        for cell in row:
+            if cell.tag != ("td" if i else "th") or cell.attrib:
+                return None
+            if not len(cell):
+                values.append((cell.text or "").strip())
+            elif not root.attrib and (markup := cell_markup(cell)) is not None:
+                values.append(LegacyCell(markup.strip()))
+            else:
+                return None
+        rows.append(values)
     if root.attrib:
-        if len(rows[0]) != 2 or not all(re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,12})?", r[1])
-                                        for r in rows[1:]):
+        if (len(rows[0]) != 2 or not all(all(row) for row in rows)
+                or not all(re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,12})?", r[1]) for r in rows[1:])):
             return None
         return "bars", rows
     return "table", rows
@@ -782,13 +972,13 @@ ALERT_META = {
 
 _LANG_ALIASES = {
     "py": "python", "python": "python", "python3": "python",
-    "js": "c_like", "javascript": "c_like", "jsx": "c_like",
-    "ts": "c_like", "typescript": "c_like", "tsx": "c_like",
+    "js": "javascript", "javascript": "javascript", "jsx": "javascript",
+    "ts": "javascript", "typescript": "javascript", "tsx": "javascript",
     "rs": "c_like", "rust": "c_like", "go": "c_like",
     "c": "c_like", "cpp": "c_like", "h": "c_like", "hpp": "c_like",
-    "java": "c_like", "cs": "c_like", "css": "c_like",
+    "java": "c_like", "cs": "c_like", "css": "css",
     "sh": "shell", "bash": "shell", "zsh": "shell", "fish": "shell", "shell": "shell",
-    "json": "json", "yaml": "shell", "yml": "shell", "toml": "shell",
+    "json": "json", "yaml": "config", "yml": "config", "toml": "config",
     "sql": "sql", "diff": "diff", "patch": "diff",
 }
 
@@ -803,6 +993,7 @@ _KEYWORDS = {
     "shell": ("case|do|done|elif|else|esac|export|fi|for|function|if|in|local|readonly|return|"
               "select|then|time|until|while|true|false"),
     "json": "true|false|null",
+    "config": "true|false|null",
     "sql": ("SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|DROP|ALTER|"
             "JOIN|LEFT|RIGHT|INNER|ON|GROUP|BY|ORDER|LIMIT|AS|AND|OR|NOT|NULL|TRUE|FALSE"),
 }
@@ -813,20 +1004,27 @@ _TOKEN_REGEXES = {}
 def _token_regex(family):
     if family not in _TOKEN_REGEXES:
         parts = []
-        if family in ("python", "shell"):
+        if family in ("python", "shell", "config"):
             parts.append(r"(?P<comment>#[^\n]*)")
-        elif family == "c_like":
+        elif family in ("c_like", "javascript"):
             parts.append(r"(?P<comment>//[^\n]*|/\*[\s\S]*?(?:\*/|\Z))")
+        elif family == "css":
+            parts.append(r"(?P<comment>/\*[\s\S]*?(?:\*/|\Z))")
         elif family == "sql":
             parts.append(r"(?P<comment>--[^\n]*)")
-        parts.append(r'(?P<string>"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')')
-        if kw := _KEYWORDS.get(family):
-            flags = re.I if family == "sql" else 0
-            parts.append(rf"(?P<keyword>\b(?:{kw})\b)")
-            parts.append(r"(?P<number>\b\d+(?:\.\d+)?\b)")
-            _TOKEN_REGEXES[family] = re.compile("|".join(parts), flags)
-        else:
-            _TOKEN_REGEXES[family] = re.compile("|".join(parts))
+        strings = [r'"(?:\\.|[^"\\\n])*"', r"'(?:\\.|[^'\\\n])*'"]
+        if family in ("python", "config"):
+            strings.insert(0, r'''(?P<triple>"{3}|'{3})(?:\\[\s\S]|(?!(?P=triple))[^\\])*(?:(?P=triple)|\Z)''')
+        elif family == "javascript":
+            strings.insert(0, r"`(?:\\[\s\S]|[^`\\])*(?:`|\Z)")
+        parts.append("(?P<string>" + "|".join(strings) + ")")
+        keywords = _KEYWORDS.get("c_like" if family == "javascript" else family)
+        if family in ("css", "config"):
+            parts.append(r"(?P<key>(?<![-\w])[-\w]+(?=[ \t]*[:=]))")
+        if keywords:
+            parts.append(rf"(?P<keyword>\b(?:{keywords})\b)")
+        parts.append(r"(?P<number>\b\d+(?:\.\d+)?\b)")
+        _TOKEN_REGEXES[family] = re.compile("|".join(parts), re.I if family == "sql" else 0)
     return _TOKEN_REGEXES[family]
 
 
@@ -837,9 +1035,10 @@ def highlight_code(code, language):
         return GLib.markup_escape_text(code)
     dark = Adw.StyleManager.get_default().get_dark()
     palette = {
-        "comment": "#8b949e" if dark else "#57606a",
+        "comment": "#a6aeb8" if dark else "#57606a",
         "string": "#a5d6ff" if dark else "#0a3069",
         "keyword": "#ff7b72" if dark else "#cf222e",
+        "key": "#d2a8ff" if dark else "#6e40c9",
         "number": "#79c0ff" if dark else "#0550ae",
         "add": "#3fb950" if dark else "#1a7f37",
         "del": "#f85149" if dark else "#cf222e",
@@ -873,61 +1072,156 @@ def highlight_code(code, language):
     return "".join(out)
 
 
+class TableScroll(Gtk.ScrolledWindow):
+    """Measure the wrapping grid at the viewport width used during allocation."""
+
+    def __init__(self, grid):
+        super().__init__(child=grid, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                         vscrollbar_policy=Gtk.PolicyType.NEVER, overlay_scrolling=False)
+
+    def do_get_request_mode(self):
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, orientation, for_size):
+        if orientation == Gtk.Orientation.HORIZONTAL or self.get_child() is None:
+            minimum, natural, _, _ = Gtk.ScrolledWindow.do_measure(self, orientation, for_size)
+            return minimum, natural, -1, -1
+        grid = self.get_child().get_child()
+        min_width = grid.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        minimum, natural, _, _ = grid.measure(orientation, max(for_size, min_width))
+        if 0 <= for_size < min_width:
+            scroll_min, scroll_nat, _, _ = self.get_hscrollbar().measure(orientation, -1)
+            minimum += scroll_min
+            natural += scroll_nat
+        return minimum, natural, -1, -1
+
+
 class Visual(Gtk.Box):
-    def __init__(self, kind, rows, markdown=False, on_link=None):
-        is_md_table = markdown and kind == "table"
-        super().__init__(orientation=VERTICAL, spacing=4 if is_md_table else 8,
-                         css_classes=["md-table"] if is_md_table else ["visual"])
-        grid = Gtk.Grid(row_spacing=8 if kind == "steps" else 0, column_spacing=0 if is_md_table else 6)
+    def __init__(self, kind, rows, markdown=False, on_link=None, set_inline=None):
+        classes = ["reply-table"] if kind == "table" else ["visual"]
+        if markdown and kind == "table":
+            classes.append("md-table")
+        super().__init__(orientation=VERTICAL, spacing=4 if kind == "table" else 8, css_classes=classes)
+        grid = Gtk.Grid(row_spacing=8 if kind == "steps" else 0, column_spacing=6)
         if kind == "table":
-            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
-                                        vscrollbar_policy=Gtk.PolicyType.NEVER, child=grid)
-            self.append(scroll)
-        else:
-            self.append(grid)
+            grid.set_column_spacing(0)
+            grid.set_accessible_role(Gtk.AccessibleRole.TABLE)
+            self._table_grid = grid
+            self._table_rows = []
+            self._on_link = on_link
+            self._markdown = markdown
+            self._set_inline = set_inline
+            self.append(TableScroll(grid))
+            self.sync_table(rows)
+            self._add_copy(kind, self._table_text)
+            return
+        self.append(grid)
         if kind == "bars":
             peak = max(float(row[1]) for row in rows[1:]) or 1
         for i, row in enumerate(rows):
             if kind == "steps":
-                grid.attach(Gtk.Label(label=str(i+1), valign=Gtk.Align.START, css_classes=["node"]), 0, i, 1, 1)
-            elif kind == "bars" and i:
-                bar = Gtk.ProgressBar(fraction=float(row[1])/peak, hexpand=True,
-                                      valign=Gtk.Align.CENTER)
+                grid.attach(Gtk.Label(label=str(i + 1), valign=Gtk.Align.START, css_classes=["node"]),
+                            0, i, 1, 1)
+            elif i:
+                bar = Gtk.ProgressBar(fraction=float(row[1]) / peak, hexpand=True, valign=Gtk.Align.CENTER)
                 bar.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.VALUE_TEXT],
                                     [f"{row[0]} ({rows[0][1]})", row[1]])
                 grid.attach(bar, 1, i, 1, 1)
             for j, value in enumerate(row):
-                cell = selectable("cell" if kind != "steps" else "answer")
-                if is_md_table:
-                    cell.set_valign(Gtk.Align.START)
+                cell = selectable("answer" if kind == "steps" else "cell")
+                cell.set_text(value)
+                cell.set_hexpand(kind == "steps")
+                cell.set_max_width_chars(60 if kind == "steps" else 24)
+                if kind == "steps":
+                    cell._sel_meta = ("list", id(grid), f"{i + 1}. ")
+                else:
+                    if not i:
+                        cell.add_css_class("heading")
+                    cell.set_xalign(float(bool(j)))
+                col = 1 if kind == "steps" else j * 2
+                grid.attach(cell, col, i, 1, 1)
+        text = "\n".join(f"{i + 1}. {r[0]}" if kind == "steps" else "\t".join(r)
+                         for i, r in enumerate(rows))
+        self._add_copy(kind, lambda: text)
+
+    def _add_copy(self, kind, content):
+        actions = Gtk.Box(halign=Gtk.Align.END, css_classes=["answer-actions"])
+        actions.append(CopyButton("Copy " + kind, content, "caption"))
+        self.append(actions)
+
+    def _table_text(self):
+        return "\n".join("\t".join(cell.get_text().replace("\n", " ").replace("\t", " ") for cell in cells)
+                         for _, cells in self._table_rows)
+
+    def sync_table(self, data):
+        grid = self._table_grid
+        rows = data.rows if isinstance(data, MarkdownTable) else data
+        columns = len(rows[0])
+        explicit = data.alignments if isinstance(data, MarkdownTable) else (None,) * columns
+        current = self._table_rows
+        while current and (len(current) > len(rows) or len(current[0][1]) != columns):
+            _, cells = current.pop()
+            for cell in cells:
+                grid.remove(cell)
+
+        for i, values in enumerate(rows):
+            if i < len(current):
+                previous, cells = current[i]
+                if previous == values:
+                    continue
+            else:
+                previous = [None] * columns
+                cells = []
+                for j in range(columns):
+                    role = Gtk.AccessibleRole.CELL if i else Gtk.AccessibleRole.COLUMN_HEADER
+                    cell = selectable("cell", accessible_role=role, yalign=0, max_width_chars=60)
+                    if not i:
+                        cell.add_css_class("heading")
                     if j == 0:
                         cell.add_css_class("col-first")
-                    if j == len(row) - 1:
+                    if j == columns - 1:
                         cell.add_css_class("col-last")
-                if markdown:
-                    if on_link:
-                        cell.connect("activate-link", on_link)
+                    if self._on_link:
+                        cell.connect("activate-link", self._on_link)
+                    cell._sel_meta = ("table", id(grid), i)
+                    cell.update_relation([Gtk.AccessibleRelation.ROW_INDEX, Gtk.AccessibleRelation.COL_INDEX],
+                                         [i + 1, j + 1])
+                    grid.attach(cell, j, i, 1, 1)
+                    cells.append(cell)
+                current.append((values, cells))
+            for cell, value, old in zip(cells, values, previous):
+                if value == old:
+                    continue
+                if self._set_inline:
+                    self._set_inline(cell, value)
+                elif self._markdown:
                     cell.set_markup(inline_markup(value, links=True))
+                elif isinstance(value, LegacyCell):
+                    cell.set_markup(value.markup)
                 else:
                     cell.set_text(value)
-                cell.set_hexpand(kind != "bars")
-                cell.set_max_width_chars(24 if kind == "bars" else 60)
-                if kind == "table":
-                    cell.set_width_chars(min(12, max(len(r[j]) for r in rows)))
-                if kind != "steps" and not i:
-                    cell.add_css_class("heading")
-                if (kind == "bars" and j) or (kind == "table" and re.fullmatch(r"[+-]?[\d.,]+%?", value)):
-                    cell.set_xalign(1)
-                if kind == "table":
-                    cell._sel_meta = ("table", id(grid), i)
-                elif kind == "steps":
-                    cell._sel_meta = ("list", id(grid), f"{i + 1}. ")
-                col = {"steps": 1, "bars": j*2, "table": j}[kind]
-                grid.attach(cell, col, i, 1, 1)
-        text = "\n".join(f"{i+1}. {r[0]}" if kind == "steps" else "\t".join(r) for i, r in enumerate(rows))
-        actions = Gtk.Box(halign=Gtk.Align.END, css_classes=["answer-actions"])
-        actions.append(CopyButton("Copy " + kind, lambda: text, "caption"))
-        self.append(actions)
+            current[i] = values, cells
+
+        grid.update_relation([Gtk.AccessibleRelation.ROW_COUNT, Gtk.AccessibleRelation.COL_COUNT],
+                             [len(rows), columns])
+        for j, alignment in enumerate(explicit):
+            cells = [cells[j] for _, cells in current]
+            lengths = [max(map(len, cell.get_text().split("\n"))) for cell in cells]
+            width = max(lengths)
+            if alignment is None:
+                values = [cell.get_text().strip() for cell in cells[1:] if cell.get_text().strip()]
+                alignment = float(bool(values) and all(_NUMBER_CELL.fullmatch(value) for value in values))
+            for i, cell in enumerate(cells):
+                cell.set_xalign(alignment)
+                cell.set_hexpand(width >= 16)
+                cell.set_width_chars(min(12, max(1, width)))
+                if i == len(cells) - 1 and i:
+                    cell.add_css_class("row-last")
+                else:
+                    cell.remove_css_class("row-last")
+
+
+_NUMBER_CELL = re.compile(r"[+−-]?(?:\d[\d,.]*|\.\d+)%?")
 
 
 class CodeBlock(Gtk.Box):
@@ -1374,7 +1668,7 @@ class SelectionManager:
         anchor_idx, anchor_char, exact = loc
         anchor_lbl = entries[anchor_idx]
         marker_row = self._picked_marker_row(start_x, start_y)
-        started_on_marker = marker_row is not None and anchor_lbl.get_parent() is marker_row
+        started_on_marker = marker_row is not None and anchor_lbl.is_ancestor(marker_row)
         if started_on_marker:
             anchor_char = 0
         self.clear_selection(keep=anchor_lbl if exact else None)
@@ -1496,11 +1790,15 @@ class SelectionManager:
 
 
 class AnswerView(Gtk.Box):
-    def __init__(self, text, notice, host=None, replay=False):
+    def __init__(self, text, notice, host=None, replay=False, base_dir=None):
         self.host = host
         super().__init__(orientation=VERTICAL, spacing=8,
                          css_classes=["answer-view", "arrive"] if not text else ["answer-view"])
         self.notice = notice
+        self.base_dir = base_dir
+        self._file_lookup = lru_cache(maxsize=128)(existing_local_path)
+        self._pending_file_links = WeakKeyDictionary()
+        self._streaming = False
         self.files = {}
         self.parts = []
         self._own_selection = None
@@ -1520,51 +1818,155 @@ class AnswerView(Gtk.Box):
             if not managed:
                 self._own_selection = SelectionManager(self)
 
-    def _linked_label(self, *styles):
-        lbl = selectable(*styles)
+    def _linked_label(self, *styles, **properties):
+        lbl = selectable(*styles, **properties)
         lbl.connect("activate-link", self.activate_link)
         return lbl
 
-    def _sync_list(self, box, items):
-        rows = getattr(box, "_items", None)
-        if rows is None:
-            rows = box._items = []
-        group_id = id(box)
+    def _set_inline(self, label, text, flow=False):
+        self._pending_file_links.pop(label, None)
+
+        def defer_file_lookup(_path):
+            self._pending_file_links[label] = (text, flow)
+            return None
+
+        lookup = defer_file_lookup if self._streaming else self._file_lookup
+        label.set_markup(inline_markup(text, links=True, flow=flow, file_lookup=lookup,
+                                       base_dir=self.base_dir))
+
+    def _fragment(self, *, spacing=6):
+        box = Gtk.Box(orientation=VERTICAL, spacing=spacing, hexpand=True)
+        box._blocks = []
+        return box
+
+    def _sync_fragment(self, box, text, depth, streaming=False):
+        if depth >= MAX_BLOCK_DEPTH:
+            parts = [(None, text)] if text else []
+        else:
+            source = list(blocks(text, streaming=streaming))
+            parts = list(answer_blocks(source, streaming=streaming, ends_with_newline=text.endswith("\n")))
+        self._sync_blocks(box, box._blocks, parts, streaming, depth)
+
+    def _sync_list(self, box, items, streaming, depth):
+        rows = box._items
         for idx, item in enumerate(items):
             level, kind, marker, text = item
-            prefix = f"{'  ' * level}{marker} "
             if idx < len(rows):
-                row, mark, body, prev = rows[idx]
-                if prev == item:
-                    continue
-                if prev[0] != level:
+                row, mark, body, previous = rows[idx]
+                if previous[0] != level:
+                    box._markers[previous[0]].remove_widget(mark)
+                    box._markers[level].add_widget(mark)
                     row.set_margin_start(level * 16)
-                if prev[1] != kind:
+                if previous[1] != kind:
                     mark.set_css_classes(["md-marker", f"md-marker-{kind}"])
-                if prev[2] != marker:
+                if previous[2] != marker:
                     mark.set_label(marker)
-                if prev[3] != text:
-                    body.set_markup(inline_markup(text, links=True))
-                body._sel_meta = ("list", group_id, prefix)
-                rows[idx] = (row, mark, body, item)
             else:
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
-                              margin_start=level * 16, css_classes=["md-li"])
-                mark = Gtk.Label(label=marker, valign=Gtk.Align.START, xalign=0,
+                row = Gtk.Box(spacing=8, margin_start=level * 16, css_classes=["md-li"])
+                mark = Gtk.Label(label=marker, valign=Gtk.Align.START, xalign=1,
                                  css_classes=["md-marker", f"md-marker-{kind}"])
-                body = self._linked_label("answer")
-                body.set_hexpand(True)
-                body.set_markup(inline_markup(text, links=True))
-                body._sel_meta = ("list", group_id, prefix)
+                box._markers[level].add_widget(mark)
+                body = self._fragment()
                 row.append(mark)
                 row.append(body)
                 box.append(row)
-                rows.append((row, mark, body, item))
+                rows.append(None)
+            self._sync_fragment(body, text, depth + 1, streaming and idx == len(items) - 1)
+            if isinstance(first := body.get_first_child(), SelectableLabel):
+                first._sel_meta = ("list", id(box), f"{'  ' * level}{marker} ")
+            rows[idx] = (row, mark, body, item)
         while len(rows) > len(items):
-            box.remove(rows.pop()[0])
+            row, mark, _, (level, *_) = rows.pop()
+            box._markers[level].remove_widget(mark)
+            box.remove(row)
+
+    def _make_block(self, lang, body):
+        if lang is CARD:
+            source = CodeBlock()
+            source.set_code("HTML", body)
+            return Card(self.host, body, source)
+        if lang is TABLE:
+            return Visual("table", body, markdown=True, on_link=self.activate_link, set_inline=self._set_inline)
+        if lang is RULE:
+            return Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL, css_classes=["md-rule"])
+        if lang is QUOTE:
+            quote_box = self._fragment()
+            quote_box.add_css_class("md-quote")
+            return quote_box
+        if lang is ALERT:
+            icon_name, title = ALERT_META[body[0]]
+            widget = Gtk.Box(orientation=VERTICAL, spacing=4,
+                             css_classes=["md-alert", f"md-alert-{body[0]}"])
+            head = Gtk.Box(spacing=6, css_classes=["md-alert-title"])
+            head.append(Gtk.Image(icon_name=icon_name, pixel_size=15))
+            head.append(Gtk.Label(label=title, xalign=0))
+            widget.append(head)
+            widget.append(self._fragment())
+            return widget
+        if lang is HEADING:
+            level = body[0]
+            widget = self._linked_label("answer", f"md-h{level}", accessible_role=Gtk.AccessibleRole.HEADING)
+            widget.update_property([Gtk.AccessibleProperty.LEVEL], [level])
+            return widget
+        if lang is LIST:
+            widget = Gtk.Box(orientation=VERTICAL, spacing=4, css_classes=["md-list"])
+            widget._items = []
+            widget._markers = tuple(Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in range(4))
+            return widget
+        if lang is None:
+            return self._linked_label("answer")
+        if lang is PENDING:
+            widget = selectable("answer")
+            widget.set_text("Preparing visual…")
+            return widget
+        if lang == "hermes-html" and (data := visual_data(body)):
+            return Visual(*data)
+        return CodeBlock()
+
+    def _sync_blocks(self, container, previous, parts, streaming, depth=0):
+        for i, (lang, body) in enumerate(parts):
+            old = previous[i][1] if i < len(previous) else None
+            tail_streaming = streaming and i == len(parts) - 1
+            if old == (lang, body, tail_streaming):
+                continue
+            if old is not None:
+                widget = previous[i][0]
+                if (lang != old[0] or lang in ("hermes-html", CARD) and body != old[1]
+                        or (lang in (HEADING, ALERT) and body[0] != old[1][0])):
+                    while len(previous) > i:
+                        container.remove(previous.pop()[0])
+                    old = None
+            if old is None:
+                widget = self._make_block(lang, body)
+                child_before = previous[i - 1][0] if i else None
+                container.insert_child_after(widget, child_before)
+                previous.append((widget, None))
+
+            if lang is TABLE and old is not None and body != old[1]:
+                widget.sync_table(body)
+            elif lang is None and (old is None or body != old[1]):
+                self._set_inline(widget, body, flow=True)
+            elif lang is HEADING and (old is None or body != old[1]):
+                self._set_inline(widget, body[1], flow=True)
+            elif lang is LIST:
+                self._sync_list(widget, body, tail_streaming, depth)
+            elif lang is QUOTE:
+                self._sync_fragment(widget, body, depth + 1, tail_streaming)
+            elif lang is ALERT:
+                fragment = widget.get_last_child()
+                fragment.set_visible(bool(body[1]))
+                self._sync_fragment(fragment, body[1], depth + 1, tail_streaming)
+            elif isinstance(widget, CodeBlock) and (old is None or body != old[1]):
+                widget.set_code(lang, body)
+            previous[i] = widget, (lang, body, tail_streaming)
+        while len(previous) > len(parts):
+            container.remove(previous.pop()[0])
 
     def render(self, text, streaming=False, completed=False, replay=False):
         # Replies grow by appending tokens. Preserve selections and copy feedback in earlier blocks.
+        self._streaming = streaming
+        if not streaming:
+            self._file_lookup.cache_clear()
         source_parts = list(blocks(text, streaming=streaming))
         if self.host and (completed or replay) and not streaming:
             candidates = [i for i, (lang, _) in enumerate(source_parts) if lang == "hermes-ui"]
@@ -1575,73 +1977,13 @@ class AnswerView(Gtk.Box):
                     source_parts[index] = CARD, body
         parts = list(answer_blocks(source_parts, streaming=streaming,
                                    ends_with_newline=text.endswith("\n")))
-        for i, (lang, body) in enumerate(parts):
-            if i < len(self.parts):
-                widget, old = self.parts[i]
-                if old == (lang, body):
-                    continue
-                if (lang in ("hermes-html", CARD, TABLE, RULE) or lang != old[0]
-                        or (lang is HEADING and body[0] != old[1][0])
-                        or (lang is ALERT and body[0] != old[1][0])):
-                    while len(self.parts) > i:
-                        self.remove(self.parts.pop()[0])
-            if i == len(self.parts):
-                data = visual_data(body) if lang == "hermes-html" else None
-                if lang is CARD:
-                    source = CodeBlock()
-                    source.set_code("HTML", body)
-                    widget = Card(self.host, body, source)
-                elif lang is TABLE:
-                    widget = Visual("table", body, markdown=True, on_link=self.activate_link)
-                elif lang is RULE:
-                    widget = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL, css_classes=["md-rule"])
-                elif lang is QUOTE:
-                    widget = Gtk.Box(orientation=VERTICAL, css_classes=["md-quote"])
-                    widget.append(self._linked_label("answer"))
-                elif lang is ALERT:
-                    alert_kind, _ = body
-                    icon_name, title = ALERT_META[alert_kind]
-                    widget = Gtk.Box(orientation=VERTICAL, spacing=4,
-                                     css_classes=["md-alert", f"md-alert-{alert_kind}"])
-                    head = Gtk.Box(spacing=6, css_classes=["md-alert-title"])
-                    head.append(Gtk.Image(icon_name=icon_name, pixel_size=15))
-                    head.append(Gtk.Label(label=title, xalign=0))
-                    widget.append(head)
-                    widget.append(self._linked_label("answer"))
-                elif lang is HEADING:
-                    widget = self._linked_label("answer", f"md-h{min(body[0], 6)}")
-                elif lang is LIST:
-                    widget = Gtk.Box(orientation=VERTICAL, spacing=4, css_classes=["md-list"])
-                elif data:
-                    widget = Visual(*data)
-                elif lang is PENDING:
-                    widget = selectable("answer")
-                elif lang is None:
-                    widget = self._linked_label("answer")
-                else:
-                    widget = CodeBlock()
-                self.append(widget)
-                self.parts.append((widget, None))
-            if lang is PENDING:
-                widget.set_text("Preparing visual…")
-            elif lang is None:
-                widget.set_markup(inline_markup(body, links=True))
-            elif lang is HEADING:
-                widget.set_markup(inline_markup(body[1], links=True))
-            elif lang is LIST:
-                self._sync_list(widget, body)
-            elif lang is QUOTE:
-                widget.get_first_child().set_markup(prose_markup(body, links=True))
-            elif lang is ALERT:
-                body_lbl = widget.get_last_child()
-                body_lbl.set_visible(bool(body[1]))
-                if body[1]:
-                    body_lbl.set_markup(prose_markup(body[1], links=True))
-            elif isinstance(widget, CodeBlock):
-                widget.set_code(lang, body)
-            self.parts[i] = widget, (lang, body)
-        while len(self.parts) > len(parts):
-            self.remove(self.parts.pop()[0])
+        self._sync_blocks(self, self.parts, parts, streaming and not text.endswith("\n"))
+        if not streaming:
+            # Local paths can live on slow mounts. Resolve them once the reply has settled.
+            for label, (source, flow) in list(self._pending_file_links.items()):
+                if label.is_ancestor(self):
+                    self._set_inline(label, source, flow)
+            self._pending_file_links.clear()
 
         paths = [] if streaming else reply_files(source_parts)
         for path in list(self.files):
@@ -1814,7 +2156,8 @@ class ToolRun(Gtk.Box):
 
 class Answers:
     def answer_view(self, text="", replay=False):
-        return AnswerView(text, self.notice, self.card_host, replay)
+        return AnswerView(text, self.notice, self.card_host, replay,
+                          base_dir=None if replay else self.backend.cwd)
 
     def update_tool(self, call):
         ident = call["toolCallId"]

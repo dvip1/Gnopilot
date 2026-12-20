@@ -1,6 +1,7 @@
 """Answer renderer regressions. Widget tests run when a display is available."""
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
@@ -16,9 +17,9 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from gnopilot.answers import (AnswerView, CodeBlock, FILE_SCHEME, QUOTE, RULE, SelectionManager, TABLE,
-                              TOOL_OUTPUT_LIMIT, Tool, Visual, inline_markup, markdown_blocks, markdown_tables,
-                              markup, prose_markup)
+from gnopilot.answers import (AnswerView, CodeBlock, FILE_SCHEME, MarkdownTable, QUOTE, RULE, SelectionManager,
+                              TABLE, TOOL_OUTPUT_LIMIT, Tool, Visual, highlight_code, inline_markup,
+                              markdown_blocks, markdown_tables, markup, prose_markup, visual_data)
 
 
 class MarkdownTests(unittest.TestCase):
@@ -33,9 +34,44 @@ class MarkdownTests(unittest.TestCase):
         self.assertEqual(list(markdown_tables(heading, streaming=True)), [(None, heading)])
         table = heading + "|\n| x \\| y | <tag> |\n| partial"
         self.assertEqual(list(markdown_tables(table, streaming=True)),
-                         [(TABLE, [["A", "B"], ["x | y", "<tag>"]]), (None, "| partial")])
+                         [(TABLE, MarkdownTable([["A", "B"], ["x | y", "<tag>"]], (None, 0.5)))])
         mismatched = "| A | B |\n| --- |"
         self.assertEqual(list(markdown_tables(mismatched)), [(None, mismatched)])
+
+    def test_table_handles_code_pipes_ragged_rows_and_alignment(self):
+        source = "| A | B | C |\n| :--- | :---: | ---: |\n| `a | b` | short |\n| x | y | z | extra |"
+        self.assertEqual(list(markdown_tables(source)), [
+            (TABLE, MarkdownTable([["A", "B", "C"], ["`a | b`", "short", ""], ["x", "y", "z"]],
+                                  (0.0, 0.5, 1.0)))])
+
+    def test_inline_flow_emphasis_autolinks_and_safe_tags(self):
+        source = (
+            "**foo *bar*** and ***foo** bar*, plus **across\nlines**.  \n"
+            "[my\nlink](https://example.com) <https://example.net> https://example.org/a(b). "
+            "[code ``]``](https://example.com) ![Sun](https://example.com/sun.png) "
+            "CO<sub>2</sub> &mdash; 10<sup>2</sup><br><script>"
+        )
+        result = inline_markup(source, links=True, flow=True)
+        self.assertIn("<b>foo <i>bar</i></b> and <i><b>foo</b> bar</i>", result)
+        self.assertIn("<b>across lines</b>.\n", result)
+        self.assertIn('<a href="https://example.com">my link</a>', result)
+        self.assertIn('<a href="https://example.net">https://example.net</a>', result)
+        self.assertIn('href="https://example.org/a(b)"', result)
+        self.assertIn('href="https://example.com">code <span', result)
+        self.assertIn('<a href="https://example.com/sun.png">Sun</a>', result)
+        self.assertIn('CO<sub>2</sub> — 10<sup>2</sup>\n&lt;script&gt;', result)
+
+    def test_highlighter_keeps_comment_markers_inside_multiline_strings(self):
+        for language, code, marker in (
+            ("python", '"""one\n# two"""', "# two"), ("js", "`one\n// two`", "// two")
+        ):
+            with self.subTest(language=language):
+                colored = highlight_code(code, language)
+                self.assertEqual(colored.count("<span"), 1)
+                self.assertIn(marker, colored)
+        config = highlight_code("in: 1\nlocal: false", "yaml")
+        self.assertIn(">in</span>:", config)
+        self.assertIn(">local</span>:", config)
 
     def test_nested_inline_markdown_and_file_links(self):
         sample = (
@@ -59,8 +95,7 @@ class MarkdownTests(unittest.TestCase):
         self.assertIn("<b>1. <span", rendered)
 
     def test_existing_file_link_uses_safe_scheme_and_nonexistent_stays_unlinked(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as folder:
+        with TemporaryDirectory() as folder:
             real = Path(folder) / "demo.py"
             real.write_text("print(1)\n")
             linked = inline_markup(f"[demo.py]({real.as_uri()}#L1-L2)", links=True)
@@ -102,6 +137,21 @@ class AnswerWidgetTests(unittest.TestCase):
         view.render("[unfinished](https://example.com", streaming=True)
         self.assertNotIn("<a ", label.get_label())
 
+    def test_local_links_resolve_after_streaming_using_the_reply_directory(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "notes.txt"
+            with patch("gnopilot.answers.existing_local_path", return_value=path) as lookup:
+                view = AnswerView("", Mock(), base_dir=folder)
+                source = "[notes.txt](notes.txt) and [notes](./notes.txt)."
+                view.render(source, streaming=True)
+                label = view.get_first_child()
+                self.assertNotIn("<a ", label.get_label())
+                lookup.assert_not_called()
+                view.render(source)
+                self.assertIs(view.get_first_child(), label)
+                self.assertEqual(label.get_label().count(FILE_SCHEME), 2)
+                lookup.assert_called_once_with(path)
+
     def test_table_streaming_and_code_fences(self):
         source = "Intro\n\n| A | B |\n| --- | --- |\n| **x** | <i> |\n"
         view = AnswerView("", Mock())
@@ -114,6 +164,13 @@ class AnswerWidgetTests(unittest.TestCase):
         view.render(source + "\nMore", streaming=True)
         self.assertIs(view.get_first_child(), intro)
         self.assertIs(intro.get_next_sibling(), table)
+        cell = grid.get_child().get_child_at(0, 1)
+        view.render(source + "| new", streaming=True)
+        self.assertEqual(list(view), [intro, table])
+        view.render(source + "| new | row |\n", streaming=True)
+        self.assertIs(grid.get_child().get_child_at(0, 1), cell)
+        self.assertIs(intro.get_next_sibling(), table)
+        self.assertEqual(grid.get_child().get_child_at(0, 2).get_text(), "new")
         view.render("```md\n" + source + "```")
         self.assertIsInstance(view.get_first_child(), CodeBlock)
 
@@ -189,13 +246,105 @@ class AnswerWidgetTests(unittest.TestCase):
         self.assertEqual(first_row.get_margin_start(), 0)
         self.assertEqual(nested_row.get_margin_start(), 16)
         self.assertTrue(alert.has_css_class("md-alert-warning"))
-        self.assertEqual(alert.get_last_child().get_text(), "Watch out")
+        self.assertEqual(alert.get_last_child().get_first_child().get_text(), "Watch out")
         self.assertIsInstance(table, Visual)
         self.assertTrue(table.has_css_class("md-table"))
         self.assertFalse(table.has_css_class("visual"))
         grid = table.get_first_child().get_child().get_child()
         self.assertTrue(grid.get_child_at(0, 0).has_css_class("col-first"))
         self.assertTrue(grid.get_child_at(1, 0).has_css_class("col-last"))
+
+    def test_nested_blocks_and_task_continuation(self):
+        source = (
+            "Section title\n---\n\n"
+            "- [x] **First**\n  continued here.\n\n"
+            "    ```python\n    print('x')\n    ```\n- Next\n\n"
+            "> [!NOTE]\n> A paragraph.\n>\n> > Inner quote\n>\n"
+            "> | Name | Value |\n> | --- | --- |\n> | **X** | 1 |"
+        )
+        view = AnswerView(source, Mock())
+        heading, lst, alert = list(view)
+        self.assertEqual(heading.get_accessible_role(), Gtk.AccessibleRole.HEADING)
+        self.assertEqual(heading.get_text(), "Section title")
+        first, second = list(lst)
+        label, code = list(first.get_last_child())
+        self.assertEqual(label.get_text(), "First continued here.")
+        self.assertIsInstance(code, CodeBlock)
+        self.assertEqual(code.body.get_text(), "print('x')")
+        self.assertEqual(second.get_last_child().get_first_child().get_text(), "Next")
+        para, quote, table = list(alert.get_last_child())
+        self.assertEqual(para.get_text(), "A paragraph.")
+        self.assertEqual(quote.get_first_child().get_text(), "Inner quote")
+        self.assertIsInstance(table, Visual)
+
+    def test_table_copy_uses_rendered_cells_and_validates_legacy_markup(self):
+        view = AnswerView("| Left | Right |\n| :--- | ---: |\n| **bold**<br>line | [link](https://example.com) |",
+                          Mock())
+        table = view.get_first_child()
+        grid = table.get_first_child().get_child().get_child()
+        self.assertEqual(grid.get_accessible_role(), Gtk.AccessibleRole.TABLE)
+        self.assertEqual(grid.get_child_at(1, 0).get_xalign(), 1)
+        self.assertEqual(grid.get_child_at(1, 1).get_xalign(), 1)
+        self.assertEqual(grid.get_child_at(0, 1).get_yalign(), 0)
+        button = table.get_last_child().get_first_child()
+        clipboard = Mock()
+        with patch.object(button, "get_clipboard", return_value=clipboard):
+            button.emit("clicked")
+        clipboard.set.assert_called_once_with("Left\tRight\nbold line\tlink")
+        button.reset()
+
+        htm = ("<table><thead><tr><th>Name</th><th>Value</th></tr></thead>"
+               "<tbody><tr><td><b>One</b><br>two</td><td></td></tr></tbody></table>")
+        legacy = Visual(*visual_data(htm))
+        self.assertEqual(legacy._table_text(), "Name\tValue\nOne two\t")
+        self.assertIsNone(visual_data(htm.replace("<b>", "<b onclick='bad()'>")))
+        self.assertIsNone(visual_data(htm.replace("<b>One</b>", "<img/>")))
+
+    def test_table_wrap_geometry_and_overflow_under_mutter(self):
+        window = Gtk.Window(default_width=560, default_height=480)
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        window.set_child(scroller)
+        view = AnswerView("", Mock())
+        scroller.set_child(view)
+        short = "Several words in this cell show how text wraps"
+        wide = "More detailed instructions " * 6
+        classic = f"| # | Notes |\n| --- | --- |\n| 1 | {wide} |\n| 2 | {short} |"
+        labels = [f"Column {i}" for i in range(9)]
+        overflow = "\n".join("| " + " | ".join(row) + " |" for row in (
+            labels, ["---"] * len(labels), [short] * len(labels), ["x"] * len(labels)))
+        legacy = ("```hermes-html\n<table><tr><th>#</th><th>Notes</th></tr>"
+                  f"<tr><td>1</td><td>{wide}</td></tr><tr><td>2</td><td>{short}</td></tr></table>\n```")
+        view.render("\n\n".join((classic, legacy, overflow)))
+        window.present()
+        try:
+            loop = GLib.MainLoop()
+            GLib.timeout_add(120, lambda: (loop.quit(), GLib.SOURCE_REMOVE)[1])
+            loop.run()
+            for index, table in enumerate(view):
+                scroll = table.get_first_child()
+                grid = scroll.get_child().get_child()
+                columns = 9 if index == 2 else 2
+                with self.subTest(table=index):
+                    self.assertGreater(grid.get_width(), 100)
+                    adj = scroll.get_hadjustment()
+                    self.assertEqual(adj.get_upper() > adj.get_page_size(), index == 2)
+                    if index < 2:
+                        self.assertLess(grid.get_child_at(0, 1).get_width(), 64)
+                    for y in range(3):
+                        bottoms = []
+                        for x in range(columns):
+                            ok, rect = grid.get_child_at(x, y).compute_bounds(grid)
+                            self.assertTrue(ok)
+                            bottoms.append(rect.get_y() + rect.get_height())
+                        self.assertLessEqual(max(bottoms) - min(bottoms), 1)
+                    self.assertLessEqual(abs(grid.get_height() - max(bottoms)), 1)
+                    bar = scroll.get_hscrollbar()
+                    self.assertLessEqual(abs(scroll.get_height() - max(bottoms) - bar.get_height()), 1)
+                    if index == 2:
+                        adj.set_value(40)
+                        self.assertEqual(adj.get_value(), 40)
+        finally:
+            window.destroy()
 
     def test_code_block_highlight_and_wrap_toggle(self):
         src = '```py\ndef hi():\n    return "<x>" # note\n```'
