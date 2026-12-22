@@ -719,7 +719,8 @@ class Hermes:
     def disconnected(self, proc, message="Agent disconnected."):
         if proc is not self.process:
             return
-        self.unavailable = True
+        # An agent that worked and then crashed is still installed: the next message starts it again.
+        self.unavailable = not (self.initialized and self._command())
         if self.pending == "session/prompt":
             self.outcome_unknown = True
             self.fail("Outcome unknown. Check for completed actions before trying again.")

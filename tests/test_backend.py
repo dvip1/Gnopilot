@@ -246,6 +246,16 @@ class Contract(unittest.TestCase):
             self.assertEqual(self.events[-1][0], "error")
             c.receive(old, {"id": c.serial, "result": {"sessionId": "late"}})
             self.assertIsNone(c.session)
+        # A crash is not a missing agent: the next message may start it again.
+        c = self.client()
+        c.submit("crash")
+        self.until(lambda: c.process is None)
+        self.assertTrue(c.outcome_unknown)
+        self.assertFalse(c.unavailable)
+        c.submit("ok")
+        self.until(lambda: c.session)
+        self.assertFalse(c.unavailable or c.outcome_unknown)
+        c.close()
         for text, expected in (("auth", "Sign in to continue."), ("limit", "Usage limit")):
             c = self.client()
             c.submit(text)

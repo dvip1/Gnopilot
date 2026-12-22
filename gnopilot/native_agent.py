@@ -195,7 +195,7 @@ class NativeAgent:
         else:
             self.send(id=ident, result=result or {})
 
-    def update(self, kind, **fields):
+    def update(self, kind, /, **fields):  # Positional only: tool calls carry a "kind" field too.
         if self.session:
             self.send(method="session/update", params={"sessionId": self.session,
                       "update": {"sessionUpdate": kind, **fields}})

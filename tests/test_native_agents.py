@@ -32,7 +32,14 @@ def ctrl(ident, result=None):
 def notify(method, **params):
     emit(method=method, params={"threadId": session, **params})
 
+def codex_tool(ident, **item):
+    for state, method in (("inProgress", "item/started"), ("completed", "item/completed")):
+        notify(method, turnId="turn", item={"id":ident, "status":state, **item})
+
 def complete():
+    codex_tool("run", type="commandExecution", command="echo hello", cwd="/", aggregatedOutput="hello", exitCode=0)
+    codex_tool("change", type="fileChange", changes=[{"path":"/x/a.py","kind":{"type":"update"},"diff":""}])
+    codex_tool("web", type="webSearch", query="gnome")
     notify("item/agentMessage/delta", turnId="turn", itemId="text", delta="native answer")
     notify("item/completed", turnId="turn", item={"type":"agentMessage","id":"text","text":"native answer"})
     notify("turn/completed", turn={"id":"turn","status":"completed"})
@@ -105,6 +112,11 @@ for line in sys.stdin:
                  "tool_name":"Bash","tool_use_id":"tool","input":{"command":"echo hello"}})
         elif msg.get("type") == "control_response":
             assert msg["response"]["response"]["behavior"] in ("allow","deny")
+            for ident, name, given in (("run","Bash",{"command":"echo hello"}), ("read","Read",{"file_path":"/x/a.py"}),
+                                       ("change","Edit",{"file_path":"/x/a.py"}), ("web","WebSearch",{"query":"gnome"}),
+                                       ("other","TodoWrite",{"kind":"x"})):
+                emit(type="assistant",message={"content":[{"type":"tool_use","id":ident,"name":name,"input":given}]})
+                emit(type="user",message={"content":[{"type":"tool_result","tool_use_id":ident,"content":"hello"}]})
             emit(type="stream_event", event={"type":"message_start"})
             emit(type="stream_event", event={"type":"content_block_delta","delta":{"type":"text_delta","text":"native answer"}})
             emit(type="assistant",message={"content":[{"type":"text","text":"native answer"}]})
@@ -193,6 +205,16 @@ class NativeAgents(unittest.TestCase):
                     self.assertEqual(result["stopReason"], "end_turn")
                     self.assertEqual([u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk"],
                                      ["native answer"])
+                    # Each tool call names its kind, and reporting one never ends the connection.
+                    started = {u["toolCallId"]: u for u in updates if u["sessionUpdate"] == "tool_call"}
+                    done = {u["toolCallId"] for u in updates if u["sessionUpdate"] == "tool_call_update"
+                            and u["status"] == "completed"}
+                    kinds = {"run": "execute", "change": "edit", "web": None}
+                    if agent == "claude":
+                        kinds.update(read=None, other=None)
+                    self.assertEqual({ident: u.get("kind") for ident, u in started.items()}, kinds)
+                    self.assertEqual(done, set(kinds))
+                    self.assertEqual(started["change"]["locations"], [{"path": "/x/a.py"}])
                     usage, _ = bridge.call("session/usage", cwd=directory)
                     self.assertIn("80% remaining" if agent == "codex" else "75% remaining", usage["lines"][0])
                     result, _ = bridge.call("session/list")
