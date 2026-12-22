@@ -1,4 +1,5 @@
-"""GNOME-wide commands and focused-window shortcuts."""
+"""Focused-window shortcuts, and GNOME's global ones. desktops.py picks the right backend for each desktop."""
+import itertools
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,9 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+from . import desktops  # noqa: E402
+from .desktops import data_dir  # noqa: E402
 
 SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
 KEY = "custom-keybindings"
@@ -172,10 +176,6 @@ def shell_quote_arg(value):
     return '"' + escaped + '"'
 
 
-def data_dir():
-    return Path(GLib.get_user_data_dir()) / "gnopilot"
-
-
 def released_path():
     """GNOME keybindings given up for the toggle key, so uninstall can give them back."""
     return data_dir() / "released-keybindings.json"
@@ -191,6 +191,10 @@ def read_released():
 def launch_command():
     """The command a GNOME shortcut runs to reach this launcher."""
     script = Path(sys.argv[0]).absolute() if sys.argv and sys.argv[0] else None
+    if script and script.name == "gnopilot" and script.parent.name == "sbin":
+        # Fedora's /usr/sbin is a link to bin, and comes first in some search paths.
+        packaged = script.parent.parent / "bin/gnopilot"
+        script = packaged if packaged.exists() else script
     if script and script.name != "launcher.py" and os.access(script, os.X_OK) and script.parent.name == "bin":
         return str(script)  # A packaged /usr/bin/gnopilot entry point.
     if not script or script.name != "launcher.py":
@@ -200,11 +204,73 @@ def launch_command():
     return python + " " + shell_quote_arg(script)
 
 
-def apply_toggle(binding, command=None):
+def shortcut_entry(path):
+    return Gio.Settings.new_with_path(SCHEMA + ".custom-keybinding", path)
+
+
+def shortcut_slots(paths):
+    """Gnopilot's own entries among GNOME's custom shortcuts, as {name: [path, …]}.
+
+    The command decides, not the path: once the person points an entry at another program it is theirs.
+    """
+    found = {}
+    for path in paths:
+        if path == TOGGLE or path.startswith(BASE + "-"):
+            name = desktops.ours(shortcut_entry(path).get_string("command"))
+            if name:
+                found.setdefault(name, []).append(path)
+    return found
+
+
+def free_slot(name, paths):
+    """Where to put a new entry of ours: its usual path, or a numbered one if the person took that over."""
+    base = TOGGLE if name == "toggle" else capture_path(name)
+    for number in itertools.count(1):
+        path = base if number == 1 else f"{base[:-1]}-{number}/"
+        command = shortcut_entry(path).get_string("command")
+        if not command or path not in paths and desktops.ours(command):
+            return path
+
+
+def custom_conflicts(binding, paths=None):
+    """Names of other apps' custom GNOME shortcuts that use binding."""
+    parsed = Gtk.accelerator_parse(binding)
+    paths = Gio.Settings.new(SCHEMA).get_strv(KEY) if paths is None else paths
+    mine = {path for found in shortcut_slots(paths).values() for path in found}
+    return [entry.get_string("name") or "another shortcut" for entry in map(shortcut_entry, paths)
+            if entry.get_property("path") not in mine and Gtk.accelerator_parse(entry.get_string("binding")) == parsed]
+
+
+def give_back(released):
+    """Return keys that built-in GNOME shortcuts gave up."""
+    for schema_id, name, accel in released:
+        keys = Gio.Settings.new(schema_id)
+        current = list(keys.get_strv(name))
+        if accel not in current:
+            keys.set_strv(name, current + [accel])
+
+
+def remove_toggle():
+    """Undo apply_toggle: remove Gnopilot's GNOME shortcuts and give back the keys they took."""
+    settings = Gio.Settings.new(SCHEMA)
+    paths = list(settings.get_strv(KEY))
+    mine = [path for found in shortcut_slots(paths).values() for path in found]
+    if mine:
+        settings.set_strv(KEY, [path for path in paths if path not in mine])
+    for path in mine:
+        for field in ("name", "command", "binding"):
+            shortcut_entry(path).reset(field)
+    give_back(read_released())
+    released_path().unlink(missing_ok=True)
+    Gio.Settings.sync()
+
+
+def apply_toggle(binding, command=None, keep=None):
     """Point Gnopilot's GNOME shortcut at binding, freeing a built-in GNOME key if needed.
 
+    keep gives the capture shortcuts to set, {name: accelerator}, instead of the usual ones.
     Returns the names of the GNOME keybindings released. Raises ValueError when another
-    custom shortcut already uses the key.
+    custom shortcut already uses the key. If anything fails, everything is put back.
     """
     parsed = Gtk.accelerator_parse(binding)
     if not parsed[0] or not parsed[1]:
@@ -212,58 +278,77 @@ def apply_toggle(binding, command=None):
     command = command or launch_command()
     settings = Gio.Settings.new(SCHEMA)
     paths = list(settings.get_strv(KEY))
-    entry = lambda location: Gio.Settings.new_with_path(SCHEMA + ".custom-keybinding", location)
-    ours = {TOGGLE, *(capture_path(n) for n, _, _ in CAPTURES)}
-    for location in paths:
-        if location not in ours and Gtk.accelerator_parse(entry(location).get_string("binding")) == parsed:
-            raise ValueError(f"Already used by “{entry(location).get_string('name') or 'another shortcut'}”")
-    # Give back keys released for an earlier choice, then release this one's.
+    used = custom_conflicts(binding, paths)
+    if used:
+        raise ValueError(desktops.CONFLICT_WARNING.format(used[0]))
+    # Keep what this choice needs, and give back keys released for an earlier one.
     conflicts = system_conflicts(binding)
     previous = read_released()
     conflicts += [item for item in previous if item not in conflicts and Gtk.accelerator_parse(item[2]) == parsed]
-    for schema_id, name, accel in previous:
-        if (schema_id, name, accel) in conflicts:
-            continue
-        keys = Gio.Settings.new(schema_id)
-        current = list(keys.get_strv(name))
-        if accel not in current:
-            keys.set_strv(name, current + [accel])
-    for schema_id, name, accel in conflicts:
-        keys = Gio.Settings.new(schema_id)
-        keys.set_strv(name, [a for a in keys.get_strv(name) if a != accel])
-    record = released_path()
-    if conflicts:
-        record.parent.mkdir(parents=True, exist_ok=True)
-        record.write_text(json.dumps(sorted(conflicts)))
-        record.chmod(0o600)
-    else:
-        record.unlink(missing_ok=True)
 
-    toggle = entry(TOGGLE)
-    toggle.set_string("name", "Gnopilot")
-    toggle.set_string("command", command)
-    toggle.set_string("binding", binding)
-    if TOGGLE not in paths:
-        paths.append(TOGGLE)
+    wanted = {"toggle": ("Gnopilot", binding)}
     # The Ctrl and Alt capture keys only make sense layered on the physical Copilot key.
     for name, title, modifier in CAPTURES:
-        location = capture_path(name)
-        item = entry(location)
-        if not is_copilot(binding):
-            if location in paths and item.get_string("command") == command + " --" + name:
-                paths.remove(location)
-            continue
-        accel = "<" + modifier + ">" + binding
-        taken = any(p != location and Gtk.accelerator_parse(entry(p).get_string("binding"))
-                    == Gtk.accelerator_parse(accel) for p in paths)
-        if taken:
-            continue
-        item.set_string("name", "Gnopilot — " + title)
-        item.set_string("command", command + " --" + name)
-        item.set_string("binding", accel)
-        if location not in paths:
-            paths.append(location)
-    settings.set_strv(KEY, paths)
+        accel = (keep.get(name) if keep is not None else
+                 "<" + modifier + ">" + binding if is_copilot(binding) else None)
+        if accel and not custom_conflicts(accel, paths):
+            wanted[name] = "Gnopilot — " + title, accel
+    slots = shortcut_slots(paths)
+    places = {name: slots[name][0] if name in slots else free_slot(name, paths) for name in wanted}
+    mine = {path for found in slots.values() for path in found}
+
+    undo = []
+
+    def change(keys, name, value):
+        """Set a key, or reset it with None, remembering how to put it back."""
+        before = keys.get_user_value(name)
+        undo.append(lambda: keys.reset(name) if before is None else keys.set_value(name, before))
+        if value is None:
+            keys.reset(name)
+        elif not (keys.set_strv if isinstance(value, list) else keys.set_string)(name, value):
+            raise GLib.Error(f"{name} is locked")
+
+    record = released_path()
+    old = read_released()
+    try:
+        # Recorded before a key is released, so even a crash in between can be undone.
+        both = sorted({*previous, *conflicts})
+        if both:
+            desktops.write_json(record, both)
+        for schema_id, name, accel in conflicts:
+            keys = Gio.Settings.new(schema_id)
+            change(keys, name, [a for a in keys.get_strv(name) if a != accel])
+        for path in mine - set(places.values()):
+            for field in ("name", "command", "binding"):
+                change(shortcut_entry(path), field, None)
+        for name, (title, accel) in wanted.items():
+            entry = shortcut_entry(places[name])
+            change(entry, "name", title)
+            change(entry, "command", command + ("" if name == "toggle" else " --" + name))
+            change(entry, "binding", accel)
+        kept = [path for path in paths if path not in mine or path in places.values()]
+        change(settings, KEY, kept + [path for path in places.values() if path not in kept])
+        for item in previous:
+            if item not in conflicts:
+                keys = Gio.Settings.new(item[0])
+                if item[2] not in keys.get_strv(item[1]):
+                    change(keys, item[1], [*keys.get_strv(item[1]), item[2]])
+        if conflicts:
+            desktops.write_json(record, sorted(conflicts))
+        else:
+            record.unlink(missing_ok=True)
+    except Exception:
+        for step in reversed(undo):
+            step()
+        Gio.Settings.sync()
+        try:
+            if old:
+                desktops.write_json(record, old)
+            elif not record.is_dir():
+                record.unlink(missing_ok=True)
+        except OSError:
+            pass  # It then lists more than was taken, and giving a key back twice does nothing.
+        raise
     Gio.Settings.sync()
     return [system_name(s, n) for s, n, _ in conflicts]
 
@@ -276,19 +361,24 @@ def binding_label(binding):
 
 
 def global_bindings():
+    """The global shortcuts this desktop actually has, as {name: (binding, modifier)}."""
+    if desktops.detect() in ("gnome", "other"):  # "other" may still run GNOME's settings daemon.
+        return gnome_bindings()
+    modifiers = {name: modifier for name, _, modifier in CAPTURES}
+    return {name: (accel, modifiers.get(name)) for name, accel in desktops.bindings().items()}
+
+
+def gnome_bindings():
     """The global shortcuts GNOME actually has, as {name: (binding, modifier)}. Empty without the schema."""
     source = Gio.SettingsSchemaSource.get_default()
     if (source is None or source.lookup(SCHEMA, True) is None
             or source.lookup(SCHEMA + ".custom-keybinding", True) is None):
         return {}
     try:
-        paths = Gio.Settings.new(SCHEMA).get_strv(KEY)
+        slots = shortcut_slots(Gio.Settings.new(SCHEMA).get_strv(KEY))
         found = {}
-        for name, path, modifier in (("toggle", TOGGLE, None),
-                                     *((n, capture_path(n), m) for n, _, m in CAPTURES)):
-            if path not in paths:
-                continue
-            binding = Gio.Settings.new_with_path(SCHEMA + ".custom-keybinding", path).get_string("binding")
+        for name, modifier in (("toggle", None), *((n, m) for n, _, m in CAPTURES)):
+            binding = shortcut_entry(slots[name][0]).get_string("binding") if name in slots else ""
             if binding:
                 found[name] = binding, modifier
         return found
@@ -302,10 +392,22 @@ def configured():
             for name, (binding, modifier) in global_bindings().items()}
 
 
-def shortcuts_dialog():
-    """Every shortcut, read-only. Global ones are changed in GNOME Settings → Keyboard."""
+def groups(launcher=True, features=desktops.FEATURES):
+    """GROUPS without what isn't there: no launcher, or no GNOME extension to name the previous window."""
+    hidden = set() if launcher else {"expand", "pin"}
+    if "context" not in features:
+        hidden.add("window")
+    renamed = {} if launcher else {"escape": "Dismiss"}
+    if "pin" not in features:
+        renamed["pin"] = "Keep Open"
+    return [(title, [(name, renamed.get(name, label), *rest) for name, label, *rest in items if name not in hidden])
+            for title, items in GROUPS]
+
+
+def shortcuts_dialog(launcher=True, features=desktops.FEATURES):
+    """Every shortcut, read-only. The global one is changed in Preferences."""
     dialog = Adw.ShortcutsDialog()
-    found = global_bindings()
+    found = global_bindings() if launcher else {}
     if found:
         section = Adw.ShortcutsSection(title="From any app")
         titles = {"toggle": "Show Gnopilot", **{name: title for name, title, _ in CAPTURES}}
@@ -315,7 +417,7 @@ def shortcuts_dialog():
             section.add(Adw.ShortcutsItem(title=titles[name], subtitle=label if copilot else "",
                                           accelerator=binding))
         dialog.add(section)
-    for title, items in GROUPS:
+    for title, items in groups(launcher, features):
         section = Adw.ShortcutsSection(title=title)
         for entry in items:
             name, item_title, *rest = entry

@@ -21,7 +21,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, Gtk, Gdk
 import json
-from gnopilot.shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, LEGACY_BASE, LEGACY_TOGGLE, capture_path, is_copilot, capture_label, KEY_CHOICES, binding_label, normalize_accel, system_conflicts, copilot_binding, shell_quote_arg
+from gnopilot import desktops
+from gnopilot.shortcuts import CAPTURES, SCHEMA as schema, KEY as key, LEGACY_BASE, LEGACY_TOGGLE, capture_path, free_slot, is_copilot, capture_label, KEY_CHOICES, binding_label, normalize_accel, shortcut_slots, system_conflicts, copilot_binding, shell_quote_arg
 
 parser = argparse.ArgumentParser()
 maintenance = parser.add_mutually_exclusive_group()
@@ -32,7 +33,7 @@ maintenance.add_argument("--doctor", action="store_true", help="Offline checks b
 parser.add_argument("--autostart", action="store_true")
 parser.add_argument("--key", help="Toggle key: 'copilot', 'Alt+Space' or a GTK accelerator such as '<Super>space'. "
                     "Without it, setup asks in a terminal")
-parser.add_argument("--no-key", action="store_true")
+parser.add_argument("--no-key", action="store_true", help="No global shortcut. Removes Gnopilot's own if there is one")
 parser.add_argument("--extension", action="store_true", help="Install the optional GNOME 51 integration")
 parser.add_argument("--interactive", action="store_true", help="Install the optional generative-ui skill")
 parser.add_argument("--voice", action="store_true", help="Install faster-whisper and cache the English base model")
@@ -89,7 +90,6 @@ def shortcut(location):
     return Gio.Settings.new_with_path(schema + ".custom-keybinding", location)
 
 
-entry = shortcut(path) if settings is not None else None
 legacy_entry = shortcut(LEGACY_TOGGLE) if settings is not None else None
 files = modules(source)
 app_icon = Path("icons/hicolor/scalable/apps/io.github.Gnopilot.svg")
@@ -131,7 +131,8 @@ def restore_released(keep, into=None):
 def ask_key(current):
     """Let the person pick the toggle key. Returns an accelerator, or "" for no shortcut."""
     choices = [(label, accel or copilot_binding()) for label, accel in KEY_CHOICES]
-    default = current or choices[0][1]
+    # Someone who has used Gnopilot without a shortcut chose that, so Enter keeps it.
+    default = current or ("" if used_before else choices[0][1])
     print("Which key should show and hide Gnopilot?")
     default_index = None
     for index, (label, accel) in enumerate(choices, 1):
@@ -141,7 +142,9 @@ def ask_key(current):
         print(f"  {index}) {label}" + (" (current)" if current and is_default else ""))
     custom, none = len(choices) + 1, len(choices) + 2
     print(f"  {custom}) Another key (type it, e.g. Ctrl+Alt+G)")
-    print(f"  {none}) No global shortcut")
+    print(f"  {none}) No global shortcut" + ("" if default else " (current)"))
+    if not default:
+        default_index = none
     if default_index is None:
         print(f"  Enter) Keep {binding_label(default)}")
     while True:
@@ -185,17 +188,28 @@ try:
             transaction.recover()
             if settings is not None:
                 paths = list(settings.get_strv(key))
-                locations = [path] + [capture_path(name) for name, _, _ in CAPTURES]
-                owned = [p for p in locations if shortcut(p).get_string("command") in
+                slots = shortcut_slots(paths)
+                owned = [p for found in slots.values() for p in found if shortcut(p).get_string("command") in
                          {command, *(command + " --" + name for name, _, _ in CAPTURES)}]
+                # The system package's shortcut, if it took over, stays with the key it freed.
+                packaged = any(p not in owned for p in slots.get("toggle", ()))
                 settings.set_strv(key, [p for p in paths if p not in owned])
                 for location in owned:
                     item = shortcut(location)
                     for field in ("name", "command", "binding"):
                         item.reset(field)
                 Gio.Settings.sync()
-            restore_released(set())
-            released_record.unlink(missing_ok=True)
+            if settings is None or not packaged:
+                restore_released(set())
+                released_record.unlink(missing_ok=True)
+            if not Path("/usr/bin/gnopilot").exists():
+                desktops.remembered_path().unlink(missing_ok=True)
+            if desktops.detect() not in ("gnome", "other"):
+                bound = desktops.bindings().get("toggle")
+                if bound and Path("/usr/bin/gnopilot").exists():
+                    desktops.apply(bound, "/usr/bin/gnopilot")
+                elif bound:
+                    desktops.remove()
             for file in [desktop, startup, dest.parent / app_icon, *(dest / f for f in files)]:
                 file.unlink(missing_ok=True)
             legacy_launcher = legacy_dest / "launcher.py"
@@ -221,7 +235,10 @@ try:
                 if target_dir.is_dir() and not target_dir.is_symlink():
                     shutil.rmtree(target_dir, ignore_errors=True)
             if extension.is_dir() and not extension.is_symlink():
-                if shutil.which("gnome-extensions"):
+                # With the system package's copy still there, it stays on.
+                shared = any((Path(folder) / "gnome-shell/extensions" / uuid / "metadata.json").is_file()
+                             for folder in GLib.get_system_data_dirs())
+                if shutil.which("gnome-extensions") and not shared:
                     try:
                         subprocess.run(["gnome-extensions", "disable", uuid], check=False, timeout=5)
                     except subprocess.TimeoutExpired:
@@ -241,15 +258,52 @@ if args.key and args.key.strip().lower() == "copilot":
     args.key = copilot_binding()
 elif args.key:
     args.key = normalize_accel(args.key)
+
+# Whether this person has had Gnopilot before: then having no shortcut now is their choice.
+preferences = config_dir / "gnopilot/settings.ini"
+used_before = any(os.path.lexists(file) for file in (dest / "launcher.py", legacy_dest / "launcher.py", preferences))
+# With the launcher turned off, its shortcut waits in the app until the launcher is turned on again.
+def launcher_on():
+    keyfile = GLib.KeyFile()
+    try:
+        keyfile.load_from_file(str(preferences), GLib.KeyFileFlags.NONE)
+        return keyfile.get_boolean("general", "launcher")
+    except GLib.Error:
+        return True  # Only the choice to turn it off is saved.
+
+
+launcher_off = not args.key and not args.no_key and not launcher_on()
+if launcher_off:
+    args.no_key = True
+    print("The launcher is turned off, so its shortcut stays off. Pass --key to set one.")
+
+# On other desktops the shortcut is set at the end, through that desktop's own settings.
+host = desktops.current()
+elsewhere = host.id not in ("gnome", "other")
+if elsewhere:
+    settings, paths = None, []
+    elsewhere_key = "" if args.no_key else args.key or desktops.bindings().get("toggle", "")
+    if not args.key and not args.no_key and sys.stdin.isatty() and sys.stdout.isatty():
+        elsewhere_key = ask_key(elsewhere_key)
+    if elsewhere_key and not Gtk.accelerator_parse(elsewhere_key)[0]:
+        parser.error("Invalid key combination")
+    args.no_key = True
+
+# The command decides which entries are ours. One the person pointed at another program is left alone.
+slots = shortcut_slots(paths) if settings is not None else {}
+mine = {p for found in slots.values() for p in found}
+current_binding = shortcut(slots["toggle"][0]).get_string("binding") if "toggle" in slots else ""
+if not current_binding and LEGACY_TOGGLE in paths:
+    current_binding = legacy_entry.get_string("binding")
 if settings is not None and not args.key and not args.no_key and sys.stdin.isatty() and sys.stdout.isatty():
-    current_binding = entry.get_string("binding") if path in paths else ""
-    if not current_binding and LEGACY_TOGGLE in paths:
-        current_binding = legacy_entry.get_string("binding")
     chosen = ask_key(current_binding)
     if chosen:
         args.key = chosen
     else:
         args.no_key = True
+elif not args.key and not args.no_key and not elsewhere and not current_binding and used_before:
+    args.no_key = True
+    print("No global shortcut set. Pass --key to set one.")
 if not args.no_key and settings is None:
     parser.error("GNOME custom shortcuts schema is unavailable on this desktop. Re-run with --no-key.")
 
@@ -292,17 +346,13 @@ legacy_shortcut_paths = [
     {legacy_command, *(legacy_command + " --" + name for name, _, _ in CAPTURES)}
 ]
 if not args.no_key:
-    legacy_binding = legacy_entry.get_string("binding") if LEGACY_TOGGLE in legacy_shortcut_paths else ""
-    binding = args.key or entry.get_string("binding") or legacy_binding
-    if path in paths and entry.get_string("command") not in ("", command):
-        parser.error("Launcher shortcut has been repurposed. Use --no-key to preserve it.")
-    if not binding:
-        binding = copilot_binding()
+    path = slots["toggle"][0] if "toggle" in slots else free_slot("toggle", paths)
+    binding = args.key or current_binding or copilot_binding()
     parsed = Gtk.accelerator_parse(binding)
     if not parsed[0] or not parsed[1]:
         parser.error("Invalid key combination")
     for location in paths:
-        if location not in (path, *legacy_shortcut_paths) and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
+        if location not in (*mine, *legacy_shortcut_paths) and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
             parser.error("Shortcut already in use. Select another with --key.")
     conflicts = system_conflicts(binding)
     for schema_id, name, accel in conflicts:
@@ -334,7 +384,7 @@ if args.extension:
 content = f"""[Desktop Entry]
 Type=Application
 Name=Gnopilot
-Comment=Fast desktop launcher for AI agents
+Comment=Your AI agents, together on your desktop
 Icon=io.github.Gnopilot
 Terminal=false
 Categories=Utility;
@@ -343,6 +393,11 @@ Exec={desktop_exec_escape(command)}
 external[desktop] = (content.rstrip() + " %U\n").encode()
 if args.autostart or legacy_startup.is_file():
     external[startup] = (content.rstrip() + " --background\n").encode()
+if args.no_key and mine:
+    for location in sorted(mine):
+        for field in ("name", "command", "binding"):
+            transaction.add(field, location, "")
+    transaction.add('paths', '', [p for p in paths if p not in mine])
 if not args.no_key:
     active_paths = [p for p in paths if p not in legacy_shortcut_paths]
     transaction.add("name", path, "Gnopilot")
@@ -352,12 +407,9 @@ if not args.no_key:
         active_paths.append(path)
     print("GNOME shortcut requested:", binding)
     for name, title, modifier in CAPTURES:
-        location = capture_path(name)
+        location = slots[name][0] if name in slots else free_slot(name, paths)
         legacy_loc = capture_path(name, LEGACY_BASE)
         item = shortcut(location)
-        if location in active_paths and item.get_string("command") not in ("", command + " --" + name):
-            print("Preserving reassigned shortcut:", location)
-            continue
         if not is_copilot(binding):
             if location in active_paths:
                 active_paths.remove(location)
@@ -436,7 +488,7 @@ try:
             parser.error('Shortcut list changed during setup. Retry.')
         if not args.no_key:
             for location in original_paths:
-                if location not in (path, *legacy_shortcut_paths) and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
+                if location not in (*mine, *legacy_shortcut_paths) and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
                     parser.error("Shortcut already in use. Select another with --key.")
         release = stage(dest, assets, VERSION)
         # Python resolves the script symlink before adding its directory to sys.path.
@@ -462,9 +514,28 @@ try:
         prune_releases(dest, [release, *activation.backup_targets()])
 except (OSError, ValueError, RuntimeError) as exc:
     parser.error(str(exc))
+if not launcher_off:
+    desktops.remembered_path().unlink(missing_ok=True)  # This run decided; an older key must not come back.
 if args.interactive:
     print("Interactive skill:", target)
 print("Installed:", desktop)
+if elsewhere and elsewhere_key:
+    result = desktops.apply(elsewhere_key, command) if host.shortcut_mode == "direct" else None
+    if result is not None and result.ok:
+        print(f"{host.name} shortcut:", binding_label(result.accel),
+              *(f"(replaces {name})" for name in result.released))
+    else:
+        if result is not None:
+            print("Shortcut not set:", result.message)
+        text, where = desktops.snippet(elsewhere_key)
+        print(f"To add the shortcut yourself, put this in {where}:\n{text}")
+elif elsewhere:
+    if desktops.bindings():
+        # Not desktops.remove(): with the launcher off, the app still remembers which key to bring back.
+        result = desktops.backend().unbind()
+        if not result.ok:
+            print("Shortcut not removed:", result.message)
+    print("No global shortcut set. Choose one with ./setup --key, or in the welcome tour.")
 if args.extension:
     print("After signing out and back in, run: gnome-extensions enable " + uuid)
 

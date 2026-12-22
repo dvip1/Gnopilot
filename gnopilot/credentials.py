@@ -1,4 +1,4 @@
-"""API keys in the GNOME Keyring (Secret Service), never in settings, argv, logs or the environment.
+"""API keys in the desktop's keyring (Secret Service), never in settings, argv, logs or the environment.
 
 Gnopilot only writes keys, checks that one exists, or deletes them; the window never reads a key
 back. The provider adapter and hosted dictation look a key up at the moment they use it.
@@ -38,7 +38,7 @@ class KeyringUnavailable(RuntimeError):
 
 def _schema():
     if Secret is None:
-        raise KeyringUnavailable("Install libsecret and a keyring such as GNOME Keyring to save API keys.")
+        raise KeyringUnavailable("Install libsecret and a keyring service to save API keys.")
     return Secret.Schema.new(SECRET_SCHEMA, Secret.SchemaFlags.NONE,
                              {"id": Secret.SchemaAttributeType.STRING})
 

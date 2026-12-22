@@ -1,27 +1,28 @@
-"""First-run welcome, in the style of GNOME Tour: shortcut, a live test, agents and extras.
+"""First-run welcome, in the style of GNOME Tour: the launcher and its shortcut, agents, projects and extras.
 
-Everything per-user that a system package can't do as root happens here: the GNOME
-shortcut (freeing a built-in key if needed), autostart, the Shell extension and dictation.
+Everything per-user that a system package can't do as root happens here: the global shortcut
+(freeing a key of the desktop's own if needed), autostart, the Shell extension and Voice Typing.
+Opened again with --welcome, it starts from what is set up now and changes only what is changed.
 """
 import os
 from pathlib import Path
 import shlex
 
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk
 
-from . import companion
-from .actions import voice_install_steps, whisper_python
+from . import companion, desktops
 from .agents import DRIVERS, PROVIDER_PREFIX
 from .desktop import background
 from .onboarding import spawn_reaped, terminal_wrap
-from .shortcuts import (KEY_CHOICES, apply_toggle, binding_label, copilot_binding, data_dir,
-                        global_bindings, launch_command, system_conflicts, system_name)
+from .previews import CHOICE_CSS, ModePreview, choice_grid
+from .setup_ui import (CSS as SETUP_CSS, KeyRecorder, SnippetBox, announce, config_name, copy_button,
+                       extension_text, find_uv, keycaps, voice_install, voice_installed)
+from .shortcuts import KEY_CHOICES, binding_label, copilot_binding
 from .spaces import shorten_home
 
-EXTENSION = "gnopilot@local"
-DESKTOP_ID = "io.github.Gnopilot.desktop"
-SHELL_SCHEMA = "org.gnome.shell"
-SHORTCUT, TRY, AGENTS, PROJECTS, EXTRAS, DONE = 1, 2, 3, 4, 5, 6
+HELLO, LAUNCHER, SHORTCUT, TRY, AGENTS, PROJECTS, EXTRAS, DONE = (
+    "hello", "launcher", "shortcut", "try", "agents", "projects", "extras", "done")
+STUCK_SECONDS = 8  # Then the test page says what to do if the key didn't arrive.
 MAX_SUGGESTIONS = 6
 
 CSS = """
@@ -29,6 +30,8 @@ CSS = """
 .welcome-list { min-width: 420px; }
 .welcome-keys { padding: 8px; border-radius: 12px; transition: background 250ms; }
 .welcome-keys.success { background: color-mix(in srgb, var(--success-bg-color) 30%, transparent); }
+.welcome-list row.failed .subtitle { color: var(--error-color); opacity: 1; }
+.welcome-note { min-height: 18px; }
 """
 _css_installed = False
 
@@ -38,59 +41,11 @@ def install_css():
     if _css_installed:
         return
     provider = Gtk.CssProvider()
-    provider.load_from_string(CSS + companion.CSS)
+    provider.load_from_string(CSS + SETUP_CSS + CHOICE_CSS + companion.CSS)
     display = Gdk.Display.get_default()
     Gtk.StyleContext.add_provider_for_display(display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     Gtk.IconTheme.get_for_display(display).add_search_path(str(companion.ICONS))
     _css_installed = True
-
-
-def shell_settings():
-    source = Gio.SettingsSchemaSource.get_default()
-    return Gio.Settings.new(SHELL_SCHEMA) if source and source.lookup(SHELL_SCHEMA, True) else None
-
-
-def extension_available():
-    roots = [GLib.get_user_data_dir(), *GLib.get_system_data_dirs()]
-    return any((Path(root) / "gnome-shell/extensions" / EXTENSION / "metadata.json").is_file() for root in roots)
-
-
-def extension_enabled():
-    shell = shell_settings()
-    return bool(shell) and EXTENSION in shell.get_strv("enabled-extensions")
-
-
-def set_extension(on):
-    """GNOME Shell loads newly enabled extensions at the next login."""
-    shell = shell_settings()
-    if shell is None:
-        return
-    enabled = [u for u in shell.get_strv("enabled-extensions") if u != EXTENSION]
-    disabled = [u for u in shell.get_strv("disabled-extensions") if u != EXTENSION]
-    (enabled if on else disabled).append(EXTENSION)
-    shell.set_strv("enabled-extensions", enabled)
-    shell.set_strv("disabled-extensions", disabled)
-    Gio.Settings.sync()
-
-
-def autostart_path():
-    return Path(GLib.get_user_config_dir()) / "autostart" / DESKTOP_ID
-
-
-def set_autostart(on):
-    path = autostart_path()
-    if not on:
-        path.unlink(missing_ok=True)
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    command = launch_command().replace("%", "%%")
-    path.write_text("[Desktop Entry]\nType=Application\nName=Gnopilot\n"
-                    "Comment=Fast desktop launcher for AI agents\nIcon=io.github.Gnopilot\n"
-                    f"Terminal=false\nCategories=Utility;\nExec={command} --background\n")
-
-
-def voice_installed():
-    return Path(whisper_python()).is_file()
 
 
 def count_text(count):
@@ -142,53 +97,6 @@ def page(title, description, child=None, icon=None, paintable=None, compact=Fals
     return status
 
 
-class ShortcutDialog(Adw.Dialog):
-    """Record a key combination, like GNOME Settings' Set Shortcut dialog."""
-
-    def __init__(self, window, done):
-        super().__init__(title="Set Shortcut", content_width=360)
-        self.window, self.done = window, done
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=18, margin_bottom=30,
-                       margin_start=24, margin_end=24)
-        body.append(Gtk.Image(icon_name="input-keyboard-symbolic", pixel_size=64, css_classes=["dim-label"]))
-        self.prompt = Gtk.Label(label="Press your keyboard shortcut…", wrap=True)
-        body.append(self.prompt)
-        body.append(Gtk.Label(label="Press Esc to cancel", css_classes=["dim-label", "caption"]))
-        view = Adw.ToolbarView(content=body)
-        view.add_top_bar(Adw.HeaderBar())
-        self.set_child(view)
-        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
-        keys.connect("key-pressed", self.pressed)
-        self.add_controller(keys)
-        # Let keys GNOME would act on, such as Alt+Space, reach this dialog while it is open.
-        self.connect("map", lambda *_: self.inhibit(True))
-        self.connect("closed", lambda *_: self.inhibit(False))
-
-    def inhibit(self, on):
-        surface = self.window.get_surface()
-        if isinstance(surface, Gdk.Toplevel):
-            if on:
-                surface.inhibit_system_shortcuts(None)
-            else:
-                surface.restore_system_shortcuts()
-
-    def pressed(self, _controller, keyval, _keycode, state):
-        mods = state & Gtk.accelerator_get_default_mod_mask()
-        if keyval == Gdk.KEY_Escape and not mods:
-            self.close()
-            return True
-        keyval = Gdk.keyval_to_lower(keyval)
-        if not Gtk.accelerator_valid(keyval, mods):
-            return True  # A modifier on its own: wait for the rest of the combination.
-        if not mods & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK):
-            self.prompt.set_label("Include Ctrl, Alt or Super")
-            return True
-        accel = Gtk.accelerator_name(keyval, mods)
-        self.close()
-        self.done(accel)
-        return True
-
-
 class Welcome(Adw.Window):
     def __init__(self, app):
         install_css()
@@ -196,30 +104,35 @@ class Welcome(Adw.Window):
         self.add_css_class("welcome")
         self.set_size_request(600, 400)  # Room for the arrows beside the lists.
         self.app = app
-        self.applied = None
+        self.desktop = desktops.current()
+        self.launcher = app.settings.general.launcher
+        self.config = self.desktop.shortcut_mode != "direct" and desktops.snippet("<Alt>space").kind == "config"
+        self.applied = ""  # The shortcut that is set now, as far as we can tell.
+        self.binding = "" if self.desktop.shortcut_mode == "direct" else "<Alt>space"
         self.custom = None
-        current = global_bindings().get("toggle", (None, None))[0]
-        presets = [(label, accel or copilot_binding()) for label, accel in KEY_CHOICES[:3]]
-        self.binding = current or presets[0][1]
-        if current and not any(Gtk.accelerator_parse(current) == Gtk.accelerator_parse(a) for _, a in presets):
-            self.custom = current
+        self.chose_key = self.closed = self.busy = self.loading = False
         self.agent = app.settings.general.agent
         self.installing = False
         self.tried = False
+        self.stuck_timer = None
 
         self.carousel = Adw.Carousel(interactive=False, allow_scroll_wheel=False, allow_mouse_drag=False,
                                      allow_long_swipes=False, hexpand=True, vexpand=True)
-        for build in (self.welcome_page, lambda: self.shortcut_page(presets), self.try_page,
-                      self.agents_page, self.projects_page, self.extras_page, self.done_page):
-            self.carousel.append(build())
+        self.pages = {name: build() for name, build in (
+            (HELLO, self.welcome_page), (LAUNCHER, self.launcher_page), (SHORTCUT, self.shortcut_page),
+            (TRY, self.try_page), (AGENTS, self.agents_page), (PROJECTS, self.projects_page),
+            (EXTRAS, self.extras_page), (DONE, self.done_page))}
+        self.page = HELLO
+        self.sync_pages()
 
         self.back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Previous", halign=Gtk.Align.START,
                                valign=Gtk.Align.CENTER, margin_start=24,
                                css_classes=["circular", "welcome-arrow"])
-        self.back.connect("clicked", lambda *_: self.go(self.index - 1))
+        self.back.connect("clicked", lambda *_: self.step(-1))
         self.forward = Gtk.Button(icon_name="go-next-symbolic", tooltip_text="Next", halign=Gtk.Align.END,
                                   valign=Gtk.Align.CENTER, margin_end=24,
                                   css_classes=["circular", "suggested-action", "welcome-arrow"])
+        self.forward.update_property([Gtk.AccessibleProperty.LABEL], ["Next"])
         self.forward.connect("clicked", lambda *_: self.next())
         overlay = Gtk.Overlay(child=self.carousel)
         overlay.add_overlay(self.back)
@@ -235,42 +148,78 @@ class Welcome(Adw.Window):
         keys.connect("key-pressed", self.key)
         self.add_controller(keys)
         self.connect("close-request", self.closing)
-        self.go(0, animate=False)
+        self.go(HELLO, animate=False)
         self.find_projects()
+        self.load_keys()
+        voice_install.listeners.append(self.voice_changed)
 
     # Pages
 
     def welcome_page(self):
-        return page("Welcome to Gnopilot", "Your AI agents, one shortcut away", icon="io.github.Gnopilot",
-                    child=pill("Get Started", lambda: self.go(SHORTCUT)))
+        return page("Welcome to Gnopilot", "Your AI agents, together on your desktop", icon="io.github.Gnopilot",
+                    child=pill("Get Started", lambda: self.step(1)))
 
-    def shortcut_page(self, presets):
+    def launcher_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
+        box.append(choice_grid(((True, ModePreview(True), "Use the Launcher", "Expands when you need room"),
+                                (False, ModePreview(False), "App Window Only", "Opens like any other app")),
+                               self.launcher, self.choose_launcher))
+        self.launcher_note = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, visible=False,
+                                       css_classes=["error", "caption"])
+        box.append(self.launcher_note)
+        return page("Launcher", "A small window that opens over whatever you’re doing", child=box, compact=True)
+
+    def shortcut_page(self):
+        self.key_rows = {}  # Accelerator, "custom" or "" for no shortcut: (row, check, subtitle).
+        if self.desktop.shortcut_mode == "direct":
+            return self.direct_page()
+        if self.config:
+            box = SnippetBox(self.binding, self.manual_key)
+            box.set_size_request(420, -1)
+            box.set_halign(Gtk.Align.CENTER)
+            return page("Shortcut", f"Add this to your {config_name(self.desktop)}", icon="input-keyboard-symbolic",
+                        child=Adw.Clamp(child=box, maximum_size=420, unit=Adw.LengthUnit.PX), compact=True)
+        command = desktops.snippet("<Alt>space").text
         listbox = boxed_list()
-        group = None
-        self.key_rows = []
-        for label, accel in presets:
-            check = Gtk.CheckButton(group=group, valign=Gtk.Align.CENTER)
-            group = group or check
-            row = Adw.ActionRow(title=label, activatable_widget=check, use_markup=False)
-            conflicts = system_conflicts(accel)
-            if conflicts:
-                row.set_subtitle("Replaces " + system_name(*conflicts[0][:2]))
-            row.add_prefix(check)
-            check.set_active(Gtk.accelerator_parse(accel) == Gtk.accelerator_parse(self.binding))
-            check.connect("toggled", self.preset_toggled, accel)
-            listbox.append(row)
-            self.key_rows.append(check)
-        self.custom_check = Gtk.CheckButton(group=group, valign=Gtk.Align.CENTER, can_target=False)
-        self.custom_check.set_active(self.custom is not None)
-        self.custom_label = Gtk.Label(label=binding_label(self.custom) if self.custom else "",
-                                      css_classes=["dim-label"])
-        custom = Adw.ActionRow(title="Custom…", activatable=True, use_markup=False)
-        custom.add_prefix(self.custom_check)
-        custom.add_suffix(self.custom_label)
-        custom.connect("activated", lambda *_: ShortcutDialog(self, self.recorded).present(self))
-        listbox.append(custom)
-        return page("Shortcut", "Choose a key to show Gnopilot", icon="input-keyboard-symbolic", child=listbox,
-                    compact=True)
+        row = Adw.ActionRow(title=command, use_markup=False, title_selectable=True, css_classes=["monospace"])
+        row.add_suffix(copy_button(lambda: command))
+        listbox.append(row)
+        if self.desktop.settings_command:
+            settings = Adw.ButtonRow(title="Open Keyboard Settings")
+            settings.connect("activated", self.open_settings)
+            listbox.append(settings)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, css_classes=["tight"])
+        box.append(listbox)
+        box.append(Gtk.Label(label="Or open the launcher from your apps", css_classes=["dim-label", "caption"]))
+        return page("Shortcut", f"Give this command a key in {self.desktop.name}’s settings",
+                    icon="input-keyboard-symbolic", child=Adw.Clamp(child=box, maximum_size=420, unit=Adw.LengthUnit.PX), compact=True)
+
+    def direct_page(self):
+        listbox = boxed_list()
+        self.key_group = None
+        for label, accel in KEY_CHOICES[:3]:
+            self.key_row(listbox, label, accel or copilot_binding())
+        self.custom_label = Gtk.Label(css_classes=["dim-label"])
+        self.key_row(listbox, "Custom…", "custom").add_suffix(self.custom_label)
+        self.key_row(listbox, "No Shortcut", "", "Open the launcher from your apps")
+        # No icon here: the five rows need its room.
+        return page("Shortcut", "Choose a key to show the launcher", child=listbox, compact=True)
+
+    def key_row(self, listbox, title, key, subtitle=""):
+        check = Gtk.CheckButton(group=self.key_group, valign=Gtk.Align.CENTER, can_target=key != "custom")
+        self.key_group = self.key_group or check
+        row = Adw.ActionRow(title=title, subtitle=subtitle, use_markup=False)
+        row.add_prefix(check)
+        if key == "custom":
+            row.set_activatable(True)
+            check.set_focusable(False)
+            row.connect("activated", lambda *_: KeyRecorder(self.recorded, current=self.applied).present(self))
+        else:
+            row.set_activatable_widget(check)
+            check.connect("toggled", self.key_toggled, key)
+        listbox.append(row)
+        self.key_rows[key] = [row, check, subtitle]
+        return row
 
     def try_page(self):
         # Pip takes the icon's place, so it can hop when the shortcut arrives.
@@ -285,6 +234,9 @@ class Welcome(Adw.Window):
         box.append(self.try_text)
         self.try_keys = Gtk.Box(halign=Gtk.Align.CENTER, css_classes=["welcome-keys"])
         box.append(self.try_keys)
+        self.try_hint = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, margin_top=18,
+                                  css_classes=["dim-label", "caption", "welcome-note"])
+        box.append(self.try_hint)
         return box
 
     def agents_page(self):
@@ -318,7 +270,7 @@ class Welcome(Adw.Window):
 
     def projects_page(self):
         self.folders = {}  # Path: its check button.
-        self.folders_ready = self.folders_touched = self.closed = False
+        self.folders_ready = self.folders_touched = False
         self.folder_list = boxed_list()
         self.folder_list.set_halign(Gtk.Align.FILL)  # Long paths shorten instead of widening the list.
         self.folder_loading = Adw.ActionRow(title="Looking for Projects…", use_markup=False)
@@ -330,23 +282,24 @@ class Welcome(Adw.Window):
         for path in self.app.settings.general.project_folders:
             self.folder_row(path, True)
         return page("Projects", "Choose the folders where you keep your projects", icon="folder-symbolic",
-                    child=Adw.Clamp(child=self.folder_list, maximum_size=420), compact=True)
+                    child=Adw.Clamp(child=self.folder_list, maximum_size=420, unit=Adw.LengthUnit.PX), compact=True)
 
     def extras_page(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
         listbox = boxed_list()
-        if extension_available():
-            ext = Adw.SwitchRow(title="Shell Extension", subtitle="Takes effect after logging out",
-                                active=extension_enabled())
-            ext.connect("notify::active", lambda row, _: set_extension(row.get_active()))
-            listbox.append(ext)
+        self.extension = None
+        if self.desktop.extension in ("available", "enabled"):
+            self.extension = Adw.SwitchRow(title="Shell Extension", subtitle=extension_text(self.launcher),
+                                           active=desktops.extension_enabled())
+            self.extension.connect("notify::active", lambda row, _: desktops.set_extension(row.get_active()))
+            listbox.append(self.extension)
         auto = Adw.SwitchRow(title="Run in Background", subtitle="Opens instantly",
-                             active=autostart_path().is_file())
+                             active=desktops.autostart_path().is_file())
         auto.connect("notify::active", self.autostart_toggled)
         listbox.append(auto)
         has_voice = voice_installed()
-        can_install = has_voice or bool(GLib.find_program_in_path("uv"))
-        self.voice = Adw.SwitchRow(title="Voice Typing", active=has_voice, sensitive=can_install and not has_voice,
+        can_install = has_voice or bool(find_uv())
+        self.voice = Adw.SwitchRow(title="Voice Typing", active=has_voice, sensitive=can_install and not has_voice and not voice_install.running,
                                    subtitle="Installed" if has_voice else
                                    "Downloads a speech model" if can_install else "Needs uv to install")
         listbox.append(self.voice)
@@ -364,86 +317,267 @@ class Welcome(Adw.Window):
 
     # Navigation
 
-    @property
-    def index(self):
-        return round(self.carousel.get_position())
+    def route(self):
+        """The pages to show. Without the launcher there is no key to choose, and without a key none to try."""
+        testable = bool(self.binding) and (self.desktop.shortcut_mode == "direct" or self.config)
+        keys = [SHORTCUT, *([TRY] if testable else [])] if self.launcher else []
+        return [HELLO, LAUNCHER, *keys, AGENTS, PROJECTS, EXTRAS, DONE]
 
-    def go(self, index, animate=True):
-        index = max(0, min(DONE, index))
-        if self.index == PROJECTS != index:
+    def sync_pages(self):
+        """Add and remove carousel pages to match route(). Only pages after the one on screen ever change."""
+        route = self.route()
+        for name, widget in self.pages.items():
+            if widget.get_parent() is not None and name not in route:
+                self.carousel.remove(widget)
+        for index, name in enumerate(route):
+            if self.pages[name].get_parent() is None:
+                self.carousel.insert(self.pages[name], index)
+
+    def step(self, by):
+        route = self.route()
+        self.go(route[max(0, min(len(route) - 1, route.index(self.page) + by))])
+
+    def go(self, name, animate=True):
+        if self.page == PROJECTS != name:
             self.save_folders()
-        if index == TRY:
+        if self.stuck_timer:
+            GLib.source_remove(self.stuck_timer)
+            self.stuck_timer = None
+        if name == TRY:
             self.show_try()
-        if index == DONE:
-            label = binding_label(self.applied or self.binding)
-            self.done_status.set_description(f"Press {label} whenever you need it")
-        self.carousel.scroll_to(self.carousel.get_nth_page(index), animate)
-        self.back.set_visible(0 < index < DONE and not self.installing)
-        self.forward.set_visible(0 < index < DONE)
-        self.forward.set_sensitive(not self.installing)
+        if name == DONE:
+            self.done_status.set_description(self.done_text())
+        self.page = name
+        self.carousel.scroll_to(self.pages[name], animate)
+        self.sync_arrows()
+
+    def sync_arrows(self):
+        waiting = self.busy or self.installing
+        between = self.page not in (HELLO, DONE)
+        self.back.set_visible(between and not waiting)
+        self.forward.set_visible(between)
+        self.forward.set_sensitive(not waiting)
 
     def next(self):
-        index = self.index
-        if index == SHORTCUT and not self.apply_shortcut():
+        if self.busy or self.installing or self.page == SHORTCUT and self.loading:
             return
-        if index == EXTRAS and self.voice.get_active() and not voice_installed():
-            self.install_voice()
-            return
-        self.go(index + 1)
+        if self.page == LAUNCHER and self.launcher != self.app.settings.general.launcher:
+            return self.apply_launcher()
+        changed = self.binding != self.applied and not desktops.same(self.binding, self.applied)
+        if self.page == SHORTCUT and self.desktop.shortcut_mode == "direct" and changed:
+            return self.apply_shortcut()
+        if self.page == EXTRAS and self.voice.get_active() and not voice_installed():
+            return self.install_voice()
+        self.step(1)
 
     def key(self, _controller, keyval, _keycode, state):
         if state & Gtk.accelerator_get_default_mod_mask():
             return False
-        if keyval in (Gdk.KEY_Right, Gdk.KEY_Page_Down) and self.forward.get_visible() and not self.installing:
+        if keyval in (Gdk.KEY_Right, Gdk.KEY_Page_Down) and self.forward.get_visible():
             self.next()
             return True
         if keyval in (Gdk.KEY_Left, Gdk.KEY_Page_Up) and self.back.get_visible():
-            self.go(self.index - 1)
+            self.step(-1)
             return True
         return False
 
+    def wait(self, text):
+        """Hold the tour while the desktop changes a shortcut. KDE takes about a second."""
+        self.busy = bool(text)
+        if text:
+            self.forward.set_child(Adw.Spinner(width_request=16, height_request=16, halign=Gtk.Align.CENTER,
+                                               valign=Gtk.Align.CENTER))
+            announce(self.forward, text)
+        else:
+            self.forward.set_icon_name("go-next-symbolic")
+        self.sync_arrows()
+        if not text:
+            self.forward.grab_focus()  # It couldn't keep the focus while insensitive.
+
+    # Launcher
+
+    def choose_launcher(self, on):
+        self.launcher = on
+        self.launcher_note.set_visible(False)
+        if self.extension is not None:
+            self.extension.set_subtitle(extension_text(on))
+        self.sync_pages()
+
+    def apply_launcher(self):
+        def done(result):
+            if self.closed:
+                return
+            self.wait("")
+            if self.launcher:
+                self.load_keys()  # A shortcut that was there before is back.
+            if result.ok:
+                self.step(1)
+                return
+            # The choice is saved, so pressing Next again goes on.
+            self.launcher_note.set_label(result.message)
+            self.launcher_note.set_visible(True)
+            announce(self, result.message)
+        self.wait("Changing the shortcut…")
+        self.app.set_launcher(self.launcher, done)
+
     # Shortcut
 
-    def preset_toggled(self, check, accel):
+    def load_keys(self):
+        """Find the shortcut that is set, and what uses the others. This can take a moment on KDE."""
+        if self.desktop.shortcut_mode != "direct":
+            return
+        presets = [key for key in self.key_rows if key not in ("custom", "")]
+        self.loading = True
+
+        def look():
+            return desktops.bindings().get("toggle", ""), {key: desktops.conflicts(key) for key in presets}
+
+        def found(answer):
+            if not self.closed:
+                self.show_keys(*(answer if isinstance(answer, tuple) else ("", {})))
+        desktops.run(look, found)
+
+    def show_keys(self, current, conflicts):
+        self.applied, self.loading = current, False
+        free = {}
+        for key, used in conflicts.items():
+            blocked = next((name for name in used if name.blocking), None)
+            mine = desktops.same(key, current)
+            self.key_text(key, "Current shortcut" if mine else desktops.CONFLICT_WARNING.format(blocked) if blocked
+                          else f"Replaces {used[0]}" if used else "")
+            self.key_rows[key][0].set_sensitive(mine or blocked is None)
+            if blocked is None:
+                free[key] = not used
+        if self.custom:
+            self.key_text("custom", "Current shortcut" if desktops.same(self.custom, current) else "")
+        if self.chose_key:
+            return
+        if current:
+            preset = next((key for key in conflicts if desktops.same(key, current)), None)
+            if preset is None:
+                self.set_custom(current)
+                self.key_text("custom", "Current shortcut")
+            pick = preset or "custom"
+        elif self.app.settings.general.welcomed:
+            pick = ""  # Set up before without one, so that was the choice.
+        else:
+            # A key nothing needs, or else one the desktop can spare. Few keyboards have a Copilot key.
+            usual = [key for key in free if binding_label(key) != "Copilot"]
+            pick = next((key for key in usual if free[key]), usual[0] if usual else "")
+        self.key_rows[pick][1].set_active(True)
+        self.binding = self.custom if pick == "custom" else pick
+        self.chose_key = False  # That was us, not the person.
+        self.sync_pages()
+
+    def key_text(self, key, text, failed=False):
+        row = self.key_rows[key][0]
+        row.set_subtitle(text)
+        (row.add_css_class if failed else row.remove_css_class)("failed")
+        if not failed:
+            self.key_rows[key][2] = text
+
+    def picked(self):
+        return next((key for key, (_, check, _) in self.key_rows.items() if check.get_active()), None)
+
+    def key_toggled(self, check, key):
         if check.get_active():
-            self.binding = accel
+            self.choose_key(key)
+
+    def choose_key(self, accel):
+        self.chose_key = True
+        self.binding = accel
+        for key, (_, _, text) in self.key_rows.items():
+            self.key_text(key, text)  # Clears an earlier failure.
+        self.sync_pages()
+
+    def set_custom(self, accel):
+        self.custom = accel
+        self.custom_label.set_label(binding_label(accel))
 
     def recorded(self, accel):
-        self.custom = self.binding = accel
-        self.custom_label.set_label(binding_label(accel))
-        self.custom_check.set_active(True)
+        preset = next((key for key in self.key_rows if key not in ("custom", "") and desktops.same(key, accel)), None)
+        if preset:
+            self.key_rows[preset][1].set_active(True)
+            return
+        self.set_custom(accel)
+        self.key_text("custom", "Current shortcut" if desktops.same(accel, self.applied) else "")
+        self.key_rows["custom"][1].set_active(True)
+        self.choose_key(accel)
+
+    def manual_key(self, accel):
+        self.binding = accel
 
     def apply_shortcut(self):
-        if self.applied == self.binding:
-            return True
+        wanted = self.binding
+
+        def done(result):
+            if self.closed:
+                return
+            self.wait("")
+            self.applied = result.accel
+            if result.ok:
+                self.load_keys()
+                self.step(1)
+                return
+            self.key_text(self.picked(), result.message, failed=True)
+            announce(self, result.message)
+        self.wait("Setting the shortcut…" if wanted else "Removing the shortcut…")
+        desktops.bind(wanted, done) if wanted else desktops.unbind(done)
+
+    def open_settings(self, *_):
         try:
-            apply_toggle(self.binding)
-        except (ValueError, GLib.Error) as error:
-            self.toasts.add_toast(Adw.Toast(title=str(error), use_markup=False))
-            return False
-        self.applied = self.binding
-        return True
+            spawn_reaped(self.desktop.settings_command)
+        except OSError:
+            self.toast("Could not open the keyboard settings")
 
     def show_try(self):
         self.tried = False
-        label = binding_label(self.applied or self.binding)
         self.try_title.set_label("Try It")
-        self.try_text.set_label(f"Press {label}")
+        self.try_text.set_label(f"Press {binding_label(self.binding)}")
+        self.try_hint.set_label("")
         self.try_keys.remove_css_class("success")
         while child := self.try_keys.get_first_child():
             self.try_keys.remove(child)
-        self.try_keys.append(Adw.ShortcutLabel(accelerator=self.applied or self.binding)
-                             if label != "Copilot" else Gtk.Label(label="Copilot", css_classes=["title-3"]))
+        self.try_keys.append(keycaps(self.binding))
+
+        def stuck():
+            self.stuck_timer = None
+            if not self.tried:
+                self.try_hint.set_label("Nothing happened? " + self.try_advice())
+                announce(self, self.try_hint.get_label())
+            return GLib.SOURCE_REMOVE
+        self.stuck_timer = GLib.timeout_add_seconds(STUCK_SECONDS, stuck)
+
+    def try_advice(self):
+        if not self.config:
+            return "Go back and choose another key"
+        file = desktops.snippet(self.binding).file
+        name = {"config": self.desktop.name, "rc.xml": "labwc"}.get(file)
+        return f"Reload {name} and press it again" if name else f"Save {file} and press it again"
 
     def shortcut_pressed(self):
-        """The GNOME shortcut reached the app while the welcome is open."""
-        if self.index == TRY and not self.tried:
+        """The global shortcut reached the app while the welcome is open."""
+        if self.page == TRY and not self.tried:
             self.tried = True
             self.try_title.set_label("It Works")
-            self.try_text.set_label("Gnopilot will open from any app")
+            self.try_text.set_label("The launcher will open from any app")
+            self.try_hint.set_label("")
             self.try_keys.add_css_class("success")
             self.try_pip.perk()
+            announce(self, "It works")
         self.present()
+
+    def done_text(self):
+        """How to open Gnopilot from now on."""
+        if not self.launcher or TRY not in self.route():
+            text = "Open it from your apps whenever you need it"
+        elif self.config and not self.tried:
+            text = f"Press {binding_label(self.binding)} once it’s in your {config_name(self.desktop)}"
+        else:
+            text = f"Press {binding_label(self.binding)} whenever you need it"
+        if self.extension is not None and desktops.current().extension_pending:
+            text += "\nSign out once to start the Shell extension"
+        return text
 
     # Projects
 
@@ -513,10 +647,18 @@ class Welcome(Adw.Window):
             self.app.projects_changed()
 
     def closing(self, *_):
-        self.closed = True
-        if self.index == PROJECTS and self.folders_touched:
+        if self.page == PROJECTS and self.folders_touched:
             self.save_folders()
+        self.stop()
         return False
+
+    def stop(self):
+        self.closed = True
+        if self.stuck_timer:
+            GLib.source_remove(self.stuck_timer)
+            self.stuck_timer = None
+        if self.voice_changed in voice_install.listeners:
+            voice_install.listeners.remove(self.voice_changed)
 
     # Agents and extras
 
@@ -536,53 +678,36 @@ class Welcome(Adw.Window):
 
     def autostart_toggled(self, row, _):
         try:
-            set_autostart(row.get_active())
+            desktops.set_autostart(row.get_active())
         except OSError as error:
             self.toasts.add_toast(Adw.Toast(title=f"Could not change autostart: {error.strerror}", use_markup=False))
 
     def install_voice(self):
         self.installing = True
-        self.voice.set_sensitive(False)
-        self.progress.set_visible(True)
-        self.progress_label.set_visible(True)
-        self.pulse = GLib.timeout_add(120, lambda: self.progress.pulse() or True)
-        self.go(EXTRAS, animate=False)
-        self.run_steps(voice_install_steps(data_dir() / "voice"))
+        voice_install.start()
 
-    def run_steps(self, steps):
-        if not steps:
-            return self.voice_finished(True)
-        title, argv = steps[0]
-        self.progress_label.set_label(title + "…")
-        try:
-            process = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
-        except GLib.Error:
-            return self.voice_finished(False)
-        process.wait_check_async(None, self.step_done, steps[1:])
-
-    def step_done(self, process, result, rest):
-        try:
-            process.wait_check_finish(result)
-        except GLib.Error:
-            return self.voice_finished(False)
-        self.run_steps(rest)
-
-    def voice_finished(self, ok):
-        GLib.source_remove(self.pulse)
-        self.installing = False
-        self.progress.set_visible(False)
-        self.progress_label.set_visible(False)
-        if ok:
+    def voice_changed(self):
+        running = voice_install.running
+        self.progress_label.set_label(voice_install.step)
+        self.progress.set_fraction(voice_install.fraction)
+        for widget in (self.progress_label, self.progress):
+            widget.set_visible(running)
+        self.voice.set_sensitive(not running and not voice_installed())
+        if running:
+            announce(self, voice_install.step)
+            self.sync_arrows()
+            return
+        waiting, self.installing = self.installing, False
+        if voice_installed():
             self.voice.set_subtitle("Installed")
-            self.go(DONE)
+            if waiting:
+                self.step(1)
         else:
             self.voice.set_active(False)
-            self.voice.set_sensitive(True)
-            self.toasts.add_toast(Adw.Toast(title="Voice setup failed. Check your connection and try again.",
-                                            use_markup=False))
-            self.go(EXTRAS, animate=False)
+            self.toast("Voice setup failed. Check your connection and try again.")
+        self.sync_arrows()
 
     def finish(self):
-        self.closed = True
+        self.stop()
         self.app.welcome_finished(self.agent)
         self.destroy()

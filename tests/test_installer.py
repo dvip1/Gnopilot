@@ -359,11 +359,11 @@ from gnopilot import shortcuts as s
 wm = Gio.Settings.new("org.gnome.desktop.wm.keybindings")
 if "<Alt>space" not in wm.get_strv("activate-window-menu"):
     print("skip"); raise SystemExit
-print(s.apply_toggle("<Alt>space", "/bin/true"))
+print(s.apply_toggle("<Alt>space", "/usr/bin/gnopilot"))
 print(list(wm.get_strv("activate-window-menu")), s.released_path().exists())
-s.apply_toggle("<Alt>space", "/bin/true")  # Again: the record must survive.
+s.apply_toggle("<Alt>space", "/usr/bin/gnopilot")  # Again: the record must survive.
 print(s.released_path().exists())
-s.apply_toggle("<Ctrl><Alt>g", "/bin/true")
+s.apply_toggle("<Ctrl><Alt>g", "/usr/bin/gnopilot")
 print(list(wm.get_strv("activate-window-menu")), s.released_path().exists())
 toggle = Gio.Settings.new_with_path(s.SCHEMA + ".custom-keybinding", s.TOGGLE)
 print(toggle.get_string("binding"), toggle.get_string("command"))
@@ -371,7 +371,7 @@ print(toggle.get_string("binding"), toggle.get_string("command"))
         if out == ['skip']:
             self.skipTest('GNOME keybinding schema unavailable')
         self.assertEqual(out, ["['Window Menu']", '[] True', 'True', "['<Alt>space'] False",
-                               '<Ctrl><Alt>g /bin/true'])
+                               '<Ctrl><Alt>g /usr/bin/gnopilot'])
 
     def test_rejects_key_of_another_custom_shortcut(self):
         out = self.run_py('''
@@ -382,7 +382,7 @@ Gio.Settings.new(s.SCHEMA).set_strv(s.KEY, [other])
 Gio.Settings.new_with_path(s.SCHEMA + ".custom-keybinding", other).set_string("binding", "<Super>g")
 Gio.Settings.new_with_path(s.SCHEMA + ".custom-keybinding", other).set_string("name", "Notes")
 try:
-    s.apply_toggle("<Super>g", "/bin/true")
+    s.apply_toggle("<Super>g", "/usr/bin/gnopilot")
 except ValueError as error:
     print(error)
 ''')

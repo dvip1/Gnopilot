@@ -3,6 +3,7 @@
 The launcher's own widgets move into this layout and back, so the conversation, draft,
 attachments and Hermes session are never copied between two windows.
 """
+import ctypes
 import datetime
 import json
 import os
@@ -16,6 +17,7 @@ from .answers import AnswerView, export_file, tool_text
 from .const import (CHATS_SIDEBAR_WIDTH, COMPACT_MIN_HEIGHT, CONTEXT_PANEL_WIDTH, TIGHTEN_BELOW,
                     WINDOW_MIN_SIZE, WINDOW_SIZE, WORKSPACE_SIDEBAR_FRACTION)
 from .desktop import background, home_path as home, keycap
+from .desktops import detect
 from .palette import clear
 from .shortcuts import LOCAL
 from .tabs import bound, in_front
@@ -67,6 +69,56 @@ def recenter_niri(width, height):
         return True
     except (OSError, ValueError, KeyError, IndexError):
         return False
+
+
+def recenter(window, width, height):
+    """Center the window where the desktop lets an app place itself: niri, and X11 except on GNOME."""
+    if os.environ.get("NIRI_SOCKET"):
+        return recenter_niri(width, height)
+    surface = window.get_surface()
+    # Other Wayland compositors place windows themselves; the launcher's fixed size makes them float it.
+    if not hasattr(surface, "get_xid") or detect() == "gnome":
+        return False
+    return recenter_x11(surface, width, height)
+
+
+def recenter_x11(surface, width, height):
+    """Center our window on the monitor under the pointer. GTK 4 has no call for this."""
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        return False
+    window, number, integer = ctypes.c_ulong, ctypes.c_uint, ctypes.c_int
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.restype = window
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XQueryPointer.argtypes = [ctypes.c_void_p, window, *[ctypes.POINTER(kind) for kind in (
+        window, window, integer, integer, integer, integer, number)]]
+    x11.XGetGeometry.argtypes = [ctypes.c_void_p, window, *[ctypes.POINTER(kind) for kind in (
+        window, integer, integer, number, number, number, number)]]
+    x11.XMoveWindow.argtypes = [ctypes.c_void_p, window, integer, integer]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return False
+    try:
+        x, y = integer(), integer()
+        x11.XQueryPointer(display, x11.XDefaultRootWindow(display), window(), window(), x, y,
+                          integer(), integer(), number())
+        scale = surface.get_scale_factor()
+        areas = [monitor.get_geometry() for monitor in surface.get_display().get_monitors()]
+        area = next((a for a in areas if a.x * scale <= x.value < (a.x + a.width) * scale
+                     and a.y * scale <= y.value < (a.y + a.height) * scale), areas[0] if areas else None)
+        if area is None:
+            return False
+        # X11 counts device pixels, and its window includes the shadow GTK draws around ours.
+        wide, high = number(int(width) * scale), number(int(height) * scale)
+        x11.XGetGeometry(display, surface.get_xid(), window(), integer(), integer(), wide, high, number(), number())
+        x11.XMoveWindow(display, surface.get_xid(), area.x * scale + (area.width * scale - wide.value) // 2,
+                        area.y * scale + (area.height * scale - high.value) // 2)
+        return True
+    finally:
+        x11.XCloseDisplay(display)
 
 
 class ChatTitle(Adw.Bin):
@@ -340,9 +392,10 @@ class AppMode:
 
     def sync_fullscreen(self, *_):
         self.window_menu.remove_all()
-        for text, action, key in (
-                ("Leave _Fullscreen" if self.window.is_fullscreen() else "_Fullscreen", "fullscreen", "fullscreen"),
-                ("_Return to Launcher", "return-to-launcher", "expand")):
+        items = [("Leave _Fullscreen" if self.window.is_fullscreen() else "_Fullscreen", "fullscreen", "fullscreen")]
+        if self.settings.general.launcher:
+            items.append(("_Return to Launcher", "return-to-launcher", "expand"))
+        for text, action, key in items:
             item = Gio.MenuItem.new(text, "app." + action)
             item.set_attribute_value("accel", GLib.Variant.new_string(LOCAL[key][1]))
             self.window_menu.append_item(item)
@@ -523,6 +576,8 @@ class AppMode:
     def set_app_mode(self, on, *, closing=False):
         if on == self.app_mode or self.window is None:
             return
+        if not on and not self.settings.general.launcher:
+            return  # There is no launcher to go back to.
         if on and self.pinned:
             # Unpin while the launcher still has focus, so the extension accepts the request.
             self.pin_icon.set_active(False)
@@ -592,10 +647,10 @@ class AppMode:
                         return False
                     w = target_w if on else self.launcher_width
                     h = target_h if on else max(COMPACT_MIN_HEIGHT, self.window.get_height())
-                    recenter_niri(w, h)
+                    recenter(self.window, w, h)
                 return False
             if on:
-                recenter_niri(target_w, target_h)
+                recenter(self.window, target_w, target_h)
             GLib.idle_add(center)
             GLib.timeout_add(40, center)
         if not closing:
@@ -621,7 +676,9 @@ class AppMode:
 
     def closing(self, *_):
         # Closing the big window returns Gnopilot to the launcher; any running reply carries on.
-        if self.app_mode:
+        if self.app_mode and not self.settings.general.launcher:
+            self.save_app_size()
+        elif self.app_mode:
             self.set_app_mode(False, closing=True)
         return False
 

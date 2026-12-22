@@ -4,7 +4,7 @@ from pathlib import Path
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 import shlex
 
-from . import shell
+from . import desktops, shell
 from .activity import COMMAND_SECONDS, duration
 from .answers import SHORT_COMMAND, SHORT_OUTPUT, CopyButton, selectable
 from .const import TOOL_PANEL_HEIGHT
@@ -266,7 +266,9 @@ class Shell:
             return
         preferred = [GLib.getenv("TERMINAL")]
         source = Gio.SettingsSchemaSource.get_default()
-        schema = "org.gnome.desktop.default-applications.terminal"
+        prefix = {"cinnamon": "org.cinnamon.desktop.default-applications", "mate": "org.mate.applications"}.get(
+            desktops.detect(), "org.gnome.desktop.default-applications")
+        schema = prefix + ("-terminal" if prefix == "org.mate.applications" else ".terminal")
         if source is not None and source.lookup(schema, True):
             preferred.append(Gio.Settings.new(schema).get_string("exec"))
         argv = shell.terminal_argv(folder, command, preferred)

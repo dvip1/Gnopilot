@@ -62,6 +62,7 @@ class General(Section):
     agent: str = "hermes"
     local_only: bool = False
     welcomed: bool = False
+    launcher: bool = True  # The compact window and its global shortcut. Off leaves only the app window.
     project_folders: list[str] = Field(default_factory=list)
 
     @field_validator("project_folders")

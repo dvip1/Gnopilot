@@ -54,7 +54,7 @@ HERMES_COMMANDS = {'context', 'tools', 'compress', 'help'}
 SEARCH = {'find', 'open', 'calc', 'history', 'skill'}
 VERBS = {
     'selection': 'Attach', 'clipboard': 'Attach', 'attach': 'Choose files',
-    'screen': 'Capture', 'window': 'Attach', 'new': 'New chat', 'pin': 'Toggle pin',
+    'screen': 'Capture', 'window': 'Attach', 'new': 'New chat', 'pin': 'Toggle',
     'copy': 'Copy', 'replace': 'Review paste', 'preferences': 'Open',
     'calc': 'Calculate', 'skill': 'Choose skill', 'expand': 'Switch', 'shortcuts': 'Open',
     'about': 'Open', 'quit': 'Quit', 'shell': 'Type a command', 'terminal': 'Open',
@@ -221,7 +221,9 @@ class Palette:
             names = [n for n in names if n not in HERMES_COMMANDS and n != 'skill']
         if getattr(self, 'app_mode', False):
             names = [n for n in names if n != 'pin']
-        matches = ranked(names, query, lambda n: (n, ACTIONS[n], KEYWORDS.get(n, n)))
+        names = [n for n in names if self.action_available(n)]
+        titles = {n: self.pin_title() if n == 'pin' else ACTIONS[n] for n in names}
+        matches = ranked(names, query, lambda n: (n, titles[n], KEYWORDS.get(n, n)))
         remote = [] if self.local_only else [
             ('/' + name, self.backend.driver.name, lambda n=name: self.agent_command(n), 'go-up-symbolic', None)
             for name in self.backend.status.commands
@@ -229,10 +231,17 @@ class Palette:
         if not matches and not remote and not (self.saved_draft and self.saved_draft[0]):
             self.show_rows([('Send to agent', 'No local match', self.submit_prompt, 'go-up-symbolic')], 'Send')
             return
-        self.show_rows([(ACTIONS[name], '/' + name, lambda n=name: self.run_action(n), ICONS[name],
+        self.show_rows([(titles[name], '/' + name, lambda n=name: self.run_action(n), ICONS[name],
                           LOCAL[name][0] if name in LOCAL else '!' if name == 'shell' else None)
                         for name in matches] + remote,
                        empty='No matching actions. Try a shorter name.')
+
+    def action_available(self, name):
+        """Whether this desktop, and the choice to use the launcher, leave the action anything to do."""
+        needs = {'window': 'context', 'replace': 'paste'}.get(name)
+        if needs:
+            return needs in self.features
+        return name != 'expand' or self.settings.general.launcher
 
     def agent_command(self, name):
         if self.own_items() or (self.saved_draft and self.saved_draft[0]):
@@ -590,6 +599,8 @@ class Palette:
             {'newtab': self.new_tab, 'closetab': self.close_tab, 'reopentab': self.reopen_tab}[action]()
         elif action == 'pin' and self.app_mode:
             # Pin belongs to the compact launcher; never consume the key in the app window.
+            return False
+        elif action and not self.action_available(action):
             return False
         elif action:
             callbacks = {'stop': self.stop, 'quit': self.quit, 'preferences': self.preferences,

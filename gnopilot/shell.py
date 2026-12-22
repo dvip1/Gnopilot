@@ -285,6 +285,8 @@ TERMINALS = {
     "foot": (["--working-directory={}"], []),
     "wezterm": (["start", "--cwd", "{}"], ["--"]),
     "xfce4-terminal": (["--working-directory={}"], ["-x"]),
+    "mate-terminal": (["--working-directory={}"], ["-x"]),
+    "cosmic-term": (["--working-directory", "{}"], ["--"]),
     "xterm": (None, ["-e"]),
 }
 

@@ -26,7 +26,10 @@ def terminal_command(driver, extra_args=None):
 
 
 def terminal_wrap(argv):
-    for binary, separator in (("ptyxis", "--"), ("gnome-terminal", "--"), ("xdg-terminal-exec", None)):
+    for binary, separator in (("ptyxis", "--"), ("gnome-terminal", "--"), ("xdg-terminal-exec", None),
+                              ("konsole", "-e"), ("xfce4-terminal", "-x"), ("mate-terminal", "-x"),
+                              ("cosmic-term", "--"), ("kgx", "--"), ("ghostty", "-e"), ("kitty", None),
+                              ("alacritty", "-e"), ("foot", None), ("xterm", "-e")):
         path = shutil.which(binary)
         if path:
             return [path, *([separator] if separator else []), *argv]

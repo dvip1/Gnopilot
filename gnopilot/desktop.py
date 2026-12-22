@@ -15,7 +15,7 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from .actions import attachment, transcribe
 from .answers import CopyButton, export_file
-from . import doctor
+from . import desktops, doctor
 from .const import COMPACT_MIN_HEIGHT, VOICE_SAMPLE_RATE
 from .preferences import Preferences
 from .settings import Settings, settings_path
@@ -593,7 +593,7 @@ class Desktop:
             if visible is getattr(self, '_shortcuts_dialog', None):
                 self.raise_dialog(visible)
             return
-        dialog = shortcuts_dialog()
+        dialog = shortcuts_dialog(self.settings.general.launcher, self.features)
         self._shortcuts_dialog = dialog
         self.open_modal(dialog)
         dialog.connect('closed', self.dialog_closed)
@@ -615,7 +615,7 @@ class Desktop:
             application_name='Gnopilot',
             developer_name='Gnopilot contributors',
             version=doctor.VERSION,
-            comments='A compact desktop launcher and chat window for AI agents.',
+            comments='Your AI agents, together on your desktop.',
             copyright='© 2026 Gnopilot contributors',
             license_type=Gtk.License.GPL_3_0)
         self._about_dialog = dialog
@@ -638,6 +638,11 @@ class Desktop:
         self.close_modal(token)
         if not self.modal:
             self.editor.grab_focus()
+        GLib.idle_add(self.leave_launcher)
+        return False
+
+    def leave_launcher(self):
+        """Overridden by the app, which moves to the app window when the launcher was turned off."""
         return False
 
     def inform(self, title, state):
@@ -1449,7 +1454,7 @@ class Desktop:
         bus = self.get_dbus_connection()
         if bus is None:
             if not quiet and method != 'Pin':
-                self.notice('Enable the Gnopilot GNOME extension for window context.')
+                self.notice(desktops.extension_advice())
             return
 
         def should_fallback(err):
@@ -1473,11 +1478,11 @@ class Desktop:
                     if quiet:
                         return
                     if method == 'Pin':
-                        self.notice('Pinned against focus loss' if self.pinned else 'Unpinned')
+                        self.notice('Stays open when you switch apps' if self.pinned else 'Hides when you switch apps')
                     elif method == 'Paste':
                         self.notice('Could not paste. The answer is on your clipboard.')
                     else:
-                        self.notice('Enable the Gnopilot GNOME extension for window context.')
+                        self.notice(desktops.extension_advice())
                     return
                 callback(*data)
             bus.call('org.gnome.Shell', obj, iface, method, params,
@@ -1489,9 +1494,26 @@ class Desktop:
             return
         self.pin_icon.set_active(not self.pinned)
 
+    def pin_title(self):
+        """Only the GNOME extension also keeps the launcher above other windows, as "pin" promises."""
+        return 'Pin Window' if 'pin' in self.features else 'Keep Open'
+
+    def sync_pin(self):
+        title = self.pin_title()
+        self.pin_icon.set_tooltip_text(action_tip('Unpin' if self.pinned and title == 'Pin Window' else title, 'pin'))
+        self.pin_icon.update_property([Gtk.AccessibleProperty.LABEL], [title])
+
+    def sync_features(self):
+        """Learn what the desktop can do now. The GNOME extension can come and go while Gnopilot runs."""
+        def found(host):
+            if self.window is not None and host.features != self.features:
+                self.features = host.features
+                self.sync_pin()
+        background(desktops.current, found, lambda _error: None)
+
     def set_pinned(self, active):
         self.pinned = active
-        self.pin_icon.set_tooltip_text(action_tip('Unpin' if active else 'Pin Window', 'pin'))
+        self.sync_pin()
         self.editor.grab_focus()
         self.bridge('Pin', GLib.Variant('(b)', (self.pinned,)), lambda: None)
 

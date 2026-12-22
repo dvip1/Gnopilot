@@ -3,5 +3,5 @@
   "name": "Gnopilot",
   "description": "Open Gnopilot from the top bar, hover while dragging files to reveal the launcher, pin Gnopilot, share the previous app title and paste a confirmed answer into the previous window.",
   "shell-version": ["51"],
-  "version": 3
+  "version": 4
 }

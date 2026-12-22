@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.Gnopilot</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Gnopilot</name>
+  <summary>Chat with AI agents from any app</summary>
+  <developer id="io.github.gnopilot">
+    <name>Gnopilot contributors</name>
+  </developer>
+  <description>
+    <p>
+      Gnopilot brings the AI agents installed on your computer to your desktop. Ask from a small
+      launcher that a keyboard shortcut opens over any app, or work in a full window with tabs,
+      files and changes.
+    </p>
+    <ul>
+      <li>Use Claude Code, Codex, Hermes, Antigravity or an API provider</li>
+      <li>Attach files, selected text or a screenshot</li>
+      <li>Read the files and Git changes of the project an agent works on</li>
+      <li>Dictate locally, and approve what an agent does before it happens</li>
+    </ul>
+    <p>
+      The launcher is optional. Its shortcut can be set from the app on GNOME, KDE Plasma,
+      Cinnamon, COSMIC, Xfce and MATE; on niri, Hyprland and Sway you paste one line into your
+      configuration. A GNOME Shell extension is included, and is off until you turn it on.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.Gnopilot.desktop</launchable>
+  <icon type="stock">io.github.Gnopilot</icon>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <provides>
+    <binary>gnopilot</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">640</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">mild</content_attribute>
+  </content_rating>
+  <releases>
+    <release version="1" date="2026-12-22"/>
+  </releases>
+</component>

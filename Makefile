@@ -9,7 +9,7 @@ PROC_PATTERN       := (gnopilot|$(notdir $(CURDIR)))/[l]auncher\.py
 
 .PHONY: help install install-all install-extension uninstall rollback recover doctor \
         start start-bg stop kill restart reload dev show status logs \
-        test test-gui check release clean
+        test test-gui check release rpm install-system clean
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -130,7 +130,7 @@ doctor: ## Run offline diagnostics
 
 test: ## Run headless unit tests
 	"$(PYTHON)" tests/test_launcher.py
-	"$(PYTHON)" -m unittest tests.test_backend tests.test_native_agents tests.test_history tests.test_bridge tests.test_installer tests.test_spaces tests.test_settings tests.test_review_fixes tests.test_workspace
+	"$(PYTHON)" -m unittest tests.test_backend tests.test_native_agents tests.test_history tests.test_bridge tests.test_installer tests.test_spaces tests.test_settings tests.test_review_fixes tests.test_workspace tests.test_desktops
 	"$(PYTHON)" tests/test_interactions.py
 
 test-gui: ## Run GTK GUI regression tests on the current desktop
@@ -141,6 +141,36 @@ check: ## Run full isolated Wayland test suite (trials/check)
 
 release: ## Build and verify a release archive
 	"$(PYTHON)" trials/release.py --verify
+
+# ---------------------------------------------------------------------------
+# System packages
+# ---------------------------------------------------------------------------
+
+PREFIX  ?= /usr
+DESTDIR ?=
+APP_ID  := io.github.Gnopilot
+SHARE    = $(DESTDIR)$(PREFIX)/share
+RPM_DIR ?= $(CURDIR)/dist
+RPM_RELEASE ?= 2
+RPM_TOP := $(CURDIR)/.test/rpmbuild
+
+install-system: ## For packagers: install for all users into DESTDIR and PREFIX
+	@test -n "$(DESTDIR)" || { echo "Set DESTDIR. To install for yourself, use 'make install'."; exit 1; }
+	find gnopilot icons -type f \( -name '*.py' -o -name '*.svg' -o -path 'gnopilot/assets/*' \) \
+		-exec install -Dm644 '{}' '$(SHARE)/gnopilot/{}' ';'
+	install -Dm755 launcher.py "$(SHARE)/gnopilot/launcher.py"
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	ln -sfn ../share/gnopilot/launcher.py "$(DESTDIR)$(PREFIX)/bin/gnopilot"
+	install -Dm644 packaging/$(APP_ID).desktop -t "$(SHARE)/applications"
+	install -Dm644 packaging/$(APP_ID).metainfo.xml -t "$(SHARE)/metainfo"
+	install -Dm644 icons/hicolor/scalable/apps/$(APP_ID).svg -t "$(SHARE)/icons/hicolor/scalable/apps"
+	install -Dm644 extension/extension.js extension/metadata.json extension/pip-symbolic.svg \
+		-t "$(SHARE)/gnome-shell/extensions/gnopilot@local"
+
+rpm: ## Build an RPM from the working tree into dist/ (needs rpm-build)
+	"$(PYTHON)" trials/release.py --out "$(RPM_TOP)/SOURCES"
+	rpmbuild -bb --define "_topdir $(RPM_TOP)" --define "_rpmdir $(RPM_DIR)" \
+		--define "gnopilot_release $(RPM_RELEASE)" packaging/gnopilot.spec
 
 clean: ## Remove Python bytecode caches
 	find . -type d -name '__pycache__' -prune -exec rm -rf {} +

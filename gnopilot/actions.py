@@ -179,7 +179,7 @@ def transcribe(wav, voice):
             raise RuntimeError("Local dictation timed out.") from None
         except subprocess.CalledProcessError:
             raise RuntimeError("Local whisper-cli dictation failed.") from None
-    raise RuntimeError("Local Whisper unavailable. Run ./setup --voice and check the model cache.")
+    raise RuntimeError("Voice Typing isn’t installed. Install it in Preferences → Voice.")
 
 
 def transcribe_hosted(wav, voice):

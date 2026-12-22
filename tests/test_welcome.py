@@ -1,4 +1,4 @@
-"""Project folders in the welcome tour and Preferences. Synthetic folders only."""
+"""The welcome tour on each desktop, and project folders in it and in Preferences. Nothing real is changed."""
 from pathlib import Path
 import tempfile
 import time
@@ -12,8 +12,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
-from gnopilot import preferences, welcome  # noqa: E402
+from gnopilot import desktops, preferences, setup_ui, welcome  # noqa: E402
+from gnopilot.launcher import Launcher  # noqa: E402
 from gnopilot.settings import Settings  # noqa: E402
+from tests.fakes import GNOME, KRUNNER, Fake, desktop  # noqa: E402
 
 
 def settle(until=lambda: False, seconds=1):
@@ -62,8 +64,8 @@ class ProjectFolderTests(unittest.TestCase):
         window.present()
         settle(window.get_mapped)
         window.go(welcome.PROJECTS, animate=False)
-        settle(lambda: window.index == welcome.PROJECTS and window.folders_ready)
-        self.assertEqual(window.index, welcome.PROJECTS)
+        settle(lambda: window.page == welcome.PROJECTS and window.folders_ready)
+        self.assertEqual(window.page, welcome.PROJECTS)
 
     def checked(self, window):
         return [path for path, check in window.folders.items() if check.get_active()]
@@ -104,7 +106,7 @@ class ProjectFolderTests(unittest.TestCase):
         window.present()
         settle(window.get_mapped)
         window.go(welcome.PROJECTS, animate=False)
-        settle(lambda: window.index == welcome.PROJECTS, .4)
+        settle(lambda: window.page == welcome.PROJECTS, .4)
         window.next()
         app.projects_changed.assert_not_called()
         window.close()
@@ -159,6 +161,247 @@ class ProjectFolderTests(unittest.TestCase):
         self.assertEqual(settings.general.project_folders, ["/x/b", "/x/c"])
         pref.toast.assert_called_once()
         self.assertEqual(pref.app.projects_changed.call_count, 2)
+
+
+@unittest.skipUnless(Gdk.Display.get_default(), "requires a display")
+class SetupTourTests(unittest.TestCase):
+    """The tour on each kind of desktop, with stand-in shortcut backends."""
+
+    def setUp(self):
+        Adw.init()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "settings.ini"
+        module = SimpleNamespace(suggest_folders=lambda: [], count_projects=lambda path: 0)
+        self.host = None
+        self.addCleanup(self.leave)
+        for mocked in (patch.dict(sys.modules, {"gnopilot.projects": module}),
+                       patch.object(desktops, "data_dir", lambda: Path(self.tmp.name)),
+                       patch.object(welcome, "voice_installed", lambda: False)):
+            mocked.start()
+            self.addCleanup(mocked.stop)
+
+    def leave(self):
+        host, self.host = self.host, None
+        if host:
+            host.__exit__()
+
+    def tour(self, ident, fake=None, on=True, welcomed=False, **extension):
+        self.leave()  # One desktop at a time.
+        self.host = desktop(ident, fake, **extension)
+        self.host.__enter__()
+        settings = Settings.load(self.path)
+        settings.general.launcher, settings.general.welcomed = on, welcomed
+        app = SimpleNamespace(settings=settings, preferences_path=self.path, window=None, welcome_finished=Mock())
+        app.set_launcher = Mock(side_effect=lambda on, done: Launcher.set_launcher(app, on, done))
+        with patch.object(welcome.Adw.Window, "__init__",
+                          lambda self, application=None, **props: Gtk.Window.__init__(self, **props)):
+            window = welcome.Welcome(app)
+        self.addCleanup(window.destroy)
+        self.addCleanup(window.stop)
+        window.present()
+        settle(lambda: window.get_mapped() and not window.loading)
+        return window, app
+
+    def walk(self, window):
+        """Press Next to the end and return the pages seen."""
+        seen = [window.page]
+        window.step(1)
+        while window.page != welcome.DONE and len(seen) < 12:
+            seen.append(window.page)
+            window.next()
+            settle(lambda: not window.busy)
+        return seen + [window.page]
+
+    def test_every_desktop_with_and_without_the_launcher(self):
+        rest = [welcome.AGENTS, welcome.PROJECTS, welcome.EXTRAS, welcome.DONE]
+        for ident, fake, keys in (("gnome", Fake(own=GNOME), 2), ("kde", Fake("kde", own=KRUNNER), 2),
+                                  ("niri", None, 2), ("sway", None, 2), ("hyprland", None, 2), ("other", None, 1)):
+            with self.subTest(ident):
+                window, app = self.tour(ident, fake)
+                self.assertEqual(self.walk(window), [welcome.HELLO, welcome.LAUNCHER,
+                                                     *(welcome.SHORTCUT, welcome.TRY)[:keys], *rest])
+                app.set_launcher.assert_not_called()  # It was on already.
+                self.assertEqual(self.pages(window), window.route())
+                window.stop()
+                window, app = self.tour(ident, fake)
+                window.choose_launcher(False)
+                self.assertEqual(self.walk(window), [welcome.HELLO, welcome.LAUNCHER, *rest])
+                self.assertFalse(Settings.load(self.path).general.launcher)
+                self.assertEqual(window.done_status.get_description(), "Open it from your apps whenever you need it")
+                Settings().save(self.path)
+                window.stop()
+
+    def pages(self, window):
+        shown = [window.carousel.get_nth_page(i) for i in range(window.carousel.get_n_pages())]
+        return [next(name for name, page in window.pages.items() if page is widget) for widget in shown]
+
+    def test_first_run_picks_a_key_that_is_free_and_binds_it_once(self):
+        for ident, fake, expected in (
+                ("gnome", Fake(own=GNOME), "<Alt>space"), ("kde", Fake("kde", own=KRUNNER), "<Super>space"),
+                ("gnome", Fake(own=GNOME, taken={"<Alt>space": "Quick Notes"}), "<Super>space")):
+            window, _ = self.tour(ident, fake)
+            self.assertTrue(desktops.same(window.binding, expected), (ident, window.binding))
+            self.assertEqual(fake.calls, [])  # Nothing is bound until Next.
+            window.go(welcome.SHORTCUT, animate=False)
+            window.next()
+            settle(lambda: not window.busy)
+            self.assertEqual([call[0] for call in fake.calls], ["bind"])
+            self.assertEqual(window.page, welcome.TRY)
+            window.step(-1)
+            settle(lambda: not window.loading)
+            window.next()
+            self.assertEqual(len(fake.calls), 1)
+            window.stop()
+
+    def test_a_key_another_app_uses_cannot_be_chosen(self):
+        window, _ = self.tour("gnome", Fake(taken={"<Alt>space": "Quick Notes"}))
+        row = window.key_rows["<Alt>space"][0]
+        self.assertFalse(row.get_sensitive())
+        self.assertIn("Quick Notes", row.get_subtitle())
+
+    def test_reopening_changes_nothing(self):
+        for keys, picked in (({"toggle": "<Alt>space"}, "<Alt>space"), ({"toggle": "<Ctrl><Alt>g"}, "custom"),
+                             ({}, "")):
+            with self.subTest(keys):
+                fake = Fake("kde", keys, own=KRUNNER)
+                window, app = self.tour("kde", fake, welcomed=True)
+                self.assertEqual(window.picked(), picked)
+                self.walk(window)
+                self.assertEqual((fake.calls, fake.keys), ([], keys))
+                app.set_launcher.assert_not_called()
+                self.assertFalse(self.path.exists())
+                window.stop()
+        window, app = self.tour("kde", Fake("kde"), on=False, welcomed=True)
+        self.assertNotIn(welcome.SHORTCUT, self.walk(window))
+        app.set_launcher.assert_not_called()
+
+    def test_failed_bind_stays_on_the_page_and_says_why(self):
+        fake = Fake(keys={"toggle": "<Ctrl><Alt>g"}, own=GNOME, refuse="Already used by “Quick Notes”")
+        window, _ = self.tour("gnome", fake, welcomed=True)
+        window.go(welcome.SHORTCUT, animate=False)
+        window.key_rows["<Alt>space"][1].set_active(True)
+        window.next()
+        settle(lambda: not window.busy)
+        row = window.key_rows["<Alt>space"][0]
+        self.assertEqual((window.page, row.get_subtitle()), (welcome.SHORTCUT, fake.refuse))
+        self.assertTrue(row.has_css_class("failed"))
+        self.assertEqual(window.applied, "<Ctrl><Alt>g")
+        # Going back to the key that is still set needs no change.
+        window.key_rows["custom"][1].set_active(True)
+        window.choose_key(window.custom)
+        self.assertFalse(row.has_css_class("failed"))
+        calls = len(fake.calls)
+        window.next()
+        self.assertEqual((window.page, len(fake.calls)), (welcome.TRY, calls))
+
+    def test_no_shortcut_removes_the_key(self):
+        fake = Fake(keys={"toggle": "<Alt>space"})
+        window, _ = self.tour("gnome", fake, welcomed=True)
+        window.go(welcome.SHORTCUT, animate=False)
+        window.key_rows[""][1].set_active(True)
+        window.next()
+        settle(lambda: not window.busy)
+        self.assertEqual((fake.calls, window.page), ([("unbind",)], welcome.AGENTS))
+
+    def test_launcher_choice_removes_and_restores_the_key(self):
+        fake = Fake("kde", {"toggle": "<Ctrl><Alt>g"})
+        window, _ = self.tour("kde", fake, welcomed=True)
+        window.go(welcome.LAUNCHER, animate=False)
+        window.choose_launcher(False)
+        window.next()
+        settle(lambda: not window.busy)
+        self.assertEqual((fake.keys, window.page), ({}, welcome.AGENTS))
+        window.step(-1)
+        window.choose_launcher(True)
+        window.next()
+        settle(lambda: not window.busy and not window.loading)
+        self.assertEqual((window.page, window.picked(), window.custom), (welcome.SHORTCUT, "custom", "<Ctrl><Alt>g"))
+
+    def test_launcher_key_that_will_not_go_is_explained_once(self):
+        fake = Fake("kde", {"toggle": "<Alt>space"}, refuse="Could not change the shortcut")
+        window, _ = self.tour("kde", fake, welcomed=True)
+        window.go(welcome.LAUNCHER, animate=False)
+        window.choose_launcher(False)
+        window.next()
+        settle(lambda: not window.busy)
+        self.assertEqual(window.page, welcome.LAUNCHER)
+        self.assertTrue(window.launcher_note.get_visible())
+        self.assertEqual(window.launcher_note.get_label(), fake.refuse)
+        window.next()
+        self.assertEqual(window.page, welcome.AGENTS)
+
+    def test_config_snippet_follows_the_key(self):
+        window, _ = self.tour("niri")
+        box = shown(window.pages[welcome.SHORTCUT], setup_ui.SnippetBox)[0]
+        box.show_key("<Super>g")
+        self.assertEqual(window.binding, "<Super>g")
+        self.assertIn("Super+G", box.code.get_label().replace("Mod+g", "Super+G").replace("Super+g", "Super+G"))
+        self.assertFalse(box.hint.get_visible())
+        window.go(welcome.DONE, animate=False)
+        self.assertEqual(window.done_status.get_description(), "Press Super+G once it’s in your niri config")
+        window, _ = self.tour("sway")
+        box = shown(window.pages[welcome.SHORTCUT], setup_ui.SnippetBox)[0]
+        self.assertEqual(box.hint.get_label(), "Then reload Sway")
+
+    def test_extension_row_and_sign_out(self):
+        for state, running, row, pending in (("available", False, True, False), ("enabled", True, True, False),
+                                             ("enabled", False, True, True), ("blocked", False, False, False),
+                                             ("missing", False, False, False), ("not-applicable", False, False, False)):
+            with self.subTest(state=state, running=running):
+                window, _ = self.tour("gnome", Fake(), extension=state, running=running)
+                self.assertEqual(window.extension is not None, row)
+                self.assertEqual("Sign out" in window.done_text(), pending)
+                desktops.set_extension.assert_not_called()
+                window.stop()
+
+    def test_recorder(self):
+        done = Mock()
+        fake = Fake(own={"<Super>v": "Notification List"}, taken={"<Ctrl><Alt>x": "Quick Notes"})
+        window, _ = self.tour("gnome", fake)
+        recorder = setup_ui.KeyRecorder(done, clearable=True)
+        recorder.present(window)
+        settle(recorder.get_mapped)
+        mods = Gdk.ModifierType
+        press = lambda key, state=mods(0): recorder.pressed(None, key, 0, state)  # noqa: E731
+        self.assertTrue(press(Gdk.KEY_g))
+        self.assertIn("Include", recorder.prompt.get_label())
+        press(Gdk.KEY_x, mods.CONTROL_MASK | mods.ALT_MASK)
+        settle(lambda: recorder.accel)
+        self.assertFalse(recorder.replace.get_visible())
+        press(Gdk.KEY_v, mods.SUPER_MASK)
+        settle(recorder.replace.get_visible)
+        self.assertEqual(recorder.prompt.get_label(), "Used by Notification List")
+        self.assertIs(window.get_focus(), recorder.replace)
+        for key in (Gdk.KEY_Tab, Gdk.KEY_Return, Gdk.KEY_space):
+            self.assertFalse(press(key))
+        done.assert_not_called()
+        recorder.replace.emit("clicked")
+        done.assert_called_once_with("<Super>v")
+        recorder = setup_ui.KeyRecorder(done, clearable=True)
+        recorder.present(window)
+        settle(recorder.get_mapped)
+        press(Gdk.KEY_BackSpace)
+        done.assert_called_with("")
+
+    def test_interrupted_voice_install_is_not_installed(self):
+        python = Path(self.tmp.name) / "python"
+        python.touch()
+        install = setup_ui.VoiceInstall()
+        steps = lambda *_: [("Failing", ["/bin/false"])]  # noqa: E731
+        with patch.object(setup_ui, "whisper_python", lambda: str(python)), \
+                patch.object(setup_ui, "find_uv", lambda: "/bin/true"), \
+                patch.object(setup_ui, "voice_install_steps", steps):
+            self.assertTrue(setup_ui.voice_installed())
+            install.start()
+            settle(lambda: not install.running)
+            self.assertTrue(install.failed)
+            self.assertFalse(setup_ui.voice_installed())
+            with patch.object(setup_ui, "voice_install_steps", lambda *_: [("Fine", ["/bin/true"])]):
+                install.start()
+                settle(lambda: not install.running)
+            self.assertFalse(install.failed)
+            self.assertTrue(setup_ui.voice_installed())
 
 
 class ProjectFolderSetting(unittest.TestCase):

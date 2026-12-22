@@ -4,33 +4,28 @@ Every change is validated by the settings model, saved at once, and applied with
 Keyboard shortcuts have their own window (shortcuts.py); API keys go to the keyring only.
 """
 import re
-import subprocess
 import weakref
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 from pydantic import ValidationError
 
-from . import credentials, doctor
+from . import credentials, desktops, doctor
 from .agents import PROVIDER_PREFIX, register_providers
 from .const import DEFAULT_THEME, PROVIDER_KINDS, THEMES, WINDOW_SIZE
 from .settings import Provider, SLUG
 from .spaces import shorten_home
-from .previews import WindowPreview
+from .previews import CHOICE_CSS, WindowPreview, choice_grid
+from .setup_ui import (CSS as SETUP_CSS, KeyRecorder, SnippetDialog, announce, config_name, copy_button,
+                       extension_text, find_uv, keycaps, voice_install, voice_installed)
 from .theme import palette
 
 SAVE_FAILED = "Could not save preferences. Changes apply this session only."
 CSS = """
 .appearance-choices { padding: 6px; }
 .appearance-choices.card { padding: 18px 12px; }
-.choice { padding: 6px; border-radius: 14px; }
-.choice:selected { background: none; }
-.choice .preview { border-radius: 9px; }
-.choice:selected .preview { outline: 3px solid var(--accent-color); outline-offset: 3px; }
-.choice .check { min-width: 20px; min-height: 20px; border-radius: 10px; margin: 6px; opacity: 0;
-                 background: var(--accent-bg-color); color: var(--accent-fg-color); }
-.choice:selected .check { opacity: 1; }
 .instructions { border-radius: 12px; padding: 10px 12px; }
-"""
+row.failed .subtitle { color: var(--error-color); opacity: 1; }
+""" + CHOICE_CSS + SETUP_CSS
 
 
 def bounds(model, field):
@@ -55,6 +50,7 @@ class Preferences(Adw.Dialog):
                          width_request=360, height_request=360)
         self.app = app
         self.settings = app.settings
+        self.desktop = desktops.current()
         self.manager = Adw.StyleManager.get_default()
         self.css = Gtk.CssProvider()
         self.css.load_from_string(CSS)
@@ -220,9 +216,9 @@ class Preferences(Adw.Dialog):
         def show(saved):
             if self._closed:
                 return
-            status.set_subtitle("Saved in GNOME Keyring" if saved else
+            status.set_subtitle("Saved in your keyring" if saved else
                                 "No key saved" if credentials.available() else
-                                "Install libsecret and GNOME Keyring to save keys")
+                                "Install libsecret and a keyring service to save keys")
             remove.set_visible(saved)
 
         def stored(error):
@@ -231,7 +227,7 @@ class Preferences(Adw.Dialog):
             if error:
                 self.toast(error)
             else:
-                self.toast("Key saved in GNOME Keyring")
+                self.toast("Key saved in your keyring")
                 show(True)
 
         def apply(row):
@@ -254,12 +250,14 @@ class Preferences(Adw.Dialog):
     # Pages
 
     def general(self, page):
-        group = Adw.PreferencesGroup(title="Behaviour")
+        group = Adw.PreferencesGroup(title="Behavior")
         page.add(group)
+        self.background_row(group)
         self.switch(group, "general", "notify", "Notify When Hidden",
-                    "Show a notification when a reply finishes while Gnopilot is hidden")
-        self.switch(group, "general", "dismiss", "Hide on Focus Loss",
-                    "Hide the compact launcher unless it is pinned")
+                    "Shows a notification when a reply finishes")
+        self.launcher_rows(page)
+        if self.desktop.extension != "not-applicable":
+            self.extension_row(page)
         agents = Adw.PreferencesGroup(title="Agent")
         page.add(agents)
         self.link(agents, "Agents and Models", "Choose an agent, sign in and pick a default model",
@@ -272,14 +270,6 @@ class Preferences(Adw.Dialog):
         self.link(shortcuts, "Keyboard Shortcuts", "Ctrl+?",
                   lambda: self.close_then(self.app.show_shortcuts))
 
-        def keyboard():
-            from .onboarding import spawn_reaped
-            try:
-                spawn_reaped(["gnome-control-center", "keyboard"])
-            except OSError:
-                self.toast("Could not open GNOME Keyboard settings.")
-        self.link(shortcuts, "Global Shortcuts", "GNOME Settings → Keyboard → Custom Shortcuts", keyboard)
-
         checks = doctor.report().get("checks", [])
         health = Adw.PreferencesGroup(title="Diagnostics")
         page.add(health)
@@ -289,6 +279,158 @@ class Preferences(Adw.Dialog):
         for code in checks:
             health.add(Adw.ActionRow(title=code.replace("_", " ").capitalize(), use_markup=False,
                                      subtitle=doctor.FIXES.get(code, "Check your installation.")))
+
+    def background_row(self, group):
+        row = Adw.SwitchRow(title="Run in Background", subtitle="Opens instantly",
+                            active=desktops.autostart_path().is_file())
+
+        def changed(row, _):
+            try:
+                desktops.set_autostart(row.get_active())
+            except OSError as error:
+                self.toast(f"Could not change autostart: {error.strerror}")
+        row.connect("notify::active", changed)
+        group.add(row)
+
+    def launcher_rows(self, page):
+        """The launcher, its shortcut, and what only matters while it is on."""
+        general = self.settings.general
+        group = Adw.PreferencesGroup(title="Launcher")
+        page.add(group)
+        about = "A small window that opens over your other apps"
+        use = Adw.SwitchRow(title="Use Launcher", subtitle=about, active=general.launcher)
+        group.add(use)
+        key = self.key_row(group)
+        stay = "pinned" if "pin" in self.desktop.features else "kept open"
+        hide = self.switch(group, "general", "dismiss", "Hide on Focus Loss",
+                           f"Hides when you switch apps, unless {stay}")
+        slow = desktops.backend().slow
+
+        def show():
+            for row in (key, hide):
+                row.set_visible(general.launcher)
+            if hasattr(self, "extension"):
+                self.show_extension()
+
+        def changed(row, _):
+            on = row.get_active()
+
+            def done(result):
+                if self._closed:
+                    return
+                use.set_sensitive(True)
+                self.fail(use, "" if result.ok else result.message, about)
+                if on:
+                    self.show_key(result.accel, "" if result.ok else result.message)
+                elif self.desktop.shortcut_mode != "direct":
+                    snippet = desktops.snippet("<Alt>space")
+                    place = (f"your {config_name(self.desktop)}" if snippet.kind == "config"
+                             else f"{self.desktop.name}’s settings")
+                    self.toast(f"A key in {place} will now open the app window")
+            if slow:
+                use.set_sensitive(False)
+                if on:
+                    self.key_busy()
+            if not self.app.set_launcher(on, done):
+                self.toast(SAVE_FAILED)
+            show()
+        use.connect("notify::active", changed)
+        show()
+
+    def fail(self, row, message, subtitle=""):
+        """Say on the row itself why a change didn't happen, or go back to its usual subtitle."""
+        row.set_subtitle(message or subtitle)
+        (row.add_css_class if message else row.remove_css_class)("failed")
+        announce(row, message)
+
+    def key_row(self, group):
+        self.key = row = Adw.ActionRow(title="Shortcut", use_markup=False)
+        self.key_value = Adw.Bin(valign=Gtk.Align.CENTER)
+        self.accel = ""
+        row.add_suffix(self.key_value)
+        group.add(row)
+        if self.desktop.shortcut_mode != "direct":
+            snippet = desktops.snippet("<Alt>space")
+            if snippet.kind == "command":
+                row.set_subtitle(f"Give the command {snippet.text} a key in {self.desktop.name}’s settings")
+                self.key_value.set_child(copy_button(lambda: snippet.text))
+                return row
+            row.set_subtitle(f"Add a key in your {config_name(self.desktop)}")
+            open_dialog = lambda *_: SnippetDialog().present(self)
+        else:
+            def recorded(accel):
+                if accel == self.accel:
+                    return
+                self.key_busy()
+                done = lambda result: self._closed or self.show_key(result.accel, "" if result.ok else result.message)
+                desktops.bind(accel, done) if accel else desktops.unbind(done)
+
+            def open_dialog(*_):
+                KeyRecorder(recorded, current=self.accel, clearable=bool(self.accel)).present(self)
+            desktops.run(lambda: desktops.bindings().get("toggle", ""), lambda accel:
+                         self._closed or self.show_key(accel if isinstance(accel, str) else ""))
+        row.set_activatable(True)
+        row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", accessible_role=Gtk.AccessibleRole.PRESENTATION))
+        row.connect("activated", open_dialog)
+        return row
+
+    def show_key(self, accel, message=""):
+        """The shortcut that is really set now, and why it isn't the one just asked for."""
+        if self.desktop.shortcut_mode != "direct":
+            return
+        self.accel = accel
+        self.key.set_sensitive(True)
+        self.key_value.set_child(keycaps(accel) if accel else Gtk.Label(label="Not Set", css_classes=["dim-label"]))
+        self.fail(self.key, message)
+        self.app.update_tool_tips()
+
+    def key_busy(self):
+        if self.desktop.shortcut_mode == "direct":
+            self.key.set_sensitive(False)
+            self.key_value.set_child(Adw.Spinner())
+            self.fail(self.key, "", "Setting…")
+            announce(self.key, "Setting the shortcut…")
+
+    def extension_row(self, page):
+        group = Adw.PreferencesGroup(title="GNOME")
+        page.add(group)
+        if self.desktop.extension == "missing":
+            group.add(Adw.ActionRow(title="Shell Extension", use_markup=False,
+                                    subtitle="Not installed. Reinstall Gnopilot to add it."))
+            return
+        self.extension = row = Adw.SwitchRow(title="Shell Extension", active=desktops.extension_enabled(),
+                                             sensitive=self.desktop.extension in ("available", "enabled"))
+
+        def changed(row, _):
+            desktops.set_extension(row.get_active())
+            self.desktop = desktops.current()
+            self.show_extension()
+            # GNOME Shell starts an extension it already knows within a moment; a new one waits for the next login.
+            GLib.timeout_add(700, recheck)
+
+        def recheck():
+            if not self._closed:
+                self.desktop = desktops.current()
+                self.show_extension()
+                self.app.sync_features()
+            return False
+        row.connect("notify::active", changed)
+        group.add(row)
+        self.show_extension()
+
+    def show_extension(self):
+        state = self.desktop.extension
+        if state == "unsupported-version":
+            versions = (desktops.extension_metadata() or {}).get("shell-version", ())
+            text = ("Needs GNOME " + " or ".join(map(str, versions)) if versions
+                    else "Doesn’t support this version of GNOME")
+        elif state == "blocked":
+            text = "Turn on extensions in GNOME first"
+        elif self.desktop.extension_pending:
+            text = "Sign out to start it"
+        else:
+            text = extension_text(self.settings.general.launcher)
+        self.extension.set_subtitle(text)
 
     def project_folders(self, page):
         from .desktop import background  # It imports this module.
@@ -363,7 +505,7 @@ class Preferences(Adw.Dialog):
         system_motion = Gtk.Settings.get_default().get_property("gtk-enable-animations")
         self.switch(motion, "appearance", "animate", "Animations",
                     "Opening transitions, message motion and Pip" if system_motion
-                    else "Turned off in GNOME Accessibility settings", self.app.update_motion)
+                    else "Turned off in your desktop’s settings", self.app.update_motion)
 
     def colours(self, theme, dark):
         """A theme's window, sidebar, card and accent colours; Adwaita keeps the system accent."""
@@ -371,34 +513,13 @@ class Preferences(Adw.Dialog):
         return window, sidebar, card, self.manager.get_accent_color_rgba() if theme == DEFAULT_THEME else accent
 
     def choices(self, items, selected, size, chosen):
-        """Drawn previews to pick one from, like the style choices in GNOME Settings."""
-        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.BROWSE, homogeneous=True,
-                           min_children_per_line=1, max_children_per_line=min(len(items), 4),
-                           column_spacing=6, row_spacing=6, css_classes=["appearance-choices"])
+        drawn = []
         for ident, name, halves in items:
             preview = WindowPreview(halves, *size)
             self.previews.append(preview)
-            frame = Gtk.Overlay(child=preview, halign=Gtk.Align.CENTER)
-            check = Gtk.Image(icon_name="object-select-symbolic", css_classes=["check"],
-                              halign=Gtk.Align.END, valign=Gtk.Align.END,
-                              accessible_role=Gtk.AccessibleRole.PRESENTATION)
-            frame.add_overlay(check)
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            box.append(frame)
-            box.append(Gtk.Label(label=name))
-            child = Gtk.FlowBoxChild(child=box, css_classes=["choice"])
-            child.update_property([Gtk.AccessibleProperty.LABEL], [name])
-            child.ident = ident
-            grid.append(child)
-            if ident == selected:
-                grid.select_child(child)
-
-        def on_selected(flow):
-            picked = flow.get_selected_children()
-            if picked:
-                chosen(picked[0].ident)
-
-        grid.connect("selected-children-changed", on_selected)
+            drawn.append((ident, preview, name))
+        grid = choice_grid(drawn, selected, chosen)
+        grid.add_css_class("appearance-choices")
         return grid
 
     def layout(self, page):
@@ -461,7 +582,7 @@ class Preferences(Adw.Dialog):
         intro = Adw.PreferencesGroup(
             title="Your Providers",
             description="Each provider appears as an agent. Chat only: API providers can't run tools. "
-                        "Keys are stored in GNOME Keyring and never shown again.")
+                        "Keys are stored in your keyring and never shown again.")
         self.provider_groups = [intro]
         page.add(intro)
         if not self.settings.provider:
@@ -678,8 +799,11 @@ class Preferences(Adw.Dialog):
         toggles.set_active_name(self.settings.voice.engine)
         engine.add(toggles)
 
-        local = Adw.PreferencesGroup(title="On This Computer",
-                                     description="Uses the Whisper model installed by ./setup --voice")
+        absent = Adw.PreferencesGroup(title="On This Computer")
+        page.add(absent)
+        self.voice_row(absent)
+
+        local = Adw.PreferencesGroup(title="On This Computer")
         page.add(local)
         self.entry(local, "voice", "model", "Model")
         self.combo(local, "voice", "device", "Device", {"cpu": "Processor", "cuda": "NVIDIA GPU", "auto": "Automatic"})
@@ -701,12 +825,44 @@ class Preferences(Adw.Dialog):
         self.entry(common, "voice", "language", "Language Code, Empty to Detect", parse=str.strip)
         self.spin(common, "voice", "max_seconds", "Maximum Length", "Seconds before recording stops", step=5)
 
+        settings = self.settings
+
         def show(*_):
-            hosted_on = self.settings.voice.engine == "hosted"
-            local.set_visible(not hosted_on)
+            hosted_on = settings.voice.engine == "hosted"
+            local.set_visible(not hosted_on and voice_installed())
+            absent.set_visible(not hosted_on and not voice_installed())
             hosted.set_visible(hosted_on)
         toggles.connect("notify::active-name", lambda group, _: self.update(
             "voice", "engine", group.get_active_name(), show))
+        voice_install.listeners.append(show)
+        self.connect("closed", lambda *_: voice_install.listeners.remove(show))
+        show()
+
+    def voice_row(self, group):
+        """Install Voice Typing here, for anyone who said no to it in the tour."""
+        row = Adw.ActionRow(title="Voice Typing", use_markup=False)
+        button = Gtk.Button(valign=Gtk.Align.CENTER)
+        button.connect("clicked", lambda *_: voice_install.start())
+        progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=120)
+        progress.update_property([Gtk.AccessibleProperty.LABEL], ["Installing Voice Typing"])
+        row.add_suffix(progress)
+        row.add_suffix(button)
+        group.add(row)
+
+        def show():
+            running, uv = voice_install.running, bool(find_uv())
+            row.set_subtitle(voice_install.step if running else "Needs uv to install" if not uv else
+                             "Setup failed. Check your connection." if voice_install.failed else
+                             "Downloads a speech model")
+            progress.set_visible(running)
+            progress.set_fraction(voice_install.fraction)
+            button.set_visible(not running)
+            button.set_sensitive(uv)
+            button.set_label("Try Again" if voice_install.failed else "Install")
+            if running or voice_install.failed:
+                announce(row, row.get_subtitle())
+        voice_install.listeners.append(show)
+        self.connect("closed", lambda *_: voice_install.listeners.remove(show))
         show()
 
     def privacy(self, page):
@@ -714,6 +870,7 @@ class Preferences(Adw.Dialog):
                                      description="Gnopilot won’t paste answers straight into these apps. "
                                                  "It offers to copy instead")
         page.add(paste)
+        paste.set_visible("paste" in self.desktop.features)
         self.entry(paste, "capture", "protected_apps", "App Names, Separated by Commas",
                    parse=words, show=", ".join)
 
@@ -758,7 +915,7 @@ class Preferences(Adw.Dialog):
                                  subtitle="Each agent keeps its own conversations. Gnopilot keeps a local "
                                           "index of chat titles and topics, not messages"))
         stored.add(Adw.ActionRow(title="API Keys", use_markup=False,
-                                 subtitle="In GNOME Keyring only, never in settings or logs"))
+                                 subtitle="In your keyring only, never in settings or logs"))
 
 
 def buffer_text(view):

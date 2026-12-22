@@ -22,13 +22,14 @@ from .answers import (AnswerView, CopyButton, SelectableLabel, SelectionManager,
 from .backend import TIMED_OUT, Hermes
 from .interactive import CARD_HINT, LEGACY_HINT, CardHost
 from . import companion
-from .const import COMPACT_MIN_HEIGHT
+from .const import COMPACT_MIN_HEIGHT, LEGACY_CONFIG_DIR, SETTINGS_FILE
 from .agents import PROVIDER_PREFIX, driver_name
-from .appmode import TIGHTEN_BELOW, AppMode, recenter_niri
+from . import desktops
+from .appmode import TIGHTEN_BELOW, AppMode, recenter
 from .settings import Settings, settings_path
 from .shell import kill_all, strip_shell_output
 from .shell_ui import SHELL_CSS, Shell
-from .shortcuts import CAPTURES, SCHEMA as SHORTCUT_SCHEMA, action_tip, configured, global_bindings
+from .shortcuts import CAPTURES, action_tip, configured, global_bindings, gnome_bindings
 from .desktop import Desktop, home_path, keycap
 from .palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS, UNTITLED
 from .spaces import (
@@ -396,6 +397,7 @@ class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sideb
         self.screenshot_pending = False
         self.window = None
         self.welcome = None
+        self.features = frozenset()  # Desktop.features, filled in when the window is shown.
         self.backend = Hermes(self.event)
 
     def install_launch_options(self):
@@ -489,7 +491,8 @@ class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sideb
             if not self.app_mode:
                 self.window.hide()
                 return
-            if self.window.is_active() and not self.window.is_suspended():
+            # Without the launcher there is no toggle key: opening Gnopilot always shows it.
+            if self.settings.general.launcher and self.window.is_active() and not self.window.is_suspended():
                 self.window.minimize()
                 return
         self.present_launcher()
@@ -502,13 +505,45 @@ class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sideb
         return self.settings
 
     def needs_welcome(self):
-        """First run on a desktop with GNOME shortcuts and no Gnopilot shortcut yet."""
+        """First run on any desktop. Saved settings, chats or a shortcut mean Gnopilot is set up already."""
         if os.environ.get("GNOPILOT_NO_WELCOME") or self.load_settings().general.welcomed:
             return False
-        source = Gio.SettingsSchemaSource.get_default()
-        if source is None or source.lookup(SHORTCUT_SCHEMA, True) is None:
+        state = Path(GLib.get_user_state_dir()) / "gnopilot/history-v1.sqlite3"
+        legacy = self.preferences_path.parent.parent / LEGACY_CONFIG_DIR / SETTINGS_FILE
+        if any(path.exists() for path in (self.preferences_path, legacy, state)):
             return False
-        return "toggle" not in global_bindings()
+        return "toggle" not in global_bindings() and "toggle" not in gnome_bindings()
+
+    def set_launcher(self, on, done=lambda result: None):
+        """Turn the compact launcher on or off, with its global shortcut.
+
+        done(desktops.Result) is called once the desktop's shortcuts have changed. The setting stays
+        as chosen even if that fails, so the message is worth showing. Returns whether it was saved;
+        otherwise it applies to this session, as other settings do.
+        """
+        self.settings.general.launcher = on
+        try:
+            self.settings.save(self.preferences_path)
+            saved = True
+        except OSError:
+            saved = False
+        if self.window is not None:
+            self.sync_fullscreen()  # The chat menu offers the launcher only when there is one.
+            self.leave_launcher()
+
+        def changed(result):
+            if self.window is not None:
+                self.update_tool_tips()
+            done(result)
+        desktops.rebind(changed) if on else desktops.unbind(changed, remember=True)
+        return saved
+
+    def leave_launcher(self):
+        """Move to the app window once the launcher is turned off, and not under an open dialog."""
+        if (self.window is not None and not self.settings.general.launcher and not self.app_mode
+                and not self.modal and self.dialog_visible() is None):
+            self.set_app_mode(True)
+        return False
 
     def show_welcome(self):
         self.load_settings()
@@ -590,6 +625,9 @@ class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sideb
             self.perk_hero()
 
     def present_launcher(self):
+        """Show the window: the launcher or the app window, whichever is in use."""
+        self.leave_launcher()
+        self.sync_features()
         if self.window.get_visible() and not self.window.is_active():
             # Wayland won't let a shortcut raise, unminimize, or move an already-mapped window to
             # the focused monitor: the command has no activation token, so present() is ignored.
@@ -613,10 +651,10 @@ class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sideb
         self.update_tool_tips()
         self.window.present()
         self.editor.grab_focus()
-        if not getattr(self, "app_mode", False) and os.environ.get("NIRI_SOCKET"):
+        if not getattr(self, "app_mode", False):
             def center():
                 if self.window and self.window.get_visible() and not getattr(self, "app_mode", False):
-                    recenter_niri(self.launcher_width, max(COMPACT_MIN_HEIGHT, self.window.get_height()))
+                    recenter(self.window, self.launcher_width, max(COMPACT_MIN_HEIGHT, self.window.get_height()))
                 return False
             GLib.idle_add(center)
             GLib.timeout_add(40, center)
@@ -676,10 +714,9 @@ class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sideb
         self.screen_width = min([m.width for m in sizes] or [width + 48])
         screen_height = min([m.height for m in sizes] or [900])
         self.room = min(1080, screen_height) - 96
-        # On compositors without the GNOME Shell recentering extension (e.g. Niri), the compact
-        # window starts vertically centered and expands downward, so cap its height safely on-screen.
-        gnome = "gnome" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
-        self.compact_room = self.room if gnome else max(260, screen_height // 2 + 24)
+        # Only the GNOME Shell extension moves the launcher as it grows. Elsewhere it starts
+        # vertically centered and expands downward, so cap its height safely on-screen.
+        self.compact_room = self.room if desktops.detect() == "gnome" else max(260, screen_height // 2 + 24)
         self.limit = min(480, int(screen_height * .5), max(160, self.compact_room - 180))
         self.window = companion.LauncherWindow(application=self, title="Gnopilot",
             default_width=width, default_height=0, resizable=False, hide_on_close=True,
@@ -847,7 +884,7 @@ class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sideb
         self.pin_icon = self.quiet_button("view-pin-symbolic", "Pin Window",
                                           lambda button: self.set_pinned(button.get_active()), toggle=True)
         self.pin_icon.add_css_class("pin")
-        self.pin_icon.set_tooltip_text(action_tip("Pin Window", "pin"))
+        self.sync_pin()
         tools.append(self.pin_icon)
         self.button = Gtk.Button(valign=CENTER, css_classes=["circular", "send"], focus_on_click=False)
         self.button.connect("clicked", lambda *_: self.action())
@@ -2169,9 +2206,23 @@ class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sideb
 install(Launcher)
 
 
+def remove_shortcuts():
+    """gnopilot --remove-shortcuts, for before a system package is removed. Opens no window."""
+    problems = desktops.remove_everywhere()
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    if not problems:
+        print("Gnopilot’s shortcuts and autostart are removed, and your desktop has its keys back.")
+    if desktops.backend().mode() == "manual":
+        print("If you added a shortcut to your desktop’s settings yourself, remove it there.")
+    return int(bool(problems))
+
+
 def main(argv=None):
-    app = Launcher()
-    return app.run(sys.argv if argv is None else argv)
+    argv = sys.argv if argv is None else argv
+    if argv[1:] == ["--remove-shortcuts"]:
+        return remove_shortcuts()
+    return Launcher().run(argv)
 
 
 if __name__ == "__main__":

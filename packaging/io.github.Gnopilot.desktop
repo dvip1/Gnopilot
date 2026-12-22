@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Gnopilot
+GenericName=AI Agent Launcher
+Comment=Your AI agents, together on your desktop
+Exec=gnopilot %U
+Icon=io.github.Gnopilot
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.Gnopilot
+Categories=Utility;
+Keywords=AI;assistant;chat;agent;Claude;Codex;Hermes;

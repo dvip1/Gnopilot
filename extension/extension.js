@@ -9,6 +9,9 @@ import * as DND from 'resource:///org/gnome/shell/ui/dnd.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
 const APP = 'io.github.Gnopilot';
+const PACKAGED = '/usr/bin/gnopilot';
+// Where /usr/sbin is a link to bin, a search path can find the package's command there first.
+const PACKAGED_SBIN = '/usr/sbin/gnopilot';
 const XML = `<node><interface name="io.github.Gnopilot.Bridge">
 <method name="Context"><arg type="s" direction="out"/><arg type="s" direction="out"/></method>
 <method name="Pin"><arg type="b" direction="in"/></method>
@@ -129,6 +132,13 @@ export default class GnopilotBridge extends Extension {
         this._hoverTimer = 0;
     }
 
+    // Both names lead to one file, however the links are laid out.
+    _samePath(first, second) {
+        const [a, b] = [first, second].map(path => Gio.File.new_for_path(path)
+            .query_info('id::file', Gio.FileQueryInfoFlags.NONE, null).get_attribute_string('id::file'));
+        return a !== null && a === b;
+    }
+
     _show() {
         if (Main.sessionMode.isLocked)
             return;
@@ -137,9 +147,12 @@ export default class GnopilotBridge extends Extension {
             Main.activateWindow(this._window);
             return;
         }
+        // A per-user ./setup install comes first, then the system package.
         const script = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnopilot', 'launcher.py']);
+        const argv = GLib.file_test(script, GLib.FileTest.EXISTS)
+            ? ['/usr/bin/python3', script, '--show'] : [PACKAGED, '--show'];
         try {
-            Gio.Subprocess.new(['/usr/bin/python3', script, '--show'], Gio.SubprocessFlags.NONE);
+            Gio.Subprocess.new(argv, Gio.SubprocessFlags.NONE);
         } catch (error) {
             Main.notifyError('Could not open Gnopilot', error.message);
         }
@@ -282,7 +295,8 @@ export default class GnopilotBridge extends Extension {
             const argv = new TextDecoder().decode(bytes).split('\0').filter(Boolean);
             const installed = GLib.build_filenamev([GLib.get_user_data_dir(), 'gnopilot', 'launcher.py']);
             for (const arg of argv.slice(1)) {
-                if (arg === installed || arg === 'gnopilot')
+                if (arg === installed || arg === PACKAGED || arg === 'gnopilot' ||
+                    (arg === PACKAGED_SBIN && this._samePath(PACKAGED_SBIN, PACKAGED)))
                     return true;
                 if (arg.endsWith('/launcher.py') &&
                     GLib.file_test(GLib.build_filenamev([GLib.path_get_dirname(arg), 'gnopilot', 'launcher.py']),

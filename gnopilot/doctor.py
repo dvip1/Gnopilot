@@ -10,12 +10,13 @@ VERSION = '1'
 FIXES = {
     'missing_gi': 'Install PyGObject for the system Python.',
     'missing_schema': 'Install GNOME media key schemas.',
+    'shortcut_service': 'The desktop\'s keyboard shortcut service is not running. Sign in again, or add the shortcut in its keyboard settings.',
     'missing_typelib': 'Install GTK 4 and libadwaita introspection data.',
     'broken_release': 'Re-run the installer with --rollback or reinstall from a complete archive.',
     'interrupted': 'Re-run the installer with --recover before upgrading.',
     'missing_cli': 'Install the selected agent with its vendor instructions or use local actions.',
     'missing_pydantic': 'Install Pydantic 2 for the system Python (python3-pydantic).',
-    'missing_libsecret': 'Install libsecret introspection data to save API keys in GNOME Keyring.',
+    'missing_libsecret': 'Install libsecret introspection data to save API keys in your keyring.',
     'missing_gtksource': 'Install GtkSourceView 5 introspection data (gtksourceview5) for syntax-highlighted workspace file and diff views.',
 }
 
@@ -25,13 +26,17 @@ def report():
               'checks': [], 'agents': {}}
     try:
         import gi
-        from gi.repository import Gio
-        schemas = Gio.SettingsSchemaSource.get_default()
-        if not schemas or not schemas.lookup('org.gnome.settings-daemon.plugins.media-keys', True):
-            result['checks'].append('missing_schema')
+        from . import desktops
+        host = desktops.current()
+        result.update(desktop=host.id, session=host.session or 'unknown', shortcut_mode=host.shortcut_mode,
+                      extension=host.extension)
+        problem = desktops.backend(host.id, host.session).problem()
+        if problem:
+            result['checks'].append('missing_schema' if host.id == 'gnome' else 'shortcut_service')
         try:
             gi.require_version('Gtk', '4.0')
             gi.require_version('Adw', '1')
+            gi.require_version('cairo', '1.0')  # GTK needs it, and packages can leave it out.
         except ValueError:
             result['checks'].append('missing_typelib')
         try:
@@ -62,7 +67,7 @@ def report():
     elif (legacy_root / 'launcher.py').is_file():
         result['installed'] = 'legacy'
     else:
-        result['installed'] = 'absent'
+        result['installed'] = 'system' if Path(__file__).resolve().is_relative_to('/usr') else 'absent'
     if release.is_symlink():
         from .installer import verify_release
         try:
@@ -79,8 +84,10 @@ def report():
     result['shell_loaded'] = 'unknown'
     result['shell_installed'] = 'absent'
     for uuid in ('gnopilot@local', 'hermes-launcher@local'):
-        meta = data / 'gnome-shell/extensions' / uuid / 'metadata.json'
-        if meta.exists():
+        system = [Path(p) for p in (os.getenv('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(':')]
+        meta = next((path for root in (data, *system)
+                     if (path := root / 'gnome-shell/extensions' / uuid / 'metadata.json').exists()), None)
+        if meta:
             try:
                 version = json.loads(meta.read_bytes())['version']
                 result['shell_installed'] = version if type(version) is int else 'unknown'

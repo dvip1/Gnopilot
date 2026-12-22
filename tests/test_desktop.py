@@ -617,11 +617,9 @@ class DesktopGuiTests(unittest.TestCase):
                 controls['Reading Width'].set_value(900)
                 app.set_reading_width.assert_called_with(900)
                 app.preferences_path = Path(folder)
-                with patch('gnopilot.preferences.subprocess.Popen', side_effect=OSError), \
-                        patch.object(dialog, 'toast') as toast:
-                    controls['Global Shortcuts'].emit('activated')
+                with patch.object(dialog, 'toast') as toast:
                     visuals.set_active(False)
-                    self.assertEqual(toast.call_count, 2)
+                    toast.assert_called_once()
                 controls['Agents and Models'].emit('activated')
                 loop = GLib.MainLoop()
                 GLib.timeout_add(600, loop.quit)

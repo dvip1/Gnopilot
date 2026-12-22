@@ -20,8 +20,8 @@ from gnopilot import installer
 def ship_paths():
     files = list(installer.modules(ROOT))
     files.append("setup")
-    files.extend(("LICENSE", "README.md", "docs/RECOVERY.md"))
-    for folder in ("extension", "skills"):
+    files.extend(("LICENSE", "README.md", "docs/RECOVERY.md", "Makefile"))
+    for folder in ("extension", "skills", "packaging"):
         base = ROOT / folder
         if base.is_dir():
             for path in sorted(base.rglob("*")):

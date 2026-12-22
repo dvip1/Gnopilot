@@ -21,9 +21,9 @@ The installer preserves your existing custom shortcut. You can omit any optional
 - **Extension** installs the local GNOME Shell 51 extension. Sign out and back in, then run `gnome-extensions enable gnopilot@local`. This enables recentering as the window grows, always-on-top pinning, previous-window context and confirmed paste. Disable with `gnome-extensions disable gnopilot@local`. A new login also reloads extension upgrades.
 - **Voice** uses uv to install Python 3.13 and faster-whisper in an isolated environment and cache the English base model. Installation may download dependencies and model weights. Dictation runs locally on the CPU using PipeWire and a temporary recording, limited to 60 seconds. You can instead set `HERMES_WHISPER_PYTHON` to a Python executable with faster-whisper and a cached base.en model, or provide whisper-cli on PATH and set `WHISPER_MODEL` to its model file.
 
-The desktop needs system Python with PyGObject, GTK4, Libadwaita, Pydantic 2 (`python3-pydantic`), libsecret (for API keys in GNOME Keyring) and an installed agent CLI, or you can use API providers or local actions only. Developed against Fedora 45, GTK 4.24, Libadwaita 1.10, Hermes 1.0.4 and Antigravity ACP 1.6.1. **Welcome tour.** The first time Gnopilot opens without a shortcut (for example from a system package), a short GNOME-style tour sets the toggle key, lets you test it, picks your default agent and turns on the Shell extension, autostart and voice typing. Run `./launcher.py --welcome` to see it again.
+The desktop needs system Python with PyGObject, GTK4, Libadwaita, Pydantic 2 (`python3-pydantic`), libsecret (for API keys in your keyring) and an installed agent CLI, or you can use API providers or local actions only. Developed against Fedora 45, GTK 4.24, Libadwaita 1.10, Hermes 1.0.4 and Antigravity ACP 1.6.1. **Welcome tour.** The first time Gnopilot opens without a shortcut (for example from a system package), a short GNOME-style tour asks whether to use the launcher, sets the toggle key and lets you test it, picks your default agent and project folders, and offers the Shell extension on GNOME, autostart and voice typing. Run `./launcher.py --welcome` to see it again. It starts from your current setup and changes only what you change.
 
-**Choosing the toggle key.** Run in a terminal, `./setup` asks which key should show and hide Gnopilot: the Copilot key, Alt+Space, Super+Space, Ctrl+Alt+Space, another combination you type, or none. Press Enter to keep the current key. To skip the question, pass `--key copilot`, `--key 'Alt+Space'`, `--key '<Super><Shift>h'` or `--no-key`. If GNOME already uses the key you choose (Alt+Space opens the window menu, Super+Space switches input source), setup frees it for Gnopilot and tells you. Choosing another key or running `./setup --uninstall` gives it back. The Ctrl and Alt capture shortcuts are added only with the Copilot key. You can also change the key later in **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → Gnopilot**.
+**Choosing the toggle key.** Run in a terminal, `./setup` asks which key should show and hide Gnopilot: the Copilot key, Alt+Space, Super+Space, Ctrl+Alt+Space, another combination you type, or none. Press Enter to keep the current key, or to stay without one. If the launcher is turned off in Preferences, setup doesn't ask and sets no shortcut. To skip the question, pass `--key copilot`, `--key 'Alt+Space'`, `--key '<Super><Shift>h'` or `--no-key`, which also removes a shortcut set earlier. If GNOME already uses the key you choose (Alt+Space opens the window menu, Super+Space switches input source), setup frees it for Gnopilot and tells you. Choosing another key or running `./setup --uninstall` gives it back. The Ctrl and Alt capture shortcuts are added only with the Copilot key. You can also change the key later in **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → Gnopilot**.
 
 ### Agent CLIs
 
@@ -35,6 +35,25 @@ The desktop needs system Python with PyGObject, GTK4, Libadwaita, Pydantic 2 (`p
 | Claude Code | `claude` stream-JSON | `claude auth login` |
 
 Codex and Claude Code use their native protocols with the installed CLI (verified with Codex 0.179.0 and Claude Code 2.1.353). Choose them in the agent menu once installed. Existing CLI sign-ins and conversation history are available through each agent. **Load models** reads their catalog without creating a conversation, and **Subscription usage** in Account & setup refreshes limits when reported by Codex, Claude Code or Antigravity. For custom installations set `GNOPILOT_CODEX_PATH` or `GNOPILOT_CLAUDE_PATH` to the executable path before starting the launcher. The native integrations also respect `CODEX_HOME` and `CLAUDE_CONFIG_DIR` respectively.
+
+## Supported desktops
+
+Gnopilot runs on any desktop with GTK 4 and Libadwaita 1.8 or newer. The launcher is optional. Without it, Gnopilot opens as a normal app window. Its global shortcut works like this:
+
+| Desktop | Shortcut |
+|---|---|
+| GNOME | Set from the app. The Shell extension adds recentering, always-on-top pinning, previous-window context, confirmed paste and the top bar icon. |
+| KDE Plasma 6, Cinnamon, COSMIC, MATE, Xfce on X11 | Set from the app. |
+| niri, Sway, Hyprland, labwc, Xfce on Wayland | The app gives you a line to add to your compositor's config. It never edits that file. |
+| Others | Add a custom shortcut that runs `gnopilot` in your desktop's keyboard settings. |
+
+If the desktop itself uses the key you choose, Gnopilot frees it and gives it back when you change or remove the shortcut. It never takes a key from another app.
+
+**System package.** `make rpm` builds `dist/noarch/gnopilot-*.noarch.rpm` for Fedora and openSUSE. The GNOME extension is included but stays off until you enable it. A copy installed with `./setup` keeps its own files and shortcut, and its app menu entry is used while both are installed. Raise the release number to upgrade an installed build: `make rpm RPM_RELEASE=3`.
+
+**Before removing the package,** run `gnopilot --remove-shortcuts`. Removing a package can't change your own settings, so this removes the shortcuts and autostart entry, and gives your desktop its keys back. It covers a copy installed with `./setup` too. If you used Gnopilot on Xfce or KDE Plasma as well, it may ask you to run it again there. Then remove the package, for example with `sudo dnf remove gnopilot`.
+
+For another package format, `make install-system DESTDIR=… PREFIX=/usr` puts every file in place.
 
 ## Copilot shortcuts
 
@@ -133,7 +152,7 @@ The launcher follows GNOME's animation setting. You can also turn off **Animatio
 
 Besides ACP agents, you can chat with an API provider: Anthropic, or any OpenAI-compatible service, including a local one such as Ollama. Add it in **Preferences → Providers**. It then appears as an agent. API providers answer in text only and can't run tools. Anthropic providers need the Anthropic Python SDK (`python3-anthropic` or `pip install anthropic`).
 
-API keys for providers and hosted dictation live only in GNOME Keyring, through libsecret. Gnopilot never writes them to `settings.ini`, command lines, the environment or logs. It never shows a saved key again, and it never follows a redirect with a key. Provider and dictation addresses must use https, or http for a service on this computer. Without a keyring, keys can't be saved.
+API keys for providers and hosted dictation live only in your desktop's keyring, through libsecret. Gnopilot never writes them to `settings.ini`, command lines, the environment or logs. It never shows a saved key again, and it never follows a redirect with a key. Provider and dictation addresses must use https, or http for a service on this computer. Without a keyring, keys can't be saved.
 
 The welcome tour asks where you keep your projects. Change this later in **Preferences → General → Project Folders**; reopen the tour with `--welcome`.
 
@@ -154,6 +173,7 @@ Settings are in `~/.config/gnopilot/settings.ini`, readable only by you. Earlier
 - [tests/](tests/) — Headless unit/contract tests and GTK GUI regression tests
 - [trials/](trials/) — Full isolated Wayland test runner (`trials/check`), WebKit sandbox isolation, benchmarks, soak test, screenshot harness, and release archive builder (`trials/release.py`)
 - [extension/](extension/) — Optional GNOME Shell 51 extension (`gnopilot@local`)
+- [packaging/](packaging/) — RPM spec, desktop file and AppStream metadata
 - [icons/](icons/) — Hicolor SVG app and Pip status icons
 - [skills/](skills/) — Optional Hermes [generative-ui](skills/generative-ui/SKILL.md) skill
 - [plugins/web-chain/](plugins/web-chain/) — Optional Hermes web-search chain plugin
