@@ -3,18 +3,22 @@ from dataclasses import dataclass
 import difflib
 from functools import lru_cache
 from html import unescape
+import math
 import os
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 from weakref import WeakKeyDictionary
 import re
 import xml.etree.ElementTree as ET
-from itertools import groupby
 
-from gi.repository import Adw, Gdk, Graphene, Gtk, GLib, Pango, Gio
+from gi.repository import Adw, Gdk, Graphene, Gsk, Gtk, GLib, Pango, Gio
 
+from . import math_web
+from .activity import (COMMAND_SECONDS, ICONS, RUN_SECONDS, describe, done_alone, duration, summarize,
+                       tool_command, tool_path)
 from .const import TOOL_OUTPUT_LIMIT, TOOL_PANEL_HEIGHT
 from .interactive import Card
+from .mathtext import inline_math, math_markup, split_display_math
 
 VERTICAL = Gtk.Orientation.VERTICAL
 CODE = '<span font_family="monospace" size="90%" background="#808080" bgalpha="16%">'
@@ -31,6 +35,7 @@ LINE_FRAGMENT = re.compile(r"^L(\d+)(?:-L?(\d+))?$", re.I)
 PATH_LINE_SUFFIX = re.compile(r":(\d+(?:-\d+)?)$")
 
 
+LINE_BREAK = "\u2028"  # A single newline to keep, see soft_breaks().
 PENDING = object()
 CARD = object()
 TABLE = object()
@@ -88,31 +93,56 @@ def _list_marker(line):
     return BULLET_LINE.match(line) or NUMBERED_LINE.match(line)
 
 
-def _list_fence_lines(lines):
-    """Find fenced code owned by list items before parsing top-level blocks."""
-    indent = None
-    fence = None
-    protected = set()
+def _list_lines(lines):
+    """Map each line that continues a list item to (item number, columns to remove).
+
+    Paragraphs, tables, quotes and fenced code indented under an item belong to it, also when they
+    follow a nested list. A line under several open items belongs to the deepest one it lines up with."""
+    owned = {}
+    items = []  # Open items, outermost first: (marker column, text column, item number)
+    count = 0
+    fence = owner = None  # An open fence, and the item it belongs to.
     for i, raw in enumerate(lines):
         line = raw.expandtabs(4)
+        blank = not line.strip()
+        column = len(line) - len(line.lstrip())
         if fence:
-            if not line.strip() or len(line) - len(line.lstrip()) >= indent:
-                protected.add(i)
-                close = FENCE.match(line[indent:])
+            if owner is None:
+                close = FENCE.match(line)
+            elif blank or column >= owner[1]:
+                owned[i] = owner
+                close = FENCE.match(line[owner[1]:])
+            else:
+                close = fence = None  # Text left of the item ends its code.
+            if fence:
                 if close and close[1].startswith(fence) and not close[2].strip():
                     fence = None
                 continue
-            fence = None
-        if marker := _list_marker(line):
-            indent = marker.start(marker.lastindex)
-        elif indent is not None and line[:indent] == " " * indent:
-            opening = FENCE.match(line[indent:])
+        if blank:
+            continue
+        # A marker indented like code under its item is still a nested item here, as models write it.
+        if (marker := _list_marker(line)) and not RULE_LINE.match(line):
+            while items and items[-1][0] >= column:
+                items.pop()
+            text = marker.start(marker.lastindex)
+            items.append((column, text, count))
+            opening = FENCE.match(line[text:])
             if opening and (opening[1][0] == "~" or "`" not in opening[2]):
-                protected.add(i)
-                fence = opening[1]
-        elif line.strip():
-            indent = None
-    return protected
+                fence, owner = opening[1], (count, text)  # Code that starts right after the marker.
+            count += 1
+            continue
+        item = next((item for item in reversed(items) if item[1] <= column), None)
+        if item is None and column > 1:
+            item = next((item for item in reversed(items) if item[0] < column), None)
+        if item is None:
+            items.clear()
+            owner = None
+        else:
+            owner = owned[i] = (item[2], min(item[1], column))
+        opening = FENCE.match(line[owner[1]:] if owner else line)
+        if opening and (opening[1][0] == "~" or "`" not in opening[2]):
+            fence = opening[1]
+    return owned
 
 
 def blocks(text, streaming=False):
@@ -120,8 +150,8 @@ def blocks(text, streaming=False):
     lines = []
     fence = None
     fence_indent = 0
-    source = text.replace("\r\n", "\n").split("\n")
-    protected = _list_fence_lines(source)
+    source = split_display_math(text.replace("\r\n", "\n"), streaming).split("\n")
+    protected = _list_lines(source)
     for i, line in enumerate(source):
         match = FENCE.match(line) if fence is not None or i not in protected else None
         if not match:
@@ -147,6 +177,8 @@ def blocks(text, streaming=False):
         else:
             strip = min(fence_indent, len(line) - len(line.lstrip(" ")))
             lines.append(line[strip:])
+    if streaming and fence and lines and fence.startswith(lines[-1].strip()):
+        lines.pop()  # An empty line, or the closing fence on its way.
     tail = "\n".join(lines)
     if fence:
         if streaming and language in ("hermes-ui", "hermes-html"):
@@ -226,6 +258,8 @@ def existing_local_path(path):
 def format_file_label(label, path, line_suffix):
     """Clean display text for a file link: basename or label, plus :line if absent."""
     text = label.strip()
+    if emphasis := re.fullmatch(r"(\*{1,3})([^*]+)\1", text):
+        text = emphasis[2].strip()
     if len(text) >= 2 and text[0] == "`" and text[-1] == "`":
         text = text[1:-1].strip()
     if text.startswith("file://"):
@@ -405,17 +439,24 @@ def inline_markup(text, links=False, *, flow=False, file_lookup=existing_local_p
     while i < len(text):
         ch = text[i]
         escaped_break = False
+        if ch in "$\\" and (formula := inline_math(text, i)):
+            tex, end = formula
+            tex = tex.replace(LINE_BREAK, " ").replace("\n", " ")
+            flush()
+            parts.append(math_markup(tex) or CODE + GLib.markup_escape_text(text[i:end].replace(LINE_BREAK, " ")) + "</span>")
+            i = end
+            continue
         if ch == "\\" and i + 1 < len(text):
             if text[i + 1] in _ESCAPE:
                 buf.append(text[i + 1])
                 i += 2
                 continue
-            if flow and text[i + 1] == "\n":
+            if flow and text[i + 1] in ("\n", LINE_BREAK):
                 escaped_break = True
                 i += 1
                 ch = "\n"
-        if ch == "\n" and flow:
-            hard = escaped_break or text[max(0, i - 2):i] == "  "
+        if ch in ("\n", LINE_BREAK) and flow:
+            hard = escaped_break or ch == LINE_BREAK or text[max(0, i - 2):i] == "  "
             while buf and buf[-1] in (" ", "\t"):
                 buf.pop()
             buf.append("\n" if hard else " ")
@@ -425,7 +466,7 @@ def inline_markup(text, links=False, *, flow=False, file_lookup=existing_local_p
             continue
         if span := spans.get(i):
             begin, end, i = span
-            code = text[begin:end].replace("\n", " ")
+            code = text[begin:end].replace("\n", " ").replace(LINE_BREAK, " ")
             if code.startswith(" ") and code.endswith(" ") and code.strip():
                 code = code[1:-1]
             flush()
@@ -455,6 +496,13 @@ def inline_markup(text, links=False, *, flow=False, file_lookup=existing_local_p
                         parts.append(link(href, f"{FILE_CHIP}{display}</span>"))
                     else:
                         parts.append(f"{FILE_CHIP}{display}</span>")
+                    i = end
+                    continue
+                if local := parse_file_link(url.removeprefix("sandbox:"), "/"):
+                    # A file we cannot find from here: its name reads better than raw Markdown.
+                    flush()
+                    display = format_file_label(label or ("Image" if image else url), *local)
+                    parts.append(f"{FILE_CHIP}{GLib.markup_escape_text(display)}</span>")
                     i = end
                     continue
                 buf.append(text[i:end])
@@ -497,6 +545,63 @@ def inline_markup(text, links=False, *, flow=False, file_lookup=existing_local_p
         i += 1
     flush()
     return _emphasis(parts)
+
+
+def soft_breaks(text):
+    """Mark the line breaks of a paragraph that were meant to be seen.
+
+    Markdown joins such lines, but agents write signatures and "**Label**" lines without the two trailing
+    spaces. Lines continuing in lower case are one sentence, and a paragraph wrapped at a fixed width
+    is joined throughout."""
+    if "\n" not in text:
+        return text
+    lines = text.split("\n")
+
+    def continues(line):
+        start = line.lstrip()
+        return start[:1].islower() and not start.lower().startswith(("http://", "https://"))
+    if any(len(line) >= 60 and continues(after) for line, after in zip(lines, lines[1:])):
+        return text
+    return lines[0] + "".join(("\n" if continues(line) else LINE_BREAK) + line for line in lines[1:])
+
+
+_OPEN_LINK = re.compile(r"!?\[([^\[\]\n]*)\]\([^()\s]*(?:\([^()\s]*\)?[^()\s]*)?$")
+
+
+def close_inline(text):
+    """Complete the Markdown still being typed at the end of a streaming paragraph.
+
+    Without this, asterisks, backticks and web addresses show up and vanish again as a reply arrives."""
+    spans = _code_spans(text) if "`" in text else {}
+    plain = []  # The text outside code, where emphasis and links count.
+    i = 0
+    while i < len(text):
+        if text[i] == "\\":
+            plain.append("  ")
+            i += 2
+        elif span := spans.get(i):
+            plain.append(" " * (span[2] - i))
+            i = span[2]
+        elif text[i] == "`":
+            end = i + len(text[i:]) - len(text[i:].lstrip("`"))
+            # An open code span runs to the end of the text.
+            text = text + text[i:end] if text[end:].strip() else text[:i]
+            plain.append(" " * (len(text) - i))
+            break
+        else:
+            plain.append(text[i])
+            i += 1
+    plain = "".join(plain)[:len(text)]
+    if link := _OPEN_LINK.search(plain):
+        start, end = link.span(1)
+        text = text[:link.start()] + text[start:end]
+        plain = plain[:link.start()] + plain[start:end]
+    marks = len(plain) - len(plain.rstrip("*"))
+    if marks:
+        text, plain = text[:-marks], plain[:-marks]
+    if plain.count("**") % 2 and (opened := text[plain.rfind("**") + 2:]) and not opened[0].isspace():
+        text = text.rstrip() + "**"
+    return text
 
 
 def _indent_level(prefix):
@@ -584,7 +689,7 @@ def table_cells(line):
 def markdown_tables(text, streaming=False):
     """Split prose into pipe tables and text once the delimiter line is complete."""
     lines = text.split("\n")
-    protected = _list_fence_lines(lines)
+    protected = _list_lines(lines)
     stable = len(lines) - int(streaming)
     start = index = 0
     while index + 1 < stable:
@@ -630,7 +735,7 @@ def markdown_blocks(text, streaming=False):
             yield kind, content
             continue
         lines = content.split("\n")
-        protected = _list_fence_lines(lines)
+        protected = _list_lines(lines)
         stable = len(lines) - int(streaming and text.endswith(content))
         prose = []
 
@@ -697,16 +802,23 @@ def split_prose_blocks(text):
             items.clear()
 
     lines = text.split("\n")
-    protected = _list_fence_lines(lines)
-    indent = 0
+    owned = _list_lines(lines)
+    levels = []  # Indent level of every item so far, by item number.
+    owner = None  # The item number the last row belongs to.
     for idx, line in enumerate(lines):
-        if items and idx in protected:
+        if items and idx in owned:
+            number, column = owned[idx]
+            if number != owner:
+                # Back to an outer item after its nested list: a row that lines up with its text.
+                items.append((levels[number], "more", "", line.expandtabs(4)[column:]))
+                owner = number
+                continue
             level, kind, marker, body = items[-1]
-            items[-1] = (level, kind, marker, body + "\n" + line.expandtabs(4)[indent:])
+            items[-1] = (level, kind, marker, body + "\n" + line.expandtabs(4)[column:])
             continue
-        list_match = _list_marker(line.expandtabs(4))
-        if list_match:
-            indent = list_match.start(list_match.lastindex)
+        if (match := _list_marker(line)) and not RULE_LINE.match(line):
+            owner = len(levels)
+            levels.append(_indent_level(match[1]))
         if heading := _heading_match(line):
             yield from flush_para()
             yield from flush_list()
@@ -724,19 +836,16 @@ def split_prose_blocks(text):
             items.append((_indent_level(match[1]), "ordered", match[2], match[3]))
         elif not line.strip():
             yield from flush_para()
-            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
-            if items and not _list_marker(nxt):
-                if nxt.expandtabs(4).startswith(" " * indent):
+            nxt = next((i for i in range(idx + 1, len(lines)) if lines[i].strip()), None)
+            if items and nxt is not None and not _list_marker(lines[nxt]):
+                if nxt not in owned:
+                    yield from flush_list()
+                elif owned[nxt][0] == owner:
                     level, kind, marker, body = items[-1]
                     items[-1] = (level, kind, marker, body + "\n")
-                else:
-                    yield from flush_list()
-        elif items and line.expandtabs(4).startswith(" " * indent):
-            level, kind, marker, body = items[-1]
-            items[-1] = (level, kind, marker, body + "\n" + line.expandtabs(4)[indent:])
         else:
             yield from flush_list()
-            para.append(line)
+            para.append(line if para or line.startswith("    ") else line.lstrip(" "))
     yield from flush_para()
     yield from flush_list()
 
@@ -940,37 +1049,39 @@ def visual_data(body):
 
 
 class CopyButton(Gtk.Button):
-    def __init__(self, label, content, *styles, accessible=None, tooltip=None):
-        super().__init__(label=label, css_classes=["flat", *styles], focus_on_click=False)
-        self.idle_label = label
-        self.idle_accessible = accessible or label
-        self.update_property([Gtk.AccessibleProperty.LABEL], [self.idle_accessible])
-        if tooltip:
-            self.set_tooltip_text(tooltip)
+    """The one copy button: an icon that turns into a tick for a moment."""
+    def __init__(self, tooltip, content, *styles, copied=None):
+        super().__init__(icon_name="edit-copy-symbolic", css_classes=["flat", "quiet", *styles],
+                         focus_on_click=False, valign=Gtk.Align.CENTER)
+        self.content = content
+        self.copied = copied
         self.timeout = None
-        self.connect("clicked", self.copy, content)
+        self.set_idle(tooltip)
+        self.connect("clicked", self.copy)
 
-    def set_idle(self, label, accessible=None, tooltip=None):
-        self.reset()
-        self.idle_label = label
-        self.idle_accessible = accessible or label
-        self.set_label(label)
-        self.update_property([Gtk.AccessibleProperty.LABEL], [self.idle_accessible])
-        if tooltip:
-            self.set_tooltip_text(tooltip)
+    def describe(self, text):
+        self.set_tooltip_text(text)
+        self.update_property([Gtk.AccessibleProperty.LABEL], [text])
 
-    def copy(self, button, content):
-        self.get_clipboard().set(content())
+    def set_idle(self, tooltip):
+        self.idle = tooltip
         self.reset()
-        self.set_label("Copied")
-        self.update_property([Gtk.AccessibleProperty.LABEL], ["Copied"])
+        self.describe(tooltip)
+
+    def copy(self, *_):
+        self.get_clipboard().set(self.content())
+        self.reset()
+        self.set_icon_name("object-select-symbolic")
+        self.describe("Copied")
         self.add_css_class("done")
         self.timeout = GLib.timeout_add(1400, self.restore)
+        if self.copied:
+            self.copied()
 
     def restore(self):
         self.timeout = None
-        self.set_label(self.idle_label)
-        self.update_property([Gtk.AccessibleProperty.LABEL], [self.idle_accessible])
+        self.set_icon_name("edit-copy-symbolic")
+        self.describe(self.idle)
         self.remove_css_class("done")
         return GLib.SOURCE_REMOVE
 
@@ -1109,9 +1220,11 @@ class TableScroll(Gtk.ScrolledWindow):
             minimum, natural, _, _ = Gtk.ScrolledWindow.do_measure(self, orientation, for_size)
             return minimum, natural, -1, -1
         grid = self.get_child().get_child()
-        min_width = grid.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        min_width, natural_width, _, _ = grid.measure(Gtk.Orientation.HORIZONTAL, -1)
+        if for_size < 0:
+            for_size = natural_width  # Without a width GTK wants the least height, or a list row leaves a gap.
         minimum, natural, _, _ = grid.measure(orientation, max(for_size, min_width))
-        if 0 <= for_size < min_width:
+        if for_size < min_width:
             scroll_min, scroll_nat, _, _ = self.get_hscrollbar().measure(orientation, -1)
             minimum += scroll_min
             natural += scroll_nat
@@ -1167,14 +1280,13 @@ class Visual(Gtk.Box):
         self._add_copy(kind, lambda: text)
 
     def _add_copy(self, kind, content):
-        actions = Gtk.Box(halign=Gtk.Align.END, css_classes=["answer-actions"])
-        actions.append(CopyButton("Copy " + kind, content, "caption", accessible="Copy " + kind,
-                                  tooltip=f"Copy {kind.title()} to Clipboard"))
+        actions = Gtk.Box(halign=Gtk.Align.END, css_classes=["visual-actions"])
+        actions.append(CopyButton(f"Copy {kind.title()}", content))
         self.append(actions)
 
     def _table_text(self):
         return "\n".join("\t".join(cell.get_text().replace("\n", " ").replace("\t", " ") for cell in cells)
-                         for _, cells in self._table_rows)
+                         for _, cells in self._table_rows if cells[0].get_visible())
 
     def sync_table(self, data):
         grid = self._table_grid
@@ -1225,6 +1337,10 @@ class Visual(Gtk.Box):
                     cell.set_text(value)
             current[i] = values, cells
 
+        # Key and value lists come with an empty header row; an empty bar says nothing.
+        titled = any(cell.get_text().strip() for cell in current[0][1])
+        for cell in current[0][1]:
+            cell.set_visible(titled or len(rows) == 1)
         grid.update_relation([Gtk.AccessibleRelation.ROW_COUNT, Gtk.AccessibleRelation.COL_COUNT],
                              [len(rows), columns])
         for j, alignment in enumerate(explicit):
@@ -1244,27 +1360,37 @@ class Visual(Gtk.Box):
                     cell.remove_css_class("row-last")
 
 
-_NUMBER_CELL = re.compile(r"[+−-]?(?:\d[\d,.]*|\.\d+)%?")
+_NUMBER_CELL = re.compile(r"[+−-]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)%?")  # Not addresses or versions.
+
+
+LANGUAGES = {"sh": "Shell", "bash": "Shell", "shell": "Shell", "zsh": "Shell", "fish": "Shell", "console": "Shell",
+             "py": "Python", "python": "Python", "js": "JavaScript", "javascript": "JavaScript", "ts": "TypeScript",
+             "typescript": "TypeScript", "json": "JSON", "html": "HTML", "css": "CSS", "xml": "XML", "yaml": "YAML",
+             "yml": "YAML", "toml": "TOML", "sql": "SQL", "c": "C", "cpp": "C++", "rust": "Rust", "rs": "Rust",
+             "go": "Go", "java": "Java", "diff": "Diff", "md": "Markdown", "markdown": "Markdown", "text": "Text", "txt": "Text",
+             "plaintext": "Text", "powershell": "PowerShell", "pwsh": "PowerShell", "ps1": "PowerShell",
+             "jsx": "JSX", "tsx": "TSX", "cs": "C#", "csharp": "C#", "php": "PHP", "ruby": "Ruby", "rb": "Ruby",
+             "kotlin": "Kotlin", "swift": "Swift", "lua": "Lua", "http": "HTTP", "nginx": "nginx", "ini": "INI",
+             "csv": "CSV", "latex": "LaTeX", "tex": "LaTeX", "dockerfile": "Dockerfile", "makefile": "Makefile"}
 
 
 class CodeBlock(Gtk.Box):
     def __init__(self):
-        super().__init__(orientation=VERTICAL, spacing=2, css_classes=["code"])
+        super().__init__(orientation=VERTICAL, spacing=2, css_classes=["well", "code"])
         self._language = ""
         self._code = ""
         self._style_id = None
-        bar = Gtk.Box(spacing=4, css_classes=["code-header", "answer-actions"])
+        bar = Gtk.Box(spacing=4, css_classes=["code-header"])
         self.language = Gtk.Label(hexpand=True, xalign=0, ellipsize=Pango.EllipsizeMode.END,
-                                  css_classes=["caption", "dim-label", "monospace"])
+                                  css_classes=["caption", "dim-label"])
         bar.append(self.language)
-        self.wrap_toggle = Gtk.ToggleButton(label="Wrap", css_classes=["flat", "caption"],
-                                            focus_on_click=False, tooltip_text="Wrap lines")
+        self.wrap_toggle = Gtk.ToggleButton(icon_name="format-justify-left-symbolic", css_classes=["flat", "quiet"],
+                                            focus_on_click=False, tooltip_text="Wrap Lines")
         self.wrap_toggle.connect("toggled", self._on_wrap_toggled)
         bar.append(self.wrap_toggle)
         self.body = selectable("monospace", "code-body")
         self.body.set_wrap(False)
-        bar.append(CopyButton("Copy code", lambda: self._code, "caption", accessible="Copy code",
-                              tooltip="Copy Code to Clipboard"))
+        bar.append(CopyButton("Copy Code", lambda: self._code))
         self.append(bar)
         self.scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
                                          vscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True)
@@ -1295,8 +1421,99 @@ class CodeBlock(Gtk.Box):
     def set_code(self, language, body):
         self._language = language
         self._code = body
-        self.language.set_text(language or "Code")
+        self.language.set_text(LANGUAGES.get(language.lower(), language) if language else "Code")
         self.body.set_markup(highlight_code(body, language))
+
+
+class Formula(SelectableLabel):
+    """A drawn formula that still selects and copies as its LaTeX. Until it is drawn it shows that source."""
+
+    def __init__(self):
+        super().__init__(selectable=True, wrap=True, xalign=0, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                         css_classes=["math-source"], halign=Gtk.Align.CENTER)
+        self.drawing = None
+
+    def show_drawing(self, drawing):
+        if drawing is self.drawing:
+            return
+        self.drawing = drawing
+        (self.remove_css_class if drawing else self.add_css_class)("math-source")
+        self.queue_resize()
+
+    def do_get_request_mode(self):
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, orientation, for_size):
+        if self.drawing is None:
+            minimum, natural, *_ = Gtk.Label.do_measure(self, orientation, for_size)
+            return minimum, natural, -1, -1
+        size = self.drawing.width if orientation == Gtk.Orientation.HORIZONTAL else self.drawing.height
+        return math.ceil(size), math.ceil(size), -1, -1
+
+    def do_snapshot(self, snapshot):
+        drawing = self.drawing
+        if drawing is None:
+            SelectableLabel.do_snapshot(self, snapshot)
+            return
+        area = Graphene.Rect().init(0, 0, drawing.width, drawing.height)
+        if self.get_multi_selection() or self.get_selection_bounds()[0]:
+            snapshot.append_color(_selection_rgba(self), area)
+        page = Graphene.Rect().init(0, 0, drawing.page, drawing.page * drawing.texture.get_height()
+                                    / drawing.texture.get_width())
+        snapshot.push_clip(area)
+        snapshot.push_mask(Gsk.MaskMode.ALPHA)
+        snapshot.append_texture(drawing.texture, page)
+        snapshot.pop()
+        snapshot.append_color(self.get_color(), area)
+        snapshot.pop()
+        snapshot.pop()
+
+
+class MathBlock(Gtk.Overlay):
+    """A formula on its own line, with its LaTeX one click away."""
+
+    def __init__(self):
+        super().__init__(css_classes=["math"])
+        self.tex = ""
+        self.settled = False
+        self.surface = None
+        row = Gtk.Box(spacing=4)
+        self.formula = Formula()
+        self.scroll = TableScroll(self.formula)
+        self.scroll.set_hexpand(True)
+        row.append(self.scroll)
+        row.append(CopyButton("Copy LaTeX", lambda: self.tex))
+        self.set_child(row)
+        self.connect("map", lambda *_: self.draw())
+        self.connect("notify::scale-factor", lambda *_: self.draw())
+
+    def do_unroot(self):
+        math_web.renderer.forget(self)
+        Gtk.Overlay.do_unroot(self)
+
+    def set_formula(self, tex, streaming):
+        """While its end is still being written the formula stays as source."""
+        changed = tex != self.tex
+        self.tex, self.settled = tex, not streaming
+        if changed:
+            self.formula.show_drawing(None)
+            self.formula.set_text(tex)
+            self.formula.update_property([Gtk.AccessibleProperty.LABEL], [f"Formula: {tex}"])
+        self.draw()
+
+    def draw(self):
+        if not (self.settled and self.get_mapped() and self.tex.strip()):
+            return
+        tex = self.tex
+        surface = self.get_native().get_surface()
+
+        def drawn(drawing):
+            if tex == self.tex and self.settled:
+                self.formula.show_drawing(drawing)
+        font = self.formula.get_pango_context().get_font_description()
+        size = font.get_size() / Pango.SCALE * (1 if font.get_size_is_absolute() else 96 / 72)
+        # Mathematics fonts look smaller than the interface font at the same size.
+        math_web.renderer.request(self, tex, (size or 15) * 1.2, surface.get_scale() if surface else 1, drawn)
 
 
 # Only offer inert local documents and media — never active web formats, scripts or binaries.
@@ -1852,9 +2069,10 @@ class AnswerView(Gtk.Box):
     def _set_inline(self, label, text, flow=False):
         self._pending_file_links.pop(label, None)
         self._file_link_sources.pop(label, None)
+        if "](" in text:
+            self._file_link_sources[label] = (text, flow)  # Relative links wait for their folder.
 
         def lookup(path):
-            self._file_link_sources[label] = (text, flow)
             if self._streaming:
                 self._pending_file_links[label] = (text, flow)
                 return None
@@ -1911,7 +2129,7 @@ class AnswerView(Gtk.Box):
                 rows.append(None)
             self._sync_fragment(body, text, depth + 1, streaming and idx == len(items) - 1)
             if isinstance(first := body.get_first_child(), SelectableLabel):
-                first._sel_meta = ("list", id(box), f"{'  ' * level}{marker} ")
+                first._sel_meta = ("list", id(box), f"{'  ' * level}{marker or ' '} ")
             rows[idx] = (row, mark, body, item)
         while len(rows) > len(items):
             row, mark, _, (level, *_) = rows.pop()
@@ -1959,7 +2177,16 @@ class AnswerView(Gtk.Box):
             return widget
         if lang == "hermes-html" and (data := visual_data(body)):
             return Visual(*data)
+        if lang == "math":
+            return MathBlock()
         return CodeBlock()
+
+    @staticmethod
+    def _inline_source(lang, body, streaming):
+        text = body[1] if lang is HEADING else body
+        if streaming:
+            text = close_inline(text)
+        return text if lang is HEADING else soft_breaks(text)
 
     def _sync_blocks(self, container, previous, parts, streaming, depth=0):
         for i, (lang, body) in enumerate(parts):
@@ -1982,10 +2209,10 @@ class AnswerView(Gtk.Box):
 
             if lang is TABLE and old is not None and body != old[1]:
                 widget.sync_table(body)
-            elif lang is None and (old is None or body != old[1]):
-                self._set_inline(widget, body, flow=True)
-            elif lang is HEADING and (old is None or body != old[1]):
-                self._set_inline(widget, body[1], flow=True)
+            elif lang is None or lang is HEADING:
+                text = self._inline_source(lang, body, tail_streaming)
+                if old is None or text != self._inline_source(lang, old[1], old[2]):
+                    self._set_inline(widget, text, flow=True)
             elif lang is LIST:
                 self._sync_list(widget, body, tail_streaming, depth)
             elif lang is QUOTE:
@@ -1994,6 +2221,8 @@ class AnswerView(Gtk.Box):
                 fragment = widget.get_last_child()
                 fragment.set_visible(bool(body[1]))
                 self._sync_fragment(fragment, body[1], depth + 1, tail_streaming)
+            elif isinstance(widget, MathBlock):
+                widget.set_formula(body, tail_streaming)
             elif isinstance(widget, CodeBlock) and (old is None or body != old[1]):
                 widget.set_code(lang, body)
             previous[i] = widget, (lang, body, tail_streaming)
@@ -2094,38 +2323,11 @@ class AnswerView(Gtk.Box):
             self.notice(exc.message)
 
 
-TOOL_STATES = {"pending": "Pending", "in_progress": "Running", "completed": "Done", "failed": "Failed"}
 TOOL_COMMAND_HEIGHT = 108
+SHORT_OUTPUT = 8  # Lines. Anything longer scrolls inside its panel.
+SHORT_COMMAND = 60  # Longer commands are cut in the title, so the details show them in full.
 DIFF_LINE_CHARS = 300
 MAX_DIFF_ROWS = 200
-
-
-def tool_command(call):
-    raw = call.get("rawInput")
-    if isinstance(raw, str):
-        return raw.strip()
-    if not isinstance(raw, dict):
-        return ""
-    for key in ("command", "commandLine", "command_line", "CommandLine", "cmd"):
-        value = raw.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        if isinstance(value, list) and value and all(isinstance(part, str) for part in value):
-            text = " ".join(part for part in value).strip()
-            if text:
-                return text
-    return ""
-
-
-def tool_path(call):
-    raw = call.get("rawInput")
-    if not isinstance(raw, dict):
-        return ""
-    for key in ("path", "file_path", "filePath"):
-        value = raw.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
 
 
 def tool_source(call):
@@ -2171,7 +2373,19 @@ def tool_diffs(call):
             diffs.append({"path": path, "old": old, "new": new, "binary": False})
         else:
             diffs.append({"path": path, "old": old, "new": None, "binary": True})
-    return diffs
+    return diffs or edit_diffs(call)
+
+
+def edit_diffs(call):
+    """Claude Code sends no diff, but an edit's input holds the text before and after."""
+    raw = call.get("rawInput")
+    path = tool_path(call)
+    if not isinstance(raw, dict) or not path or call.get("status") == "failed":
+        return []
+    edits = raw.get("edits") if isinstance(raw.get("edits"), list) else [raw]
+    return [{"path": path, "old": item["old_string"], "new": item["new_string"], "binary": False}
+            for item in edits if isinstance(item, dict)
+            and isinstance(item.get("old_string"), str) and isinstance(item.get("new_string"), str)]
 
 
 def tool_text(call):
@@ -2218,27 +2432,30 @@ def _pango_line_height(widget, default=18):
         return default
 
 
-class Tool(Gtk.Expander):
+class Tool(Adw.ExpanderRow):
+    """One action: a plain title, its state as an icon, and the output or diff underneath."""
     def __init__(self, limit=TOOL_OUTPUT_LIMIT):
+        super().__init__(use_markup=False, title_lines=1, subtitle_lines=1)
+        self.add_css_class("action")  # css_classes= would drop the row's own "expander" class.
         self.limit = limit
-        head = Gtk.Box(spacing=8)
-        self.state = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
-                              css_classes=["tool-state"], valign=Gtk.Align.CENTER)
-        self.state.add_named(Adw.Spinner(width_request=14, height_request=14), "in_progress")
-        for name, icon in [("completed", "object-select-symbolic"), ("failed", "dialog-error-symbolic"),
-                           ("pending", "document-open-recent-symbolic")]:
-            self.state.add_named(Gtk.Image(icon_name=icon, pixel_size=14), name)
-        self.title = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=42, xalign=0,
-                               hexpand=True, css_classes=["tool-title"])
-        self.state_label = Gtk.Label(xalign=0, css_classes=["caption", "dim-label", "tool-state-label"])
-        head.append(self.state)
-        head.append(self.title)
-        head.append(self.state_label)
+        self.state = Gtk.Stack(valign=Gtk.Align.CENTER, css_classes=["action-state"])
+        self.state.add_named(Adw.Spinner(width_request=16, height_request=16), "running")
+        self.state_icon = Gtk.Image(pixel_size=16)
+        self.state.add_named(self.state_icon, "icon")
+        self.add_prefix(self.state)
+        self.stats = Gtk.Box(spacing=6, visible=False)
+        self.added = Gtk.Label(css_classes=["caption", "numeric", "success"])
+        self.removed = Gtk.Label(css_classes=["caption", "numeric", "error"])
+        self.stats.append(self.added)
+        self.stats.append(self.removed)
+        self.add_suffix(self.stats)
+        self.time = Gtk.Label(visible=False, css_classes=["caption", "numeric", "dim-label"])
+        self.add_suffix(self.time)
 
         content = Gtk.Box(orientation=VERTICAL, spacing=0, css_classes=["tool-content"])
         self.command_box = Gtk.Box(css_classes=["tool-command-wrap"])
         self.command_chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
-                                    css_classes=["tool-command"])
+                                    css_classes=["well", "tool-command"])
         self.command_prefix = Gtk.Label(label="$", valign=Gtk.Align.START,
                                        css_classes=["monospace", "caption", "tool-command-prefix"])
         self.command_inline = selectable("monospace", "caption", "tool-command-text")
@@ -2264,14 +2481,14 @@ class Tool(Gtk.Expander):
         self.command_box.set_visible(False)
         content.append(self.command_box)
 
-        self.body = selectable("monospace", "tool-body", "caption")
+        self.body = selectable("monospace", "caption")
         self.body.set_valign(Gtk.Align.START)
         self.body.set_yalign(0)
         self.scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.NEVER,
                                          vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
                                          max_content_height=TOOL_PANEL_HEIGHT, propagate_natural_height=True,
                                          overlay_scrolling=False)
-        self.output_box = Gtk.Box(orientation=VERTICAL, css_classes=["tool-output"])
+        self.output_box = Gtk.Box(orientation=VERTICAL, css_classes=["well", "tool-output"])
         self.output_box.append(self.scroll)
         content.append(self.output_box)
 
@@ -2281,21 +2498,28 @@ class Tool(Gtk.Expander):
         self.footer = Gtk.Box(spacing=8, css_classes=["tool-footer"])
         self.summary = Gtk.Label(xalign=0, hexpand=True, css_classes=["caption", "dim-label"])
         self.footer.append(self.summary)
-        self.copy = CopyButton("Copy output", self.copy_payload, "caption", accessible="Copy output",
-                               tooltip="Copy Output to Clipboard")
+        self.copy = CopyButton("Copy Output", self.copy_payload)
         self.footer.append(self.copy)
-        self.footer.set_visible(False)
         content.append(self.footer)
+        self.nothing = Gtk.Label(label="No output", xalign=0, css_classes=["dim-label", "tool-nothing"])
+        content.append(self.nothing)
 
-        super().__init__(label_widget=head, child=content, css_classes=["tool"])
+        self.content = content
+        self.row = Gtk.ListBoxRow(activatable=False, selectable=False, child=content, css_classes=["action-detail"])
+        self.add_row(self.row)
         self.data = {}
+        self.denied = False
+        self.ended = None  # Why a call without a result is over: "stopped" or "unknown".
+        self.started = GLib.get_monotonic_time()
+        self.finished = None
+        self.waited = 0  # Microseconds spent on the user's decision, not on the action.
         self._diff_data = None
         self._diff_stats = []
         self._diff_truncated = False
 
     def _diff_block(self, entry, budget):
         path, old, new = entry["path"], entry["old"], entry["new"]
-        box = Gtk.Box(orientation=VERTICAL, spacing=0, css_classes=["tool-diff"])
+        box = Gtk.Box(orientation=VERTICAL, spacing=0, css_classes=["well", "tool-diff"])
         header = Gtk.Box(spacing=6, css_classes=["tool-diff-head"])
         name = Gtk.Label(label=path, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
                          css_classes=["caption", "monospace"])
@@ -2392,29 +2616,76 @@ class Tool(Gtk.Expander):
                     fromfile=path, tofile=path, lineterm="")))
         return "\n\n".join(parts)
 
-    def update(self, call, motion):
-        was_failed = self.data.get("status") == "failed"
+    def give_content(self):
+        """Lend the details to a run that shows its only action without a list."""
+        self.row.set_child(None)
+        return self.content
+
+    def take_content(self):
+        self.row.set_child(self.content)
+
+    def outcome(self):
+        status = self.data.get("status")
+        if status == "completed":
+            return "completed"
+        if self.denied and (status == "failed" or self.ended):
+            return "denied"
+        return "failed" if status == "failed" else self.ended or "running"
+
+    def end(self, reason):
+        """The turn is over. A call that never reported a result must not keep spinning."""
+        if self.outcome() == "running":
+            self.ended = reason
+            self.finished = GLib.get_monotonic_time()
+            self.draw()
+
+    def seconds(self):
+        end = self.finished or GLib.get_monotonic_time()
+        return max(0, end - self.started - self.waited) / 1_000_000
+
+    def draw(self):
+        """Title, subtitle, icon and time. Colour is never the only sign of a problem."""
+        outcome = self.outcome()
+        kind, running, done = describe(self.data)
+        title = running if outcome == "running" and kind != "command" else done
+        self.set_title(title)
+        self.set_tooltip_text(title)
+        subtitle = {"failed": {"command": "Command failed", "edit": "Edit failed"}.get(kind, "Failed"),
+                    "denied": "You denied this", "stopped": "Stopped",
+                    "unknown": "No result reported"}.get(outcome, "")
+        self.set_subtitle(subtitle)
+        self.state.set_visible_child_name("running" if outcome == "running" else "icon")
+        self.state_icon.set_from_icon_name({
+            "failed": "dialog-error-symbolic", "denied": "action-unavailable-symbolic",
+            "stopped": "media-playback-stop-symbolic", "unknown": "dialog-question-symbolic",
+        }.get(outcome, ICONS[kind]))
+        self.state.set_css_classes(["action-state", "error" if outcome == "failed" else "dim-label"])
+        seconds = self.seconds()
+        timed = kind == "command" and outcome in ("completed", "failed") and seconds >= COMMAND_SECONDS
+        self.time.set_label(duration(seconds) if timed else "")
+        self.time.set_visible(timed)
+        self.update_property([Gtk.AccessibleProperty.LABEL],
+                             [", ".join(filter(None, (title, subtitle or ("Running" if outcome == "running" else "Done"))))])
+        self.nothing.set_label("Waiting for output…" if outcome == "running" else "No output")
+
+    def update(self, call, motion=False):
         self.data.update({k: v for k, v in call.items() if v is not None})
-        status = self.data.get("status", "in_progress")
-        state_name = status if self.state.get_child_by_name(status) else "in_progress"
+        status = self.data.setdefault("status", "in_progress")
+        if status in ("completed", "failed"):
+            self.finished = self.finished or GLib.get_monotonic_time()
+        else:
+            self.finished = None
         self.state.set_transition_duration(180 if motion else 0)
-        self.state.set_visible_child_name(state_name)
-        for name in ("completed", "failed"):
-            (self.state.add_css_class if status == name else self.state.remove_css_class)(name)
-        state_text = TOOL_STATES.get(status, status.replace("_", " ").capitalize())
-        self.state_label.set_label(state_text)
-        self.state_label.set_css_classes(["caption", "dim-label", "tool-state-label"]
-                                         + (["failed"] if status == "failed" else []))
-        title = self.data.get("title") or "Tool"
-        self.title.set_text(title)
-        self.title.set_tooltip_text(f"{title} · {state_text}")
-        self.update_property([Gtk.AccessibleProperty.LABEL], [f"{title}, {state_text}"])
+        self.state.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
 
         diffs = tool_diffs(self.data)
         command = tool_command(self.data)
         path = tool_path(self.data)
         if not command and diffs and path in {entry["path"] for entry in diffs}:
             path = ""
+        # The title already carries a short command.
+        if command and "\n" not in command and len(command) <= SHORT_COMMAND:
+            command = ""
         source = command or path
         self.command_box.set_visible(bool(source))
         if source:
@@ -2447,9 +2718,13 @@ class Tool(Gtk.Expander):
         self.body.set_text(output)
         self.output_box.set_visible(bool(output))
         if output:
+            wrapped = sum(max(1, (len(line) + 71) // 72) for line in output.splitlines())
+            short = wrapped <= SHORT_OUTPUT
+            # Short output takes the height it needs. Only long output gets a scrolling panel.
+            self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER if short else Gtk.PolicyType.AUTOMATIC)
             line_height = _pango_line_height(self.body)
             self.scroll.set_min_content_height(
-                min(TOOL_PANEL_HEIGHT, max(24, int(len(output.splitlines()) * line_height) + 12)))
+                -1 if short else min(TOOL_PANEL_HEIGHT, int(wrapped * line_height) + 12))
 
         if diffs != self._diff_data:
             _clear_box(self.diff_list)
@@ -2467,7 +2742,18 @@ class Tool(Gtk.Expander):
             self._diff_truncated = diff_truncated
         self.diff_list.set_visible(bool(diffs))
 
+        added = sum(entry[1] for entry in self._diff_stats)
+        removed = sum(entry[2] for entry in self._diff_stats)
+        self.stats.set_visible(bool(added or removed))
+        for widget, count, sign in ((self.added, added, "+"), (self.removed, removed, "−")):
+            widget.set_label(f"{sign}{count}")
+            widget.set_visible(bool(count))
+
         summary = []
+        raw = self.data.get("rawInput")
+        exit_code = raw.get("exitCode") if isinstance(raw, dict) else None
+        if isinstance(exit_code, int) and exit_code:
+            summary.append(f"Exit code {exit_code}")
         if full_output:
             count = len(full_output.splitlines())
             summary.append(f"{count} line" + ("" if count == 1 else "s"))
@@ -2478,18 +2764,13 @@ class Tool(Gtk.Expander):
             else:
                 summary.append("No changes")
         if truncated or self._diff_truncated:
-            summary.append("truncated")
-        self.summary.set_label(" · ".join(summary))
+            summary.append("shortened")
+        self.summary.set_label(", ".join(summary))
         self.footer.set_visible(bool(full_output or diffs))
-        if diffs and not full_output:
-            self.copy.set_idle("Copy diff", "Copy diff", "Copy Diff to Clipboard")
-        elif diffs and full_output:
-            self.copy.set_idle("Copy details", "Copy details", "Copy Details to Clipboard")
-        else:
-            self.copy.set_idle("Copy output", "Copy output", "Copy Output to Clipboard")
-
-        if status == "failed" and not was_failed:
-            self.set_expanded(True)
+        self.nothing.set_visible(not full_output and not diffs and not source)
+        self.copy.set_idle("Copy Diff" if diffs and not full_output else
+                           "Copy Details" if diffs else "Copy Output")
+        self.draw()
         return status
 
     def completed(self):
@@ -2497,37 +2778,96 @@ class Tool(Gtk.Expander):
 
 
 class ToolRun(Gtk.Box):
-    """Consecutive tool calls between two pieces of assistant text."""
-    def __init__(self):
-        super().__init__(orientation=VERTICAL, spacing=5, css_classes=["arrive"])
-        self.cards = []
-        self.groups = []
+    """Consecutive tool calls between two pieces of answer text, folded into one quiet line.
 
-    def regroup(self):
-        # Calls can complete out of order. Keep failed and active calls in their original positions.
-        expanded = {card for group, cards in self.groups if group.get_expanded() for card in cards}
-        for card in self.cards:
-            card.get_parent().remove(card)
-        for group, _ in self.groups:
-            self.remove(group)
-        self.groups.clear()
-        for done, run in groupby(self.cards, Tool.completed):
-            cards = list(run)
-            if not done or len(cards) == 1:
-                for card in cards:
-                    self.append(card)
-                continue
-            body = Gtk.Box(orientation=VERTICAL, spacing=3, css_classes=["tool-group-body"])
-            for card in cards:
-                body.append(card)
-            head = Gtk.Box(spacing=8)
-            head.append(Gtk.Image(icon_name="object-select-symbolic", pixel_size=14, css_classes=["success"]))
-            head.append(Gtk.Label(label=f"Completed {len(cards)} actions", css_classes=["dim-label"]))
-            group = Gtk.Expander(label_widget=head, child=body, css_classes=["tool", "tool-group"],
-                                 expanded=any(c in expanded or c.get_expanded() for c in cards))
-            group.update_property([Gtk.AccessibleProperty.LABEL], [f"Completed {len(cards)} actions"])
-            self.groups.append((group, cards))
-            self.append(group)
+    While the agent works, the line says what it is doing. Afterwards it says what it did. One
+    action opens straight to its details; several open to a list."""
+    def __init__(self):
+        super().__init__(orientation=VERTICAL, css_classes=["activity-run", "arrive"])
+        self.cards = []
+        self.live = None
+        self.waited = 0
+        head = Gtk.Box(spacing=8, css_classes=["activity-line"])
+        self.lead = Gtk.Stack(visible=False, valign=Gtk.Align.CENTER)
+        self.lead.add_named(Adw.Spinner(width_request=16, height_request=16), "spinner")
+        self.lead_icon = Gtk.Image(pixel_size=16)
+        self.lead.add_named(self.lead_icon, "icon")
+        head.append(self.lead)
+        self.text = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label"])
+        head.append(self.text)
+        # Separate labels, so a long summary is cut before the part that matters.
+        self.failures = Gtk.Label(visible=False, css_classes=["error"])
+        head.append(self.failures)
+        self.note = Gtk.Label(visible=False, css_classes=["dim-label"])
+        head.append(self.note)
+        self.body = Gtk.Box(orientation=VERTICAL, css_classes=["activity-body"])
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list", "activity-list"])
+        self.expander = Gtk.Expander(label_widget=head, child=self.body, css_classes=["activity"])
+        self.append(self.expander)
+
+    def add_card(self, card):
+        self.cards.append(card)
+        if len(self.cards) == 1:
+            self.body.append(card.give_content())
+            card.content.add_css_class("solo")
+            return
+        if len(self.cards) == 2:
+            first = self.cards[0]
+            self.body.remove(first.content)
+            first.content.remove_css_class("solo")
+            first.take_content()
+            self.body.append(self.list)
+            self.list.append(first)
+        self.list.append(card)
+
+    def seconds(self):
+        ends = [card.finished for card in self.cards]
+        if not ends or not all(ends):
+            return 0
+        return max(0, max(ends) - min(card.started for card in self.cards) - self.waited) / 1_000_000
+
+    def set_live(self, phase, text="", motion=False):
+        """Mirror the turn's status on this line, or show the summary when phase is None."""
+        self.live = (phase, text, motion) if phase else None
+        self.draw()
+
+    def draw(self):
+        if not self.cards:
+            return
+        outcomes = [card.outcome() for card in self.cards]
+        self.lead.set_visible(bool(self.live))
+        failures = notes = ""
+        if self.live:
+            phase, text, motion = self.live
+            waiting = phase == "approval"
+            self.lead.set_visible_child_name("spinner" if motion and not waiting else "icon")
+            self.lead_icon.set_from_icon_name("dialog-warning-symbolic" if waiting else "content-loading-symbolic")
+            self.lead.set_css_classes(["warning"] if waiting else [])
+        else:
+            kept = [card.data for card, outcome in zip(self.cards, outcomes) if outcome != "denied"]
+            denied = outcomes.count("denied")
+            if len(self.cards) == 1:
+                text = done_alone(self.cards[0].data)
+            else:
+                text = summarize(kept) if kept else f"{denied} actions denied"
+            failed = outcomes.count("failed")
+            failures = ("failed" if len(self.cards) == 1 else f"{failed} failed") if failed else ""
+            extra = []
+            if denied and (kept or len(self.cards) == 1):
+                extra.append("denied" if len(self.cards) == 1 else f"{denied} denied")
+            if "stopped" in outcomes:
+                extra.append("stopped")
+            if self.seconds() >= RUN_SECONDS:
+                extra.append(duration(self.seconds()))
+            notes = ", ".join(extra)
+        self.text.set_label(text + ("," if failures or notes else ""))
+        self.text.set_tooltip_text(text)
+        self.failures.set_label(failures + ("," if failures and notes else ""))
+        self.failures.set_visible(bool(failures))
+        self.note.set_label(notes)
+        self.note.set_visible(bool(notes))
+        self.expander.update_property([Gtk.AccessibleProperty.LABEL],
+                                      [", ".join(filter(None, (text, failures, notes)))])
 
 
 class Answers:
@@ -2546,13 +2886,17 @@ class Answers:
                 run = ToolRun()
                 self.add(run)
             card = Tool(self.settings.replies.tool_output_limit)
-            run.cards.append(card)
-            run.append(card)
+            card.denied = ident in self.denied
+            run.add_card(card)
             self.tools[ident] = run, card
             self.response = None
         run, card = self.tools[ident]
-        was_done = card.completed()
-        status = card.update(call, self.root.has_css_class("motion"))
-        if len(run.cards) > 1 and card.completed() != was_done:
-            run.regroup()
+        card.update(call, self.root.has_css_class("motion"))
+        run.draw()
         return card.data
+
+    def end_tools(self, reason):
+        """Close every call that never reported a result once its turn is over."""
+        for run, card in self.tools.values():
+            card.end(reason)
+            run.draw()

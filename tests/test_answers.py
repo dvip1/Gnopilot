@@ -17,9 +17,9 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from gnopilot.answers import (AnswerView, CodeBlock, FILE_SCHEME, MarkdownTable, QUOTE, RULE, SelectionManager,
+from gnopilot.answers import (AnswerView, CodeBlock, FILE_SCHEME, MarkdownTable, QUOTE, RULE, SelectableLabel, SelectionManager,
                               TABLE, TOOL_COMMAND_HEIGHT, TOOL_OUTPUT_LIMIT, Tool, ToolRun, Visual,
-                              highlight_code, inline_markup, markdown_blocks, markdown_tables, markup,
+                              close_inline, highlight_code, inline_markup, markdown_blocks, markdown_tables, markup,
                               prose_markup, tool_diffs, tool_source, tool_text, visual_data)
 from gnopilot.const import TOOL_PANEL_HEIGHT
 
@@ -126,6 +126,10 @@ class MarkdownTests(unittest.TestCase):
         self.assertIn("☐", text)
 
 
+def view_blocks(source):
+    return list(AnswerView(source, Mock()))
+
+
 @unittest.skipUnless(Gdk.Display.get_default(), "requires a display")
 class AnswerWidgetTests(unittest.TestCase):
     def test_links_escape_markup_and_allow_only_web_destinations(self):
@@ -189,9 +193,9 @@ class AnswerWidgetTests(unittest.TestCase):
         window.set_child(view)
         try:
             code, visual = list(view)
-            for block, button, expected, idle, tip in (
-                (code, code.get_first_child().get_last_child(), "source", "Copy code", "Copy Code to Clipboard"),
-                (visual, visual.get_last_child().get_first_child(), "1. Step", "Copy steps", "Copy Steps to Clipboard"),
+            for block, button, expected, tip in (
+                (code, code.get_first_child().get_last_child(), "source", "Copy Code"),
+                (visual, visual.get_last_child().get_first_child(), "1. Step", "Copy Steps"),
             ):
                 self.assertEqual(button.get_tooltip_text(), tip)
                 clipboard = Mock()
@@ -203,12 +207,12 @@ class AnswerWidgetTests(unittest.TestCase):
                 context = GLib.MainContext.default()
                 self.assertIsNone(context.find_source_by_id(first))
                 self.assertIsNotNone(context.find_source_by_id(second))
-                self.assertEqual(button.get_label(), "Copied")
+                self.assertEqual(button.get_tooltip_text(), "Copied")
                 self.assertEqual(clipboard.set.call_count, 2)
                 clipboard.set.assert_called_with(expected)
                 view.remove(block)
                 self.assertIsNone(context.find_source_by_id(second))
-                self.assertEqual(button.get_label(), idle)
+                self.assertEqual(button.get_tooltip_text(), tip)
                 self.assertFalse(button.has_css_class("done"))
         finally:
             window.destroy()
@@ -223,43 +227,43 @@ class AnswerWidgetTests(unittest.TestCase):
             ["One (Hours)", "2.00"],
         ))
 
-    def test_tool_failure_opens_and_output_is_bounded(self):
+    def test_tool_failure_stays_closed_and_output_is_bounded(self):
         tool = Tool()
         tool.update({"status": "in_progress"}, False)
         self.assertFalse(tool.get_expanded())
         tool.update({"status": "failed", "rawOutput": "start" + "x" * TOOL_OUTPUT_LIMIT + "end"}, False)
-        self.assertTrue(tool.get_expanded())
+        # Agents often fix a failure themselves, so it is reported, not thrown open.
+        self.assertFalse(tool.get_expanded())
+        self.assertEqual(tool.get_subtitle(), "Failed")
         output = tool.body.get_text()
         self.assertTrue(output.startswith("start") and output.endswith("end"))
         self.assertIn("Output truncated", output)
         self.assertLess(len(output), TOOL_OUTPUT_LIMIT + 50)
-        self.assertIn("truncated", tool.summary.get_label())
-        tool.set_expanded(False)
-        tool.update({"rawOutput": "updated"}, False)
-        self.assertFalse(tool.get_expanded())
+        self.assertIn("shortened", tool.summary.get_label())
 
     def test_tool_states_source_and_copy_output(self):
         tool = Tool()
         tool.update({"status": "pending", "title": "Run shell command",
                      "rawInput": {"command": "ls -la"}}, False)
-        self.assertEqual(tool.state_label.get_label(), "Pending")
-        self.assertEqual(tool.command.get_text(), "ls -la")
+        self.assertEqual(tool.get_title(), "ls -la")
+        self.assertEqual(tool.state.get_visible_child_name(), "running")
+        self.assertFalse(tool.command_box.get_visible())  # The title already says it.
+        long = "find . -name '*.py' -newer setup -print0 | xargs -0 grep -n needle"
+        tool.update({"status": "in_progress", "rawInput": {"command": long}}, False)
+        self.assertEqual(tool.command.get_text(), long)
+        self.assertEqual(tool.command.get_tooltip_text(), long)
         self.assertEqual(tool.command_prefix.get_label(), "$")
-        self.assertTrue(tool.command_prefix.get_visible())
         self.assertFalse(tool.command_prefix.get_selectable())
-        self.assertEqual(tool.command.get_tooltip_text(), "ls -la")
-        tool.update({"status": "in_progress"}, False)
-        self.assertEqual(tool.title.get_text(), "Run shell command")
-        self.assertEqual(tool.state_label.get_label(), "Running")
         self.assertTrue(tool.command_box.get_visible())
+        self.assertEqual(tool.nothing.get_label(), "Waiting for output…")
         self.assertFalse(tool.footer.get_visible())
         tool.update({"status": "completed",
                      "content": [{"type": "content", "content": {"type": "text", "text": "a\nb"}}]}, False)
-        self.assertEqual(tool.state_label.get_label(), "Done")
+        self.assertEqual(tool.state.get_visible_child_name(), "icon")
+        self.assertEqual(tool.get_subtitle(), "")
         self.assertTrue(tool.footer.get_visible())
         self.assertEqual(tool.summary.get_label(), "2 lines")
-        self.assertEqual(tool.copy.get_label(), "Copy output")
-        self.assertEqual(tool.copy.get_tooltip_text(), "Copy Output to Clipboard")
+        self.assertEqual(tool.copy.get_tooltip_text(), "Copy Output")
         self.assertFalse(hasattr(tool, "_copy_text"))
         clipboard = Mock()
         with patch.object(tool.copy, "get_clipboard", return_value=clipboard):
@@ -269,11 +273,11 @@ class AnswerWidgetTests(unittest.TestCase):
 
     def test_tool_source_shapes_and_list_commands(self):
         tool = Tool()
-        tool.update({"status": "pending", "title": "String", "rawInput": "echo hi"}, False)
-        self.assertEqual(tool.command.get_text(), "echo hi")
+        tool.update({"status": "pending", "title": "String", "rawInput": "echo hi\necho there"}, False)
+        self.assertEqual(tool.command.get_text(), "echo hi\necho there")
         self.assertTrue(tool.command_prefix.get_visible())
         tool.update({"rawInput": {"command": ["bash", "-lc", "echo hi"]}}, False)
-        self.assertEqual(tool.command.get_text(), "bash -lc echo hi")
+        self.assertEqual(tool.get_title(), "bash -lc echo hi")
         tool.update({"rawInput": {"path": "demo.py"}}, False)
         self.assertEqual(tool.command.get_text(), "demo.py")
         self.assertFalse(tool.command_prefix.get_visible())
@@ -308,8 +312,8 @@ class AnswerWidgetTests(unittest.TestCase):
         self.assertTrue(any(row.has_css_class("diff-del") and row.get_first_child().get_text() == "-two"
                             for row in rows))
         self.assertEqual(tool.summary.get_label(), "1 file changed")
-        self.assertEqual(tool.copy.get_label(), "Copy diff")
-        self.assertEqual(tool.copy.get_tooltip_text(), "Copy Diff to Clipboard")
+        self.assertEqual(tool.copy.get_tooltip_text(), "Copy Diff")
+        self.assertEqual((tool.added.get_label(), tool.removed.get_label()), ("+1", "−1"))
         self.assertFalse(hasattr(tool, "_copy_text"))
         clipboard = Mock()
         with patch.object(tool.copy, "get_clipboard", return_value=clipboard):
@@ -391,7 +395,7 @@ class AnswerWidgetTests(unittest.TestCase):
                                   "newText": "\n".join(f"line {i}" for i in range(250))}]}, False)
         rows = self._diff_rows(tool)
         self.assertLessEqual(len(rows), 200)
-        self.assertIn("truncated", tool.summary.get_label())
+        self.assertIn("shortened", tool.summary.get_label())
         diff = tool.diff_list.get_first_child()
         marker = next(child for child in iter_children(diff)
                       if isinstance(child, Gtk.Label) and "more lines" in child.get_label())
@@ -409,7 +413,7 @@ class AnswerWidgetTests(unittest.TestCase):
         self.assertLessEqual(sum(len(text) for text in shown), 1000)
         self.assertTrue(any(isinstance(row.get_last_child(), Gtk.Label)
                             and "more characters" in row.get_last_child().get_label() for row in rows))
-        self.assertIn("truncated", tool.summary.get_label())
+        self.assertIn("shortened", tool.summary.get_label())
         self.assertFalse(hasattr(tool, "_copy_text"))
         clipboard = Mock()
         with patch.object(tool.copy, "get_clipboard", return_value=clipboard):
@@ -522,32 +526,81 @@ class AnswerWidgetTests(unittest.TestCase):
         finally:
             window.destroy()
 
-    def test_tool_group_accessible_name(self):
+    def _run(self, *calls):
         run = ToolRun()
-        for i in range(3):
+        for call in calls:
             card = Tool()
-            card.update({"status": "completed", "title": f"T{i}"}, False)
-            run.cards.append(card)
-            run.append(card)
-        import gnopilot.answers as answers_mod
+            run.add_card(card)
+            card.update(call, False)
+        run.draw()
+        return run
 
-        class RecordingExpander(Gtk.Expander):
-            calls = []
+    def test_activity_says_what_happened(self):
+        read = {"status": "completed", "kind": "read", "title": "Read", "rawInput": {"file_path": "/a/shortcuts.py"}}
+        run = self._run(read)
+        self.assertEqual(run.text.get_label(), "Read shortcuts.py")
+        # One action opens straight to its details; a second one makes it a list.
+        self.assertIs(run.body.get_first_child(), run.cards[0].content)
+        card = Tool()
+        run.add_card(card)
+        card.update({"status": "failed", "title": "pytest", "rawInput": {"command": "pytest"}}, False)
+        run.draw()
+        self.assertIs(run.body.get_first_child(), run.list)
+        self.assertTrue(run.cards[0].content.is_ancestor(run.cards[0]))
+        # Without libadwaita's own class, rows lose their fill and closed ones point the wrong way.
+        self.assertTrue(card.has_css_class("expander") and card.has_css_class("action"))
+        # Short output is never clipped behind a scrollbar; long output scrolls.
+        for lines, policy in ((2, Gtk.PolicyType.NEVER), (400, Gtk.PolicyType.AUTOMATIC)):
+            card.update({"rawOutput": "line\n" * lines}, False)
+            self.assertEqual(card.scroll.get_policy()[1], policy)
+        self.assertEqual(run.text.get_label(), "Read 1 file, ran 1 command,")
+        self.assertEqual(run.failures.get_label(), "1 failed")
+        self.assertTrue(run.failures.get_visible())
+        self.assertFalse(run.expander.get_expanded())
+        self.assertEqual(card.get_subtitle(), "Command failed")
 
-            def update_property(self, props, values):
-                RecordingExpander.calls.append((props, values))
-                return super().update_property(props, values)
+    def test_activity_status_denied_and_unfinished(self):
+        call = {"status": "in_progress", "title": "pytest", "rawInput": {"command": "pytest"}}
+        run = self._run(call, dict(call, rawInput={"command": "git push"}))
+        run.set_live("tool", "Running pytest…", True)
+        self.assertEqual(run.text.get_label(), "Running pytest…")
+        self.assertEqual(run.lead.get_visible_child_name(), "spinner")
+        run.set_live("approval", "Waiting for your permission", True)
+        self.assertEqual(run.lead.get_visible_child_name(), "icon")
+        first, second = run.cards
+        second.denied = True
+        second.update({"status": "failed"}, False)
+        first.end("stopped")
+        run.set_live(None)
+        self.assertFalse(run.lead.get_visible())
+        # A call without a result must not keep spinning after its turn.
+        self.assertEqual(first.state.get_visible_child_name(), "icon")
+        self.assertEqual((first.get_subtitle(), second.get_subtitle()), ("Stopped", "You denied this"))
+        self.assertEqual(run.text.get_label(), "Ran 1 command,")
+        self.assertEqual(run.note.get_label(), "1 denied, stopped")
+        self.assertFalse(run.failures.get_visible())
 
-        original = answers_mod.Gtk.Expander
-        answers_mod.Gtk.Expander = RecordingExpander
-        try:
-            run.regroup()
-        finally:
-            answers_mod.Gtk.Expander = original
-        self.assertEqual(len(run.groups), 1)
-        group = run.groups[0][0]
-        self.assertTrue(group.has_css_class("tool-group"))
-        self.assertIn(([Gtk.AccessibleProperty.LABEL], ["Completed 3 actions"]), RecordingExpander.calls)
+    def test_activity_time_leaves_out_the_users_decision(self):
+        run = self._run({"status": "completed", "title": "make", "rawInput": {"command": "make"}})
+        card = run.cards[0]
+        card.started, card.finished = 0, 30_000_000
+        run.draw()
+        self.assertEqual(run.note.get_label(), "30 s")
+        run.waited = card.waited = 25_000_000
+        run.draw()
+        card.draw()
+        self.assertFalse(run.note.get_visible())
+        self.assertEqual(card.time.get_label(), "5 s")
+
+    def test_claude_edits_show_a_diff(self):
+        tool = Tool()
+        call = {"status": "completed", "kind": "edit", "title": "Edit",
+                "rawInput": {"file_path": "/a/b.py", "old_string": "one\ntwo", "new_string": "one\nthree\nfour"}}
+        tool.update(call, False)
+        self.assertEqual(tool.get_title(), "Edited b.py")
+        self.assertEqual((tool.added.get_label(), tool.removed.get_label()), ("+2", "−1"))
+        tool.update({"status": "failed"}, False)
+        self.assertFalse(tool.stats.get_visible())
 
     def test_file_row_open_is_label_only_with_accessible_folder(self):
         with TemporaryDirectory() as folder:
@@ -615,6 +668,88 @@ class AnswerWidgetTests(unittest.TestCase):
         self.assertEqual(para.get_text(), "A paragraph.")
         self.assertEqual(quote.get_first_child().get_text(), "Inner quote")
         self.assertIsInstance(table, Visual)
+
+    def test_list_items_keep_everything_indented_under_them(self):
+        view = AnswerView(
+            "1. First\n2. Second:\n   - inner a\n   - inner b\n\n   Back to second.\n\n"
+            "   | Name | Value |\n   |---|---|\n   | x | 1 |\n\n   > Quoted\n\n   ```sh\n   ls\n\n   pwd\n   ```\n"
+            "3. Third\n\nAfter", Mock())
+        lst, after = list(view)
+        self.assertEqual(after.get_text(), "After")
+        rows = [(row.get_margin_start(), row.get_first_child().get_text(), list(row.get_last_child())) for row in lst]
+        self.assertEqual([(margin, mark) for margin, mark, _ in rows],
+                         [(0, "1."), (0, "2."), (16, "◦"), (16, "◦"), (0, ""), (0, "3.")])
+        para, table, quote, code = rows[4][2]
+        self.assertEqual(para.get_text(), "Back to second.")
+        self.assertIsInstance(table, Visual)
+        self.assertEqual(quote.get_first_child().get_text(), "Quoted")
+        self.assertEqual(code.body.get_text(), "ls\n\npwd")
+        # Two spaces under a numbered item are not enough for Markdown, but the meaning is clear.
+        lst, = view_blocks("1. One\n\n  still one\n2. Two")
+        self.assertEqual([c.get_text() for c in lst.get_first_child().get_last_child()], ["One", "still one"])
+        # Text left of a list ends it, also after code that was not indented, and keeps no stray spaces.
+        first, code, para, second = view_blocks("1. One:\n\n```\n- not a list\n```\n\n   Then this.\n2. Two")
+        self.assertEqual((code.body.get_text(), para.get_text()), ("- not a list", "Then this."))
+        self.assertEqual(second.get_first_child().get_first_child().get_text(), "2.")
+
+    def test_table_in_a_list_item_leaves_no_gap(self):
+        table = ["| State | When it shows |", "|---|---|"] + [
+            f"| Name {i} | A longer sentence about state number {i} |" for i in range(6)]
+        width = 640
+        top = AnswerView("\n".join(table), Mock()).measure(Gtk.Orientation.VERTICAL, width)[1]
+        nested = AnswerView("- Item\n\n" + "\n".join("  " + line for line in table), Mock())
+        self.assertLess(nested.measure(Gtk.Orientation.VERTICAL, width)[1], top + 60)
+
+    def test_line_breaks_agents_mean_are_kept(self):
+        def text(source):
+            return AnswerView(source, Mock()).get_first_child().get_text()
+        self.assertEqual(text("Thanks,\nSam Doe\n[Your Role]"), "Thanks,\nSam Doe\n[Your Role]")
+        self.assertEqual(text("**Cost**\nAbout **5\nper** month"), "Cost\nAbout 5 per month")
+        self.assertEqual(text("See:\nhttps://example.com"), "See:\nhttps://example.com")
+        wrapped = "This paragraph was wrapped at a fixed width by the agent, so its lines\nare joined.\nEven here."
+        self.assertEqual(text(wrapped), wrapped.replace("\n", " "))
+
+    def test_files_that_cannot_be_found_show_their_name(self):
+        view = AnswerView("[**Report**](./out/report.html), ![Preview](out/a.png), [Build](sandbox:/mnt/b.zip) "
+                          "and [notes](notes.md#L4)", Mock())
+        label = view.get_first_child()
+        self.assertEqual(label.get_text(), "Report, Preview, Build and notes:4")
+        self.assertNotIn("<a ", label.get_label())
+        with TemporaryDirectory() as folder:
+            Path(folder, "notes.md").write_text("x")
+            view.set_link_base(folder)
+            self.assertEqual(label.get_label().count(FILE_SCHEME), 1)
+
+    def test_table_without_a_header_and_with_addresses(self):
+        table, = view_blocks("| | |\n|---|---|\n| Host | 192.168.1.10 |\n| Port | 192.168.1.11 |")
+        grid = table.get_first_child().get_child().get_child()
+        self.assertFalse(grid.get_child_at(0, 0).get_visible())
+        self.assertEqual(grid.get_child_at(1, 1).get_xalign(), 0)
+        self.assertEqual(table._table_text(), "Host\t192.168.1.10\nPort\t192.168.1.11")
+        table, = view_blocks("| Item | Count |\n|---|---|\n| a | 1,204.5 |\n| b | 7% |")
+        self.assertEqual(table.get_first_child().get_child().get_child().get_child_at(1, 1).get_xalign(), 1)
+
+    def test_streaming_hides_unfinished_markdown_and_ends_the_same(self):
+        source = ("Intro with **bold words** and `some code` then [a link](https://example.com/a/long/path).\n\n"
+                  "- **Lead `x`:** text\n  - nested\n\n  back out\n\n```sh\nls -l\n```\n\n## Head **strong**\nDone")
+
+        def shown(widget):
+            texts = [widget.get_text()] if isinstance(widget, SelectableLabel) else []
+            child = widget.get_first_child()
+            while child:
+                texts += shown(child)
+                child = child.get_next_sibling()
+            return texts
+        view = AnswerView("", Mock())
+        for end in range(1, len(source)):
+            view.render(source[:end], streaming=True)
+            text = "\n".join(shown(view))
+            for raw in ("**", "`", "]("):
+                self.assertNotIn(raw, text, source[:end][-30:])
+        view.render(source)
+        self.assertEqual(shown(view), shown(AnswerView(source, Mock())))
+        self.assertEqual(close_inline("2 * 3 ** 4"), "2 * 3 ** 4")
+        self.assertEqual(close_inline(r"\**not bold"), r"\**not bold")
 
     def test_table_copy_uses_rendered_cells_and_validates_legacy_markup(self):
         view = AnswerView("| Left | Right |\n| :--- | ---: |\n| **bold**<br>line | [link](https://example.com) |",

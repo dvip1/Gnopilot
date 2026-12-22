@@ -217,7 +217,7 @@ class CodexAgent(NativeAgent):
             self.text("\n".join(str(x.get("text", "")) for x in records(item.get("content"))
                                 if x.get("type") == "text"), "user_message_chunk")
         elif item.get("type") == "agentMessage":
-            self.text(item.get("text", ""))
+            self.text(item.get("text", ""), new=True)
         elif item.get("type") in ("collabAgentToolCall", "subAgentActivity"):
             self.emit_subagent(item, replay=True)
 
@@ -335,7 +335,7 @@ class CodexAgent(NativeAgent):
         if kind in ("agentMessage", "reasoning", "plan"):
             if complete and ident not in self.streamed:
                 text = item.get("text") or "\n".join(item.get("summary") or [])
-                self.text(text, "agent_thought_chunk" if kind == "reasoning" else "agent_message_chunk")
+                self.text(text, "agent_thought_chunk" if kind == "reasoning" else "agent_message_chunk", new=True)
             return
         if kind in ("userMessage", "hookPrompt"):
             return
@@ -354,6 +354,9 @@ class CodexAgent(NativeAgent):
             tool_kind = "edit"
             locations = [{"path": change["path"]} for change in records(item.get("changes"))[:2]
                          if isinstance(change.get("path"), str)]
+        elif kind == "webSearch":
+            raw = {"query": item["query"]} if isinstance(item.get("query"), str) else None
+            tool_kind = "fetch"
         self.tool(ident, title, status, initial=initial,
                   output=item.get("aggregatedOutput") or self.tool_outputs.get(ident) or item.get("result") or item.get("error"),
                   raw=raw, kind=tool_kind, locations=locations)
@@ -390,8 +393,10 @@ class CodexAgent(NativeAgent):
         if method == "turn/started":
             self.turn = mapping(params.get("turn")).get("id") or self.turn
         elif method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/plan/delta"):
+            new = params.get("itemId") not in self.streamed
             self.streamed.add(params.get("itemId"))
-            self.text(params.get("delta"), "agent_thought_chunk" if "reasoning" in method else "agent_message_chunk")
+            self.text(params.get("delta"), "agent_thought_chunk" if "reasoning" in method else "agent_message_chunk",
+                      new=new)
         elif method == "item/commandExecution/outputDelta":
             ident, delta = params.get("itemId"), params.get("delta")
             if ident in self.tools and isinstance(delta, str):

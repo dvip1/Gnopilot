@@ -17,6 +17,7 @@ from .settings import secure_url
 
 # MAX_LINE and MAX_BUFFER bound byte counts, MAX_MESSAGES and MAX_OUTGOING message counts.
 # An outgoing prompt can contain eight 4 MiB images encoded as base64.
+TIMED_OUT = "Agent timed out. Try again."
 AUTH_URL_PREFIX = b"Open the following link to authenticate the ACP server: "
 
 
@@ -194,7 +195,7 @@ class Hermes:
             elif entry[0] == "session/close":
                 return
             else:
-                self.fail("Agent timed out. Try again.")
+                self.fail(TIMED_OUT)
 
     def _connect(self):
         if self.process is None:

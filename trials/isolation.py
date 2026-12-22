@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gi
 gi.require_version("Adw", "1")
-from gnopilot import card_web
+from gnopilot import card_web, math_web
 from gnopilot.card_web import GLib, load, make_view, probe, theme
 from gnopilot.const import THEMES, DEFAULT_THEME
 from gi.repository import Adw, Gdk, Gtk
@@ -199,6 +199,31 @@ class Isolation(unittest.TestCase):
         self.assertTrue(sizes)
         self.assertTrue(all(150 <= v <= 520 for v in sizes))
         view.terminate_web_process()
+
+    def test_formulas_are_drawn(self):
+        renderer = math_web.Renderer()
+        host = Gtk.Overlay(child=Gtk.Label(label="Reply"))
+        window = Gtk.Window(child=host)
+        window.present()
+        drawn = {}
+        formulas = [r"\begin{align}a &= \frac{b}{c} \\ &= \hat{d}\end{align}", "x^2" + "+x^2" * 200, r"\frac{1}{2",
+                    r"\href{https://example.com}{x}"]
+        for tex in formulas:
+            renderer.request(host, tex, 16, 1, lambda drawing, tex=tex: drawn.setdefault(tex, drawing))
+        for _ in range(60):
+            if len(drawn) == len(formulas):
+                break
+            wait(100)
+        good, wide, broken, untrusted = (drawn[tex] for tex in formulas)
+        self.assertTrue(good and good.height > 30)
+        self.assertGreater(wide.width, 2000)
+        self.assertGreaterEqual(wide.texture.get_width(), wide.width)
+        self.assertIsNone(broken)
+        self.assertIsNone(untrusted)
+        # Leaving the window releases the web view.
+        renderer.forget(host)
+        self.assertIsNone(renderer.view)
+        window.destroy()
 
     def test_termination(self):
         view = make_view()

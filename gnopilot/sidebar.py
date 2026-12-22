@@ -15,7 +15,9 @@ from .agents import driver_icon, driver_name
 from .const import CHATS_LISTED, CHATS_SHOWN
 from .history import identity, local_time
 from .palette import ranked
+from .projects import key_project, project_key
 from .spaces import humanize, list_spaces, split_space
+from .tabs import STATES, state_mark
 
 VERTICAL = Gtk.Orientation.VERTICAL
 TOPIC_SHOWN = 5  # Chats a topic shows before "Show more"
@@ -63,34 +65,39 @@ class ChatRow(Gtk.ListBoxRow):
         super().__init__()
         self.day_label = None
         self._shown = None
-        grid = Gtk.Grid(column_spacing=8, row_spacing=1, css_classes=["chat-row"])
+        grid = Gtk.Grid(column_spacing=8, row_spacing=1, valign=Gtk.Align.CENTER, css_classes=["chat-row"])
         if indent:
             grid.add_css_class("topic-chat-row")
         self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.time = Gtk.Label(xalign=1, css_classes=["caption", "dim-label", "numeric"])
+        self.mark = Adw.Bin(visible=False)  # What an open tab is doing takes the time's place.
         self.detail = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, visible=False,
                                 css_classes=["caption", "dim-label"])
         grid.attach(self.title, 0, 0, 1, 1)
         grid.attach(self.time, 1, 0, 1, 1)
+        grid.attach(self.mark, 2, 0, 1, 1)
         grid.attach(self.detail, 0, 1, 2, 1)
         self.set_child(grid)
 
-    def show_chat(self, session, place, time):
+    def show_chat(self, session, place, time, doing=""):
         self.session = session
-        title = session.get("title") or "Untitled chat"
+        title = session.get("title") or "Untitled Chat"
         agent = driver_name(session["instance"])
-        state = (title, agent, place or "", time or "")
+        state = (title, agent, place or "", time or "", doing)
         if state == self._shown:
             return
         self._shown = state
-        self.set_tooltip_text(f"{title}\n{agent}")
+        said = STATES[doing]
+        self.set_tooltip_text("\n".join(filter(None, (title, agent, said))))
+        self.mark.set_child(state_mark(doing) if doing else None)
+        self.mark.set_visible(bool(doing))
         self.title.set_label(title)
         self.time.set_label(time)
-        self.time.set_visible(bool(time))
+        self.time.set_visible(bool(time) and not doing)
         self.detail.set_label(place or "")
         self.detail.set_visible(bool(place))
         self.update_property([Gtk.AccessibleProperty.LABEL],
-                             [", ".join(filter(None, (title, agent, place, time)))])
+                             [", ".join(filter(None, (title, agent, place, said or time)))])
 
 
 class MoreRow(Gtk.ListBoxRow):
@@ -100,14 +107,13 @@ class MoreRow(Gtk.ListBoxRow):
         super().__init__(selectable=False, css_classes=["more-row"])
         self.hidden = hidden
         box = Gtk.Box(spacing=4, css_classes=["topic-chat-row"])
-        box.append(Gtk.Label(label=f"Show {hidden} more", xalign=0, css_classes=["dim-label"]))
-        box.append(Gtk.Image(icon_name="pan-down-symbolic", pixel_size=12, css_classes=["dim-label"]))
+        box.append(Gtk.Label(label=f"Show {hidden} More", xalign=0, css_classes=["dim-label"]))
         self.set_child(box)
         self.update_property([Gtk.AccessibleProperty.LABEL], [f"Show {hidden} more chats"])
 
 
 def chat_popover(child, **props):
-    return Gtk.Popover(child=child, css_classes=["chat-popover"], **props)
+    return Gtk.Popover(child=child, css_classes=["background", "chat-popover"], **props)
 
 
 def result_list(header_func=None):
@@ -127,7 +133,10 @@ class Sidebar:
         self.chat_list = Gtk.ListBox(css_classes=["navigation-sidebar", "chats"])
         self.chat_list.set_header_func(self.chat_header)
         self.chat_list.connect("row-activated", self.open_chat)
-        self.chats_status = Gtk.Label(label="Loading conversations…", wrap=True, margin_top=24,
+        middle = Gtk.GestureClick(button=2)
+        middle.connect("released", self._middle_click)
+        self.chat_list.add_controller(middle)
+        self.chats_status = Gtk.Label(label="Loading chats…", wrap=True, margin_top=24,
                                       margin_start=18, margin_end=18, css_classes=["dim-label"])
         self.chat_list.set_placeholder(self.chats_status)
 
@@ -180,25 +189,29 @@ class Sidebar:
         filter_box.append(self.filter_list)
         self.filter_popover = chat_popover(filter_box)
         self.filter_popover.connect("closed", self._popover_closed)
-        self.filter_button = Gtk.MenuButton(icon_name="gnopilot-filter-symbolic", popover=self.filter_popover,
-                                            tooltip_text="Filter by Agent", visible=False)
+        self.filter_label = Gtk.Label(label="All Agents", xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        filter_line = Gtk.Box(spacing=6)
+        filter_line.append(self.filter_label)
+        filter_line.append(Gtk.Image(icon_name="pan-down-symbolic", css_classes=["dim-label"]))
+        self.filter_button = Gtk.MenuButton(child=filter_line, popover=self.filter_popover,
+                                            css_classes=["flat", "agent-filter"], visible=False)
         self.filter_button.update_property([Gtk.AccessibleProperty.LABEL], ["Filter chats by agent"])
         self.filter_button.set_create_popup_func(lambda *_: self.draw_filter())
 
-        new = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New Chat (Ctrl+N)")
-        new.update_property([Gtk.AccessibleProperty.LABEL], ["New chat"])
+        new = Gtk.Button(icon_name="chat-message-new-symbolic", tooltip_text="New Chat (Ctrl+N)")
+        new.update_property([Gtk.AccessibleProperty.LABEL], ["New Chat"])
         new.connect("clicked", lambda *_: self.new_chat())
         self.new_button = new
         self.chats_title = Adw.WindowTitle(title="Chats")
         bar = Adw.HeaderBar(show_end_title_buttons=False, title_widget=self.chats_title)
-        bar.pack_start(self.chat_search_button)
-        bar.pack_start(self.filter_button)
+        bar.pack_start(new)
         bar.pack_end(self.main_menu())
-        bar.pack_end(new)
+        bar.pack_end(self.chat_search_button)
         self.chat_scroll = Gtk.ScrolledWindow(child=self.chat_list, vexpand=True,
                                               hscrollbar_policy=Gtk.PolicyType.NEVER)
         sidebar = Adw.ToolbarView(content=self.chat_scroll)
         sidebar.add_top_bar(bar)
+        sidebar.add_top_bar(self.filter_button)
         return sidebar
 
     # Shared
@@ -208,12 +221,15 @@ class Sidebar:
 
     def _topic_of(self, session, _cache=None):
         top, sub = split_space(self.chat_space(session, _cache=_cache) or "")
+        if not top and (project := self.chat_project(session)) is not None:
+            return project_key(project), None
         return top or "general", sub
 
-    @staticmethod
-    def _topic_title(gkey, catalog):
+    def _topic_title(self, gkey, catalog):
         if gkey == "general":
             return "General"
+        if (project := key_project(gkey)) is not None:
+            return self.project_map().label(project)
         return catalog[gkey].title if gkey in catalog else humanize(gkey)
 
     def _place(self, session, catalog, _cache=None):
@@ -222,15 +238,24 @@ class Sidebar:
         return f"{title} › {sub}" if sub else title
 
     def _active(self):
-        return (self.backend.instance_id, self.backend.session)
+        backend = self.front.state["backend"]
+        return (backend.instance_id, backend.session or backend.loading)
 
     def _catalog(self):
         if hasattr(self, "_spaces_cache"):
             return self._spaces_cache()[1]
         return {info.key: info for info in list_spaces(self.scratch_dir())}
 
-    def open_session(self, session, *, reveal_topic=False):
-        current = identity(session) == self._active()
+    def open_session(self, session, *, reveal_topic=False, new_tab=False):
+        there = self.tab_with(session)
+        current = there is self.front
+        if there is not None and not current:
+            self.select_tab(there)
+            current = True
+        elif not current and self.app_mode and (new_tab or self.busy):
+            # A chat that is working is never interrupted: the other one opens beside it.
+            self.new_tab()
+            self.chat.new_tab = False
         if not current and self.navigation_blocked("switching chats"):
             self.draw_chats()
             return
@@ -280,18 +305,19 @@ class Sidebar:
         if self.sessions is None:
             clear_rows(self.chat_list)
             self._chat_row_ids = ()
-            self.chats_status.set_label("Loading conversations…")
+            self.chats_status.set_label("Loading chats…")
             return
         self.update_filter()
         cache = self._spaces_cache() if hasattr(self, "_spaces_cache") else None
         catalog = cache[1] if cache is not None else self._catalog()
         sessions = [s for s in self.sessions if self._agent_ok(s)]
         if self._agent_filter and self.sessions:
-            self.chats_status.set_label(f"No chats with {driver_name(self._agent_filter)}.")
+            self.chats_status.set_label(f"No chats with {driver_name(self._agent_filter)}")
         else:
-            self.chats_status.set_label("No conversations yet.")
+            self.chats_status.set_label("No chats yet")
         today = datetime.date.today()
         active = self._active()
+        states = self.open_states()
 
         grouped = {}
         for session in sessions:  # Newest first, so the first topic is the one used last.
@@ -301,22 +327,34 @@ class Sidebar:
         if order:
             # The others keep one order, General last, so a reply elsewhere doesn't reshuffle them.
             order[1:] = sorted(order[1:], key=lambda k: (k == "general", self._topic_title(k, catalog).casefold()))
+        # With several tabs, the projects they belong to lead, in the order of the tabs.
+        opened = [key for key in dict.fromkeys(
+            next((g for g, entries in grouped.items() if any(identity(e[0]) == ident for e in entries)), None)
+            for ident in states) if key]
+        if opened:
+            order = opened + sorted((k for k in grouped if k not in opened),
+                                    key=lambda k: (k == "general", self._topic_title(k, catalog).casefold()))
+        leading = len(opened) or 1
 
         display = []  # (kind, session, sub, gkey, count, collapsed, section, hidden)
         for index, gkey in enumerate(order):
             entries = grouped[gkey]
-            if index == 0:
+            if index < leading:
                 collapsed = gkey in self._collapsed_topics
             else:
                 collapsed = gkey not in self._expanded_topics
-            section = ("Last Used" if index == 0 else "All Topics") if len(order) > 1 and index < 2 else None
+            section = None
+            if index == 0 and (opened or len(order) > 1):
+                section = "Open" if opened else "Last Used"
+            elif index == leading:
+                section = "All Projects"
             if collapsed:
                 # A folded topic keeps its first row, hidden, to anchor the header.
                 display.append(("anchor", *entries[0], gkey, len(entries), True, section, 0))
                 continue
             shown = entries[:TOPIC_SHOWN]
             # The open chat stays in view even when it is older than the topic's latest few.
-            shown += [e for e in entries[TOPIC_SHOWN:] if identity(e[0]) == active]
+            shown += [e for e in entries[TOPIC_SHOWN:] if identity(e[0]) == active or identity(e[0]) in states]
             for session, sub in shown:
                 display.append(("chat", session, sub, gkey, len(entries), False, section, 0))
             if len(entries) > len(shown):
@@ -332,7 +370,7 @@ class Sidebar:
                 if row is None:
                     break
                 if kind == "chat":
-                    row.show_chat(session, sub, chat_time(session, today, False))
+                    row.show_chat(session, sub, chat_time(session, today, False), states.get(identity(session), ""))
                     if identity(session) == active:
                         selected = row
         else:
@@ -345,7 +383,7 @@ class Sidebar:
                     row = MoreRow(hidden)
                 else:
                     row = ChatRow(indent=True)
-                    row.show_chat(session, sub, chat_time(session, today, False))
+                    row.show_chat(session, sub, chat_time(session, today, False), states.get(identity(session), ""))
                 if collapsed:
                     row.get_child().set_visible(False)
                     row.set_activatable(False)
@@ -420,6 +458,11 @@ class Sidebar:
             self.show_more(row)
         elif not getattr(row, "group_collapsed", False):
             self.open_session(row.session)
+
+    def _middle_click(self, _gesture, _presses, _x, y):
+        row = self.chat_list.get_row_at_y(int(y))
+        if isinstance(row, ChatRow) and not getattr(row, "group_collapsed", False):
+            self.open_session(row.session, new_tab=True)
 
     def show_more(self, row):
         """A topic's older chats, in the search dialog narrowed to that topic."""
@@ -565,12 +608,9 @@ class Sidebar:
         if self._agent_filter not in agents:
             self._agent_filter = None
         self.filter_button.set_visible(len(agents) > 1)
-        if self._agent_filter:
-            self.filter_button.add_css_class("filtering")
-            self.chats_title.set_subtitle(driver_name(self._agent_filter))
-        else:
-            self.filter_button.remove_css_class("filtering")
-            self.chats_title.set_subtitle("")
+        self.filter_label.set_label(driver_name(self._agent_filter) if self._agent_filter else "All Agents")
+        self.filter_button.update_property([Gtk.AccessibleProperty.LABEL],
+                                           ["Show Chats From: " + self.filter_label.get_label()])
 
     def draw_filter(self):
         clear_rows(self.filter_list)

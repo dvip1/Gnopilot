@@ -10,6 +10,10 @@ from .agents import mapping, records
 from .const import AGENT_TIMEOUT, MAX_LINE, CHATS_LISTED
 from .native_agent import AgentError, Disconnected, NativeAgent, Wire, iso_date, mcp_config, option, prompt_blocks, system_append
 
+# What each built-in tool does, in ACP's terms.
+TOOL_KINDS = {"Read": "read", "NotebookRead": "read", "Grep": "search", "Glob": "search", "LS": "search",
+              "Edit": "edit", "Write": "edit", "MultiEdit": "edit", "NotebookEdit": "edit",
+              "Bash": "execute", "WebFetch": "fetch", "WebSearch": "fetch"}
 MODES = {"default": "Ask before changes", "acceptEdits": "Auto-accept edits", "plan": "Plan only"}
 
 
@@ -240,7 +244,8 @@ class ClaudeAgent(NativeAgent):
                     key = (message.get("id") or entry.get("uuid"), text)
                     if isinstance(text, str) and text and key not in seen:
                         seen.add(key)
-                        self.text(text, "user_message_chunk" if role == "user" else "agent_message_chunk")
+                        self.text(text, "user_message_chunk" if role == "user" else "agent_message_chunk",
+                                  new=True)
                         if len(seen) % 64 == 0:
                             await asyncio.sleep(0.01)
         await self.open_wire(params, resume=resume)
@@ -347,8 +352,10 @@ class ClaudeAgent(NativeAgent):
                     text = delta.get(key)
                     if isinstance(text, str):
                         index = (key, event.get("index", 0))
+                        new = not any(self.partial.get(index, ()))
                         self.partial.setdefault(index, []).append(text)
-                        self.text(text, "agent_thought_chunk" if key == "thinking" else "agent_message_chunk")
+                        self.text(text, "agent_thought_chunk" if key == "thinking" else "agent_message_chunk",
+                                  new=new)
         elif kind == "assistant":
             for index, block in enumerate(records(mapping(message.get("message")).get("content"))):
                 block_kind = block.get("type")
@@ -365,16 +372,16 @@ class ClaudeAgent(NativeAgent):
                             partial = "".join(self.partial.get(match, []))
                         self.partial.pop(match, None)
                         self.text(text[len(partial):] if partial and text.startswith(partial) else text,
-                                  "agent_thought_chunk" if block_kind == "thinking" else "agent_message_chunk")
+                                  "agent_thought_chunk" if block_kind == "thinking" else "agent_message_chunk",
+                                  new=not partial or not text.startswith(partial))
                 elif block_kind == "tool_use" and block.get("id") not in self.tools:
                     ident = block.get("id")
                     self.tools.add(ident)
                     raw = mapping(block.get("input"))
                     name = block.get("name")
                     locations = []
-                    kind = "execute" if name == "Bash" else None
-                    if name in ("Edit", "Write", "MultiEdit") and isinstance(raw.get("file_path"), str):
-                        kind = "edit"
+                    kind = TOOL_KINDS.get(name)
+                    if kind == "edit" and isinstance(raw.get("file_path"), str):
                         locations = [{"path": raw["file_path"]}]
                     self.tool(ident, str(raw.get("command") or name or "Tool"), initial=True,
                               raw=raw, kind=kind, locations=locations)

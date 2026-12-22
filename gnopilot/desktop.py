@@ -20,6 +20,7 @@ from .const import COMPACT_MIN_HEIGHT, VOICE_SAMPLE_RATE
 from .preferences import Preferences
 from .settings import Settings, settings_path
 from .shortcuts import LOCAL, action_tip, shortcuts_dialog
+from .tabs import bound, in_front
 from .theme import Themes
 
 BRIDGE = 'io.github.Gnopilot.Bridge'
@@ -428,13 +429,10 @@ def attachment_thumb(name, block, size=32):
 
 class Desktop:
     def setup_desktop(self):
-        self.generation = 0
         self._modals = set()
         self._preferences_dialog = self._shortcuts_dialog = self._about_dialog = None
         self._dialog_hosts = set()
-        self.pinned = self.recording = False
-        self.capture = None
-        self.mic_timer = self.record_timer = None
+        self.pinned = False
         self.preferences_path = settings_path()
         self.settings = Settings.load(self.preferences_path)
         self.themes = None
@@ -461,9 +459,10 @@ class Desktop:
                 return
             self.themes = Themes(display)
         self.themes.apply(self.settings.appearance.style, self.settings.appearance.theme)
-        host = getattr(self, "card_host", None)
-        if host is not None and hasattr(host, "retint"):
-            host.retint()
+        for _ in self.each_chat() if hasattr(self, "each_chat") else (None,):
+            host = getattr(self, "card_host", None)
+            if host is not None and hasattr(host, "retint"):
+                host.retint()
 
     def protected(self, app_name):
         """Whether to refuse direct paste into this app. Advisory: older Shell extensions
@@ -645,7 +644,21 @@ class Desktop:
             icon = Path(__file__).resolve().parents[1] / 'icons/hicolor/scalable/status' / f'hermes-pip-{state}.svg'
             note.set_icon(Gio.FileIcon.new(Gio.File.new_for_path(str(icon))))
             note.set_default_action('app.show')
-            self.send_notification('gnopilot-turn', note)
+            if len(self.chats) > 1:
+                # Several chats can be waiting: open the right tab, and name its project but never its text.
+                if place := self._tab_place():
+                    note.set_body(place)
+                note.set_default_action_and_target('app.show-chat', GLib.Variant('u', id(self.chat) & 0xffffffff))
+            self.send_notification(self.notice_id(), note)
+
+    def notice_id(self):
+        return 'gnopilot-turn' if len(self.chats) < 2 else f'gnopilot-turn-{id(self.chat) & 0xffffffff}'
+
+    def withdraw_notices(self):
+        self.withdraw_notification('gnopilot-turn')
+        if len(self.chats) > 1:
+            for _ in self.each_chat():
+                self.withdraw_notification(self.notice_id())
 
     def attach(self, name, block):
         if any(item == block for _, item in self.items):
@@ -717,7 +730,7 @@ class Desktop:
         root.append(self.suggestions)
         self.reveal.connect('notify::reveal-child', self.update_suggestions)
         self.mic = Gtk.LevelBar(visible=False, margin_start=20, margin_end=20, margin_top=6,
-                                tooltip_text='Microphone level')
+                                tooltip_text='Microphone Level')
         root.append(self.mic)
 
     def update_suggestions(self, *_):
@@ -739,7 +752,7 @@ class Desktop:
             self.compact_fit()
             return False
 
-        self._compact_idle = GLib.idle_add(run)
+        self._compact_idle = GLib.idle_add(bound(self, run))
 
     def compact_fit(self):
         """Resize the non-resizable compact window to its content, bounding wrapped chips."""
@@ -750,7 +763,7 @@ class Desktop:
             except TypeError:
                 resize()
         scroll = getattr(self, 'chips_scroll', None)
-        if getattr(self, 'app_mode', False):
+        if getattr(self, 'app_mode', False) or not in_front(self):
             if scroll is not None and scroll.get_max_content_height() != -1:
                 scroll.set_max_content_height(-1)
             return
@@ -830,7 +843,7 @@ class Desktop:
                             xalign=0, hexpand=True, max_width_chars=40, css_classes=['heading'])
         header.append(heading)
         dismiss = Gtk.Button(icon_name='window-close-symbolic', css_classes=['flat', 'circular'],
-                             valign=Gtk.Align.CENTER, tooltip_text='Close preview')
+                             valign=Gtk.Align.CENTER, tooltip_text='Close Preview')
         dismiss.update_property([Gtk.AccessibleProperty.LABEL], ['Close preview'])
         dismiss.connect('clicked', lambda btn: btn.get_ancestor(Gtk.Popover).popdown())
         header.append(dismiss)
@@ -848,7 +861,7 @@ class Desktop:
         path = attachment_path(block)
         if block['type'] != 'image' and path is None:
             copy_text = copyable_text(block)
-            footer.append(CopyButton('Copy text', lambda t=copy_text: t))
+            footer.append(CopyButton('Copy Text', lambda t=copy_text: t))
         if path is not None:
             self.file_actions(footer.append, path)
         if draft:
@@ -984,7 +997,7 @@ class Desktop:
             append(self.folder_button(folder))
 
     def folder_button(self, folder):
-        button = Gtk.Button(icon_name='folder-open-symbolic', tooltip_text='Open folder',
+        button = Gtk.Button(icon_name='folder-open-symbolic', tooltip_text='Open Folder',
                             valign=Gtk.Align.CENTER)
         def open_folder(btn):
             if not folder.is_dir():
@@ -1087,7 +1100,7 @@ class Desktop:
                     self.notice(exc.message)
             finally:
                 self.dialog_closed(token)
-        Gtk.FileDialog(title='Attach files').open_multiple(self.window, None, chosen)
+        Gtk.FileDialog(title='Attach Files').open_multiple(self.window, None, chosen)
 
     def paste_clipboard(self, editor):
         clip = self.window.get_display().get_clipboard()
@@ -1174,7 +1187,7 @@ class Desktop:
 
     def save_selection(self, text):
         generation = self.generation
-        dialog = Gtk.FileDialog(title='Save and attach text', initial_name='selection.txt')
+        dialog = Gtk.FileDialog(title='Save and Attach Text', initial_name='selection.txt')
         self.open_modal(dialog)
 
         def selected(dialog, result):
@@ -1346,8 +1359,8 @@ class Desktop:
                     else 'Listening… Click the microphone again to finish, or press Esc to discard.')
         self.mic.set_value(0)
         self.mic.show()
-        self.mic_timer = GLib.timeout_add(100, self.voice_level)
-        self.record_timer = GLib.timeout_add_seconds(self.settings.voice.max_seconds, self.voice_timeout)
+        self.mic_timer = GLib.timeout_add(100, bound(self, self.voice_level))
+        self.record_timer = GLib.timeout_add_seconds(self.settings.voice.max_seconds, bound(self, self.voice_timeout))
 
     def voice_timeout(self):
         self.record_timer = None
@@ -1424,7 +1437,7 @@ class Desktop:
                 self.notice(text if error else ('' if text else 'No speech detected'))
                 if not error and text:
                     self.buffer.insert_at_cursor(text)
-        background(work, finish, lambda reason: finish(reason, True))
+        background(work, bound(self, finish), bound(self, lambda reason: finish(reason, True)))
 
     def bridge(self, method, params, callback, *, quiet=False):
         bus = self.get_dbus_connection()
@@ -1495,8 +1508,10 @@ class Desktop:
             self.notice('No completed answer yet')
 
     def paste_button(self, text):
-        button = Gtk.Button(label='Paste…', visible=False, css_classes=['flat'], focus_on_click=False,
-                            tooltip_text='Review and Paste into the Previous Window')
+        button = Gtk.Button(icon_name='edit-paste-symbolic', visible=False, css_classes=['flat', 'quiet'],
+                            valign=Gtk.Align.CENTER, focus_on_click=False,
+                            tooltip_text='Paste…')
+        button.update_property([Gtk.AccessibleProperty.LABEL], ['Paste…'])
         self.latest_paste = button
         button.connect('clicked', lambda _: self.replace(text))
         bus = self.get_dbus_connection()
@@ -1533,18 +1548,16 @@ class Desktop:
             if self.generation != generation or self.modal or not self.window.is_active():
                 return
             if not target:
-                self.notice('Switch to the destination, select text and reopen Hermes.')
+                self.notice('Switch to the destination, select text and reopen Gnopilot')
                 return
             if target == 'blocked' or self.protected(title):
                 def copy():
                     self.window.get_clipboard().set(text)
                     self.notice('Copied answer')
-                self.offer_action('Direct paste is disabled for this app.', 'Copy answer', copy)
+                self.offer_action('Direct paste is disabled for this app.', 'Copy Answer', copy)
                 return
-            dialog = Adw.AlertDialog(heading='Paste into ' + title + '?', body=(
-                f'{len(text):,} characters · {len(text.splitlines()):,} lines\n'
-                'The clipboard will be replaced. This pastes into the focused field, '
-                'replacing its current selection.'),
+            dialog = Adw.AlertDialog(heading='Paste Into ' + title + '?', body=(
+                'This replaces the selected text and your clipboard'),
                 body_use_markup=False, heading_use_markup=False)
             preview = Gtk.Label(label=text, selectable=True, wrap=True, wrap_mode=2,
                                 max_width_chars=44, xalign=0)
@@ -1552,7 +1565,7 @@ class Desktop:
                 hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
                 max_content_height=200))
             dialog.add_response('cancel', 'Cancel')
-            dialog.add_response('paste', 'Paste answer')
+            dialog.add_response('paste', 'Paste')
             dialog.set_default_response('cancel')
             dialog.set_close_response('cancel')
             def pasted(ok):
@@ -1567,7 +1580,7 @@ class Desktop:
                 if not self.window.is_active():
                     if GLib.get_monotonic_time() < deadline:
                         return True
-                    self.notice('Paste cancelled. Refocus Hermes and try again.')
+                    self.notice('Paste cancelled. Return to Gnopilot and try again')
                     return False
                 self.window.get_clipboard().set(text)
                 digest = GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, text, -1)
@@ -1577,7 +1590,7 @@ class Desktop:
             def decided(_, response):
                 if response == 'paste':
                     # A non-resizable launcher gets a separate modal window.
-                    # The Shell bridge requires focus back on Hermes to paste.
+                    # The Shell bridge requires focus back on Gnopilot to paste.
                     GLib.timeout_add(40, paste_when_focused, GLib.get_monotonic_time() + 800000)
 
             dialog.connect('response', decided)

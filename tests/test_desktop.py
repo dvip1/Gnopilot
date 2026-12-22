@@ -180,7 +180,7 @@ class DesktopTests(unittest.TestCase):
             clipboard = self.app.window.get_clipboard.return_value
             clipboard.set.assert_not_called()
             _, label, action = self.app.offer_action.call_args.args
-            self.assertEqual(label, 'Copy answer')
+            self.assertEqual(label, 'Copy Answer')
             action()
             clipboard.set.assert_called_once_with('answer')
             clipboard.reset_mock()
@@ -281,6 +281,52 @@ for (const scenario of ['changed', 'locked', 'clipboard', 'success']) {
 
 @unittest.skipUnless(Gdk.Display.get_default(), 'Requires a private GTK display')
 class DesktopGuiTests(unittest.TestCase):
+    def test_header_title_redraws_more_than_its_text(self):
+        """GTK's text bounds can miss the top pixel row, which left bits of the old title behind."""
+        from gi.repository import Graphene, Gsk
+        from gnopilot.appmode import ChatTitle
+
+        def walk(node, dx=0, dy=0):
+            if isinstance(node, Gsk.ContainerNode):
+                for i in range(node.get_n_children()):
+                    yield from walk(node.get_child(i), dx, dy)
+            elif isinstance(node, Gsk.TransformNode):
+                x, y = node.get_transform().to_translate()
+                yield from walk(node.get_child(), dx + x, dy + y)
+            elif hasattr(node, 'get_child'):  # Clips, and the opacity of the dimmed subtitle.
+                yield from walk(node.get_child(), dx, dy)
+            else:
+                box = node.get_bounds()
+                yield type(node), Graphene.Rect().init(box.origin.x + dx, box.origin.y + dy,
+                                                       box.size.width, box.size.height)
+
+        title = ChatTitle("Start")
+        title.set_subtitle("General")
+        window = Adw.Window(content=Adw.HeaderBar(title_widget=title))
+        window.present()
+        areas = []
+        try:
+            for text in ("A long title with tall letters", "A new one"):
+                title.set_title(text)
+                loop = GLib.MainLoop()
+                GLib.timeout_add(150, loop.quit)
+                loop.run()
+                snapshot = Gtk.Snapshot()
+                Gtk.WidgetPaintable(widget=title).snapshot(snapshot, title.get_width(), title.get_height())
+                nodes = list(walk(snapshot.to_node()))
+                area = next((box for kind, box in nodes if kind is Gsk.ColorNode), None)
+                self.assertIsNotNone(area)
+                texts = [box for kind, box in nodes if kind is Gsk.TextNode]
+                self.assertEqual(len(texts), 2)
+                for box in texts:
+                    self.assertTrue(area.contains_rect(box.inset(-2, -2)))
+                areas.append(area)
+            # GTK redraws a node only where it differs from the last frame.
+            self.assertFalse(areas[0].equal(areas[1]))
+            self.assertNotEqual(areas[0].origin.y, areas[1].origin.y)
+        finally:
+            window.destroy()
+
     def test_unsupported_image_stays_in_draft(self):
         app = Desktop()
         app.settings = Settings()
@@ -332,7 +378,7 @@ class DesktopGuiTests(unittest.TestCase):
                 buttons = []
                 app.file_actions(buttons.append, path)
                 self.assertEqual(len(buttons), 1)
-                self.assertEqual(buttons[0].get_tooltip_text(), 'Open folder')
+                self.assertEqual(buttons[0].get_tooltip_text(), 'Open Folder')
         finally:
             window.destroy()
 
@@ -568,15 +614,15 @@ class DesktopGuiTests(unittest.TestCase):
                 endpoint.emit('apply')
                 self.assertTrue(endpoint.has_css_class('error'))
                 self.assertTrue(app.settings.voice.endpoint.startswith('https://'))
-                controls['Reading width'].set_value(900)
+                controls['Reading Width'].set_value(900)
                 app.set_reading_width.assert_called_with(900)
                 app.preferences_path = Path(folder)
                 with patch('gnopilot.preferences.subprocess.Popen', side_effect=OSError), \
                         patch.object(dialog, 'toast') as toast:
-                    controls['Global shortcuts'].emit('activated')
+                    controls['Global Shortcuts'].emit('activated')
                     visuals.set_active(False)
                     self.assertEqual(toast.call_count, 2)
-                controls['Agents and models'].emit('activated')
+                controls['Agents and Models'].emit('activated')
                 loop = GLib.MainLoop()
                 GLib.timeout_add(600, loop.quit)
                 loop.run()

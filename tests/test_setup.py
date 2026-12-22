@@ -25,11 +25,92 @@ def clipboard_text(app, into):
     app.window.get_clipboard().read_text_async(None, lambda c, r: into.append(c.read_text_finish(r)))
 
 
+def pick(app, key, value):
+    row = app.picker_rows[key]
+    row.set_selected(row.values.index(value))
+
+
 def pill_text(app):
     parts = [app.agent_label.get_label()]
     if app.agent_thinking_label.get_visible() and app.agent_thinking_label.get_label():
         parts.append(app.agent_thinking_label.get_label())
     return " ".join(parts)
+
+
+def soon(test):
+    """Give a busy machine up to two seconds; the assertion that follows still decides."""
+    for _ in range(35):
+        if test():
+            return
+        yield
+
+
+def model_search_and_refresh(app):
+    """A long list can be searched, and opening the picker picks up models a CLI update added."""
+    backend, saved = app.backend, dict(app.catalogs)
+    old = {"models": {"opus": "Opus 5.5", **{f"m{n}": f"Model {n}" for n in range(8)}}, "model": "opus"}
+    app.catalogs["agy"] = old
+    app.agent_button.emit("clicked")
+    # Opening puts the focus on the model list; typing starts after that.
+    yield from soon(lambda: app.agent_picker.get_mapped() and app._picker_focus_key() == "model")
+    yield
+    entry, rows = app.picker_rows["search"], app.picker_rows["model"]
+    shown = lambda: [row.value for row in app.picker_rows["model"] if row.get_child_visible()]
+    assert len(shown()) == 9, shown()
+    entry.set_text("model 3")
+    entry.emit("search-changed")
+    assert shown() == ["m3"], shown()
+    entry.emit("activate")
+    assert app.backend.preferred_config["model"] == "m3"
+    entry.set_text("OPUS")
+    # New models arrive while someone is typing: the search and the focus stay.
+    entry.grab_focus()
+    yield from soon(lambda: app._picker_focus_key() == "search")
+    assert app._picker_focus_key() == "search", (app._picker_focus_key(), app.agent_picker.get_focus())
+    new = {"models": {"opus": "Opus 5.6", "claude-opus-5-5": "Opus 5.5", **old["models"]}, "model": "opus"}
+    new["models"]["opus"] = "Opus 5.6"
+    app.store_catalog(new, "claude")
+    assert app.picker_rows["search"] is entry, "another agent's list must not redraw this one"
+    app.store_catalog(new, "agy")
+    yield
+    assert app.picker_rows["search"].get_text() == "OPUS" and shown() == ["opus", "claude-opus-5-5"], shown()
+    yield from soon(lambda: app._picker_focus_key() == "search")
+    assert app._picker_focus_key() == "search", (app._picker_focus_key(), app.agent_picker.get_focus())
+    assert list(load_catalogs(catalog_path())["agy"]["models"])[:2] == ["opus", "claude-opus-5-5"]
+    app.picker_rows["search"].set_text("nothing like this")
+    app.picker_rows["search"].emit("search-changed")
+    assert shown() == []
+    assert app._agent_picker_key(None, Gdk.KEY_Escape, 0, 0) and app.agent_picker, "Escape clears the search first"
+    assert app.picker_rows["search"].get_text() == ""
+    app.close_agent_picker()
+    yield
+    # The refresh runs on its own connection, once per installed build, and never on the chat's.
+    with patch("gnopilot.onboarding.Hermes") as made, \
+            patch.object(backend, "driver", DRIVERS["claude"]), \
+            patch.object(app, "_cli_build", return_value=("claude", 1)) as build:
+        made.return_value.instance_id = "agy"
+        made.return_value.close.return_value = None  # Like the real one, so the idle call runs once.
+        app.open_agent_picker()
+        yield
+        event, finished = made.call_args.args[0], made.return_value.probe.call_args.args[0]
+        assert app._model_spinner.get_visible() and not backend.pending
+        event("catalog", old)
+        finished("done", "")
+        assert app.catalogs["agy"]["models"]["opus"] == "Opus 5.5" and not app._model_spinner.get_visible()
+        yield
+        yield from soon(lambda: made.return_value.close.called)
+        made.return_value.close.assert_called_once()
+        app.refresh_catalog()
+        assert made.call_count == 1, "the same build is not asked again"
+        build.return_value = ("claude", 2)
+        app.refresh_catalog()
+        assert made.call_count == 2, "an updated CLI is asked at once"
+        app.close_agent_picker()
+        assert app._refresher is None
+        yield
+    app.catalogs = saved
+    app.store_catalog(saved["agy"], "agy")
+    app.choose_setting("model", "a")
 
 
 def run():
@@ -93,14 +174,14 @@ def run():
         assert any(s["instance"] == "agy" for s in app.sessions), app.sessions
         # 4.1 Before first chat: Agent default, unsupported env_var and terminal rows appear without creating a session.
         app.show_setup()
-        assert app.app_mode and app.space_crumb.get_visible() and not app.space_button.get_visible()
+        assert app.app_mode and app.app_title.get_subtitle() == "Automatic Topic" and not app.space_button.get_visible()
         assert app.panel_toggle.get_valign() == Gtk.Align.CENTER
         titles = [r.get_title() for r in action_rows(app.agent_dialog)]
-        assert "Agent default" in titles, titles
+        assert "Agent Default" in titles, titles
         assert "Credential fields unavailable" in titles, titles
         assert "Sign in using Terminal" in titles, titles
         terminal = next(r for r in action_rows(app.agent_dialog) if r.get_title() == "Sign in using Terminal")
-        assert "--login" in terminal.get_subtitle() and "Retry connection" in terminal.get_subtitle()
+        assert "--login" in terminal.get_subtitle() and "Retry Connection" in terminal.get_subtitle()
         assert not app.backend.session
         app.agent_dialog.close()
         while app.agent_dialog:
@@ -117,6 +198,7 @@ def run():
         app.focus_changed(app.window)
         assert app.window.get_visible(), "opening agent picker must not dismiss unpinned compact launcher"
         assert app.agent_picker.get_visible() and "load" in app.picker_rows and "model" not in app.picker_rows
+        assert app.agent_picker.has_css_class("background"), "the picker lost the theme's text colour"
         assert app.agent_picker.get_modal() and app.agent_picker.get_transient_for() is app.window
         assert app.picker_rows["agent"].current == "agy"
         assert not app.backend.session and not app.backend.pending
@@ -140,13 +222,15 @@ def run():
         app.picker_rows["model"].emit("row-activated", rows[1])
         assert app.backend.preferred_config["model"] == "b" and pill_text(app) == "Second · High"
         assert Settings.load(app.preferences_path).agent["agy"].model == "b"
-        app.picker_rows["mode"].buttons["plan"].set_active(True)
+        pick(app, "mode", "plan")
         assert app.backend.preferred_config["mode"] == "plan" and "Mode: Plan" in app.agent_button.get_tooltip_text()
-        app.picker_rows["mode"].buttons["default"].set_active(True)
+        pick(app, "mode", "default")
         app.picker_rows["model"].emit("row-activated", rows[0])
         assert pill_text(app) == "First · High"
         app.close_agent_picker()
         yield
+        yield from model_search_and_refresh(app)
+        yield from soon(lambda: app.window.get_focus() is app.editor)
         focus = app.window.get_focus()
         assert focus is app.editor or (focus and focus.is_ancestor(app.editor)), focus
         assert not app.backend.session
@@ -179,12 +263,12 @@ def run():
         app.agent_button.emit("clicked")
         yield
         assert app.picker_rows["thought_level"].current == "high"
-        app.picker_rows["thought_level"].buttons["low"].set_active(True)
+        pick(app, "thought_level", "low")
         while app.backend.pending:
             yield
         assert app.backend.status.thought_level == "low" and pill_text(app) == "First · Low"
         assert Settings.load(app.preferences_path).agent["agy"].thought_level == "low"
-        app.picker_rows["thought_level"].buttons["high"].set_active(True)
+        pick(app, "thought_level", "high")
         while app.backend.pending:
             yield
         assert app.backend.status.thought_level == "high"

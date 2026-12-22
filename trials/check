@@ -16,7 +16,7 @@ run_fixture() (
     if command -v node >/dev/null; then bin="$bin:$(dirname "$(command -v node)")"; fi
     local -a command=(env -i PATH="$bin" LANG=C.UTF-8 HOME="$profile" XDG_RUNTIME_DIR="$profile"
         XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state"
-        GSETTINGS_BACKEND=memory GIO_USE_VFS=local GTK_A11Y=none)
+        GSETTINGS_BACKEND=memory GIO_USE_VFS=local GTK_A11Y=none GNOPILOT_NO_WELCOME=1)
     if [[ "$1" == gui ]]; then
         shift
         command+=(dbus-run-session -- mutter --headless --no-x11 --virtual-monitor 1280x800 --)
@@ -29,11 +29,13 @@ run_fixture() (
     done
 )
 run_fixture tests/test_launcher.py
-run_fixture -m unittest tests.test_backend tests.test_native_agents tests.test_history tests.test_bridge tests.test_installer tests.test_workspace
+run_fixture -m unittest tests.test_backend tests.test_native_agents tests.test_history tests.test_bridge tests.test_installer tests.test_workspace tests.test_activity tests.test_spaces tests.test_projects
 run_fixture tests/test_interactions.py
-run_fixture gui -m unittest tests.test_answers tests.test_desktop
+run_fixture gui -m unittest tests.test_answers tests.test_math tests.test_welcome tests.test_desktop
 run_fixture gui tests/test_launcher.py --gui --seatless
 run_fixture gui tests/test_interactions.py --gui
 run_fixture gui tests/test_setup.py
 run_fixture gui tests/test_workspace_gui.py
+run_fixture gui tests/test_routing_gui.py
+run_fixture gui tests/test_tabs_gui.py
 run_fixture gui trials/isolation.py

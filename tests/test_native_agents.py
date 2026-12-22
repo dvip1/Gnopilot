@@ -209,12 +209,13 @@ class NativeAgents(unittest.TestCase):
                     started = {u["toolCallId"]: u for u in updates if u["sessionUpdate"] == "tool_call"}
                     done = {u["toolCallId"] for u in updates if u["sessionUpdate"] == "tool_call_update"
                             and u["status"] == "completed"}
-                    kinds = {"run": "execute", "change": "edit", "web": None}
+                    kinds = {"run": "execute", "change": "edit", "web": "fetch"}
                     if agent == "claude":
-                        kinds.update(read=None, other=None)
+                        kinds.update(read="read", other=None)
                     self.assertEqual({ident: u.get("kind") for ident, u in started.items()}, kinds)
                     self.assertEqual(done, set(kinds))
                     self.assertEqual(started["change"]["locations"], [{"path": "/x/a.py"}])
+                    self.assertEqual(started["web"]["rawInput"], {"query": "gnome"})
                     usage, _ = bridge.call("session/usage", cwd=directory)
                     self.assertIn("80% remaining" if agent == "codex" else "75% remaining", usage["lines"][0])
                     result, _ = bridge.call("session/list")
@@ -232,6 +233,38 @@ class NativeAgents(unittest.TestCase):
                     self.assertEqual(result["stopReason"], "cancelled")
                 finally:
                     bridge.close()
+
+    def test_messages_do_not_run_into_each_other(self):
+        from gnopilot.claude_agent import ClaudeAgent
+        from gnopilot.codex_agent import CodexAgent
+
+        def said(agent):
+            out = []
+            agent.session, agent.prompt_id, agent.turn = "s", 1, "turn"
+            agent.update = lambda kind, /, **fields: out.append(fields["content"]["text"])
+            return out
+        claude = ClaudeAgent("claude")
+        out = said(claude)
+        for text in ("One.", "Two."):
+            claude.receive({"type": "stream_event", "event": {"type": "message_start"}})
+            for part in (text[:2], text[2:]):
+                claude.receive({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                "delta": {"type": "text_delta", "text": part}}})
+            claude.receive({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+        self.assertEqual("".join(out), "One.\n\nTwo.")
+        codex = CodexAgent("codex")
+        out = said(codex)
+        for item in ("a", "b"):
+            for part in ("Hel", "lo."):
+                codex.receive({"method": "item/agentMessage/delta",
+                               "params": {"threadId": "s", "turnId": "turn", "itemId": item, "delta": part}})
+        self.assertEqual("".join(out), "Hello.\n\nHello.")
+        out.clear()
+        # A reopened chat: a question starts afresh, and the replies after it stay apart.
+        codex.replay_item({"type": "userMessage", "content": [{"type": "text", "text": "Hi"}]})
+        codex.replay_item({"type": "agentMessage", "text": "One."})
+        codex.replay_item({"type": "agentMessage", "text": "Two."})
+        self.assertEqual(out, ["Hi", "One.", "\n\nTwo."])
 
     def test_gy_unsupported_thinking_and_tool_details(self):
         status = Status(antigravity=True)

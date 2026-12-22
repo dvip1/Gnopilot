@@ -136,6 +136,26 @@ def whisper_python():
     return str(next((c for c in candidates if c.is_file()), candidates[0]))
 
 
+VOICE_PACKAGE = "faster-whisper==1.2.1"
+VOICE_CACHE_MODEL = """from faster_whisper import WhisperModel
+try:
+    WhisperModel('base.en', device='cpu', compute_type='int8', local_files_only=True)
+except (OSError, ValueError):
+    WhisperModel('base.en', device='cpu', compute_type='int8')
+"""
+
+
+def voice_install_steps(voice_dir):
+    """(description, argv) for each step of a local dictation install, in order."""
+    python = str(Path(voice_dir) / "bin/python")
+    steps = []
+    if not Path(python).exists():
+        steps.append(("Creating environment", ["uv", "venv", "--python", "3.13", str(voice_dir)]))
+    steps.append(("Installing faster-whisper", ["uv", "pip", "install", "--python", python, VOICE_PACKAGE]))
+    steps.append(("Downloading speech model", [python, "-c", VOICE_CACHE_MODEL]))
+    return steps
+
+
 def transcribe(wav, voice):
     """Speech to text with the engine chosen in Preferences → Voice."""
     if voice.engine == "hosted":

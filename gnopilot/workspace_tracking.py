@@ -1,6 +1,7 @@
-"""Use reported tool workdirs to follow the local project selected by the agent."""
+"""Use reported tool workdirs, and the files tools touch, to follow the project the agent works in."""
 from dataclasses import dataclass
 import json
+import re
 from pathlib import Path
 import shlex
 
@@ -16,12 +17,14 @@ class WorkspaceEvidence:
     explicit: bool = False
 
 
-def workspace_prompt(folder=None):
+def workspace_prompt(folder=None, project_folders=()):
     current = (f"Current project folder: {json.dumps(str(folder), ensure_ascii=False)}. "
                "Use this folder for project tools unless the task moves to a different project.\n"
                if folder else "")
+    places = (f"The user keeps projects in: {json.dumps([str(p) for p in project_folders], ensure_ascii=False)}.\n"
+              if project_folders and not folder else "")
     return (
-        SPACE_HINT_START + current
+        SPACE_HINT_START + current + places
         + "For local project work, locate the project requested by the user and work in its folder. "
         "When choosing or switching project folders, run `pwd -P` in that folder so Gnopilot "
         "can follow it in Files and Diff. For ordinary conversation, skip this."
@@ -99,6 +102,61 @@ def tool_workspace(call, session_cwd, output=""):
         if path := _path(target, base):
             return WorkspaceEvidence(path.parent)
     return None
+
+
+STAY = 6  # Points for the project a chat is already in, so one look elsewhere never moves it.
+MOVE = 3  # Points a chat without a project needs: one edit or working folder, or three files read.
+
+
+def tool_mentions(call, session_cwd, output=""):
+    """Folders a completed tool call worked with, as (path, points)."""
+    evidence = tool_workspace(call, session_cwd, output)
+    found = [(evidence.path, MOVE)] if evidence is not None else []
+    if call.get("status") != "completed":
+        return found
+    raw = native_fields(call.get("rawInput"))
+    base = _path(session_cwd)
+    points = MOVE if call.get("kind") == "edit" else 1
+    targets = [first_string(raw, ("file_path", "TargetFile", "AbsolutePath", "path", "notebook_path"))]
+    targets += [entry.get("path") for entry in call.get("locations") or () if isinstance(entry, dict)]
+    command = first_string(raw, ("command", "CommandLine", "commandLine", "command_line", "cmd")) or ""
+    targets += [word for word in re.findall(r"(?<![\w.:/~-])(?:~|/)[^\s'\"`<>|;&()$*?{}\[\]=,]+", command[:4096])
+                if word.count("/") > 1]
+    files = [path for target in dict.fromkeys(targets) if (path := _path(target, base)) is not None]
+    return found + [(path, points) for path in files[:8]]
+
+
+class ProjectVotes:
+    """Adds up where a chat's tools worked and names a project once it clearly leads."""
+
+    def __init__(self, current=None):
+        self.current = current
+        self.points = {current: STAY} if current is not None else {}
+
+    def add(self, votes):
+        """Count one tool call. Returns the project to move to, or None."""
+        best = {}
+        for project, points in votes:
+            if project is not None:
+                best[project] = max(best.get(project, 0), points)
+        for project, points in best.items():
+            self.points[project] = self.points.get(project, 0) + points
+        if not best:
+            return None
+        ranked = sorted(self.points.items(), key=lambda item: -item[1])
+        leader, points = ranked[0]
+        second = ranked[1][1] if len(ranked) > 1 else 0
+        if leader == self.current or points < MOVE or points == second:
+            return None
+        self.current = leader
+        return leader
+
+
+def locate_file(path, scratch, owner=None):
+    """The checkout around a file or folder a tool used, or its project without Git."""
+    path = Path(path)
+    folder = path if path.is_dir() else path.parent
+    return locate_project(WorkspaceEvidence(folder), scratch) or (owner(folder) if owner else None)
 
 
 def locate_project(evidence, scratch):

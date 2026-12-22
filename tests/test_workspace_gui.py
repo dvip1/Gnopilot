@@ -142,8 +142,7 @@ def run():
             while app.busy or app.workspace._git_loading or app.workspace.root.resolved != repo:
                 yield
             assert app.workspace._git_status.worktree_root == repo
-            assert app.space_crumb_label.get_label() == repo.name
-            assert isinstance(app.space_crumb, Adw.SplitButton)
+            assert app.app_title.get_subtitle() == repo.name
             app.reset()
             app.set_app_mode(False)
 
@@ -266,7 +265,7 @@ def run():
             while child is not None:
                 buttons.append(child)
                 child = child.get_next_sibling()
-            assert [b.get_label() for b in buttons] == ["Browse files", "Open externally"]
+            assert [b.get_label() for b in buttons] == ["Browse Files", "Open Externally"]
             assert all(b.has_css_class("pill") for b in buttons)
             buttons[0].emit("clicked")
             while app.workspace._files_loading:
@@ -436,15 +435,13 @@ def run():
                 yield
             assert focused(app.editor)
 
-            # Space chooser dropdown survives picking a space and reopening: the SplitButton's
-            # persistent popover must never be unparented.
-            pop = app.space_crumb_pop
-            assert app.space_crumb.get_popover() is pop
+            # The topic chooser opens from the chat menu, again and again, and cleans up after itself.
             for _ in range(3):
-                pop.popup()
+                app.activate_action("move-chat", None)
                 for _ in range(4):
                     yield
-                assert pop.get_visible() and pop.get_child() is not None
+                pop = app._space_popover
+                assert pop is not None and pop.get_visible() and pop.get_child() is not None
                 listbox = _first_listbox(pop.get_child())
                 assert listbox is not None
                 rows = []
@@ -456,12 +453,7 @@ def run():
                 listbox.emit("row-activated", pick)
                 for _ in range(4):
                     yield
-                assert app.space_crumb.get_popover() is pop
-                assert pop.get_parent() is not None and app._popover_in_split(pop)
-            pop.popdown()
-            for _ in range(3):
-                yield
-            assert pop.get_child() is None and app._popover_in_split(pop)
+                assert app._space_popover is None and pop.get_parent() is None
 
             app.set_app_mode(False)
         except Exception as exc:

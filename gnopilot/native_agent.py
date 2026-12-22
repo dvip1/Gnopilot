@@ -180,6 +180,7 @@ class NativeAgent:
         self.serial = 0
         self.disconnected = asyncio.Event()
         self.wire = None
+        self.said = False  # The current turn already has reply text.
         self.cancelled = False
         self.lifecycle = asyncio.Lock()
 
@@ -200,8 +201,15 @@ class NativeAgent:
             self.send(method="session/update", params={"sessionId": self.session,
                       "update": {"sessionUpdate": kind, **fields}})
 
-    def text(self, text, kind="agent_message_chunk"):
+    def text(self, text, kind="agent_message_chunk", *, new=False):
+        """Send reply text. A new message starts its own paragraph instead of running into the last one."""
         if isinstance(text, str) and text:
+            if kind == "agent_message_chunk":
+                if new and self.said:
+                    text = "\n\n" + text
+                self.said = True
+            elif kind == "user_message_chunk":
+                self.said = False
             self.update(kind, content=text_content(text))
 
     def tool(self, ident, title="", status="in_progress", *, initial=False, output=None, raw=None,
@@ -307,6 +315,7 @@ class NativeAgent:
             elif method == "session/usage":
                 result = {"lines": await self.usage(params)}
             elif method in ("session/new", "session/load"):
+                self.said = False
                 result = await self.open_session(params, resume=method == "session/load")
             elif method == "session/close":
                 if params.get("sessionId") == self.session:
@@ -315,7 +324,7 @@ class NativeAgent:
             elif method == "session/prompt" and params.get("sessionId") == self.session and self.session:
                 if self.prompt_id is not None:
                     raise AgentError("A turn is already active.")
-                self.prompt_id, self.cancelled = ident, False
+                self.prompt_id, self.cancelled, self.said = ident, False, False
                 await self.prompt(params)
                 return
             elif method == "session/cancel" and params.get("sessionId") == self.session:

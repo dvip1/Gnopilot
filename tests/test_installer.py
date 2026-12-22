@@ -332,3 +332,65 @@ class Releases(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ToggleKey(unittest.TestCase):
+    """The toggle key can take a GNOME built-in key and always gives it back."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.env = dict(HOME=temp.name, XDG_DATA_HOME=str(self.home / 'data'),
+                        XDG_CONFIG_HOME=str(self.home / 'config'), XDG_STATE_HOME=str(self.home / 'state'),
+                        GSETTINGS_BACKEND='memory', LANG='C.UTF-8', PATH='/usr/bin:/bin')
+
+    def run_py(self, code):
+        script = ("import sys; sys.path.insert(0, %r)\n" % str(SOURCE)) + code
+        result = subprocess.run([sys.executable, '-c', script], env=self.env, capture_output=True, text=True,
+                                timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip().splitlines()
+
+    def test_apply_releases_and_restores(self):
+        out = self.run_py('''
+from gi.repository import Gio
+from gnopilot import shortcuts as s
+wm = Gio.Settings.new("org.gnome.desktop.wm.keybindings")
+if "<Alt>space" not in wm.get_strv("activate-window-menu"):
+    print("skip"); raise SystemExit
+print(s.apply_toggle("<Alt>space", "/bin/true"))
+print(list(wm.get_strv("activate-window-menu")), s.released_path().exists())
+s.apply_toggle("<Alt>space", "/bin/true")  # Again: the record must survive.
+print(s.released_path().exists())
+s.apply_toggle("<Ctrl><Alt>g", "/bin/true")
+print(list(wm.get_strv("activate-window-menu")), s.released_path().exists())
+toggle = Gio.Settings.new_with_path(s.SCHEMA + ".custom-keybinding", s.TOGGLE)
+print(toggle.get_string("binding"), toggle.get_string("command"))
+''')
+        if out == ['skip']:
+            self.skipTest('GNOME keybinding schema unavailable')
+        self.assertEqual(out, ["['Window Menu']", '[] True', 'True', "['<Alt>space'] False",
+                               '<Ctrl><Alt>g /bin/true'])
+
+    def test_rejects_key_of_another_custom_shortcut(self):
+        out = self.run_py('''
+from gi.repository import Gio
+from gnopilot import shortcuts as s
+other = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/"
+Gio.Settings.new(s.SCHEMA).set_strv(s.KEY, [other])
+Gio.Settings.new_with_path(s.SCHEMA + ".custom-keybinding", other).set_string("binding", "<Super>g")
+Gio.Settings.new_with_path(s.SCHEMA + ".custom-keybinding", other).set_string("name", "Notes")
+try:
+    s.apply_toggle("<Super>g", "/bin/true")
+except ValueError as error:
+    print(error)
+''')
+        self.assertEqual(out, ['Already used by “Notes”'])
+
+    def test_normalize_accel(self):
+        out = self.run_py('''
+from gnopilot.shortcuts import normalize_accel as n
+print(n("Alt+Space"), n("ctrl+alt+g"), n("<Super>space"), n("copilot"))
+''')
+        self.assertEqual(out, ['<Alt>space <Ctrl><Alt>g <Super>space copilot'])

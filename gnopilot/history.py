@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from contextlib import closing
 
-from .spaces import normalize_space
+from .spaces import chat_title, normalize_space
 
 
 def local_time(stamp):
@@ -70,7 +70,7 @@ class History:
 
     def recent(self):
         with closing(self._open()) as db:
-            return [dict(r) for r in db.execute(
+            return [{**r, "title": chat_title(r["title"])} for r in db.execute(
                 """SELECT c.instance, c.sessionId, c.title, c.cwd, c.updatedAt, s.space, w.workspace
                    FROM chats c
                    LEFT JOIN chat_spaces s
@@ -117,7 +117,7 @@ class History:
                     continue
                 title, cwd = row.get("title"), row.get("cwd")
                 stamp = local_time(row.get("updatedAt"))
-                yield (instance, sid, title[:512] if isinstance(title, str) and title else None,
+                yield (instance, sid, chat_title(title),
                        cwd if isinstance(cwd, str) and Path(cwd).is_absolute() else None,
                        stamp.astimezone(dt.timezone.utc).isoformat() if stamp else "")
         with closing(self._open()) as db, db:

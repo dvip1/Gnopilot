@@ -1,4 +1,4 @@
-"""WebKit is optional. Import only in the probe or when a reader clicks Run."""
+"""WebKit is optional. Import only in the probe, when a reader clicks Run, or to draw a formula."""
 from functools import lru_cache
 import json
 import os
@@ -201,7 +201,7 @@ def theme(view, dark, *, scrollable=False, palette=None, accent=None, motion=Tru
         pass
 
 
-def make_view():
+def make_view(policy=POLICY):
     if os.environ.get('WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS'):
         raise RuntimeError('WebKit sandbox disabled')
     settings = WebKit.Settings()
@@ -221,14 +221,14 @@ def make_view():
     pressure.set_poll_interval(1.0)
     context = WebKit.WebContext(memory_pressure_settings=pressure)
     view = WebKit.WebView(web_context=context, settings=settings, network_session=network,
-                          default_content_security_policy=POLICY, is_muted=True)
+                          default_content_security_policy=policy, is_muted=True)
     view.connect('permission-request', lambda _, request: request.deny() or True)
     view.connect('run-file-chooser', lambda _, request: request.cancel() or True)
     view.connect('context-menu', lambda *_: True)
     view.connect('script-dialog', lambda *_: True)
     view.connect('show-notification', lambda *_: True)
 
-    def policy(_, decision, kind):
+    def navigate(_, decision, kind):
         if kind == WebKit.PolicyDecisionType.NAVIGATION_ACTION:
             uri = decision.get_navigation_action().get_request().get_uri()
             if uri in ('about:blank', 'about:srcdoc'):
@@ -239,7 +239,7 @@ def make_view():
         decision.ignore()
         return True
 
-    view.connect('decide-policy', policy)
+    view.connect('decide-policy', navigate)
     return view
 
 

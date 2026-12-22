@@ -156,10 +156,14 @@ class Shortcuts(unittest.TestCase):
                 self.initial_request = None
                 self.calls = []
                 self.window = None
+                self.welcome = None
                 Launcher.install_launch_options(self)
 
             def launch_request(self, request):
                 self.calls.append(request)
+
+            def needs_welcome(self):
+                return False
 
             def build(self):
                 self.window = True
@@ -167,7 +171,7 @@ class Shortcuts(unittest.TestCase):
             def present_launcher(self):
                 self.calls.append("toggle")
 
-        for request in ("selection", "screen", "show", "background", "toggle"):
+        for request in ("selection", "screen", "show", "background", "welcome", "toggle"):
             app = Local()
             args = [] if request == "toggle" else ["--" + request]
             self.assertEqual(app.run(["launcher.py", *args]), 0)
@@ -225,6 +229,8 @@ class Shortcuts(unittest.TestCase):
 
     def test_reduced_motion(self):
         app = Mock()
+        app.each_chat = lambda: [app]
+        app.sync_motion = lambda enabled: Launcher.sync_motion(app, enabled)
         app.settings.appearance.animate = True
         app.window.get_settings.return_value.get_property.return_value = False
         Launcher.update_motion(app)
@@ -814,14 +820,21 @@ def gui():
             for i in range(3):
                 app.event("tool", dict(toolCallId=str(i + 10), status="completed", title="Read"))
             run, card = app.tools["10"]
-            assert len(run.groups[0][1]) == 3
+            assert len(run.cards) >= 3 and run.live[0] == "approval" and not app.progress.get_visible()
             app.event("tool", dict(toolCallId="10", status="failed"))
-            assert card.get_parent() is run and len(run.groups[0][1]) == 2
+            assert card.outcome() == "failed" and not app.failed
+            app.event("tool", dict(toolCallId="13", status="in_progress", title="Slow"))
             assert app.window.pip_state == "attention"
             app.decide(None, next(iter(app.approvals)), False)
             assert app.window.pip_state == "working"
             while app.busy:
                 yield
+            # A failed action does not fail the reply, and nothing keeps spinning after it.
+            assert app.window.pip_state != "oops" and app.tools["13"][1].outcome() == "unknown"
+            assert run.live is None and "1 failed" in run.failures.get_label()
+            app.failed = True
+            app.slump(True)
+            app.update_pip()
             assert app.window.pip_state == "oops"
             app.recording = True
             app.update_pip()
@@ -837,7 +850,7 @@ def gui():
             app.fill("Unsent follow-up")
             app.reuse_prompt(True)
             assert not app.busy and app.input() == "Unsent follow-up"
-            app.thread.append(app.answer_view("Long reply\n" * 90))
+            app.thread.append(app.answer_view("Long reply\n\n" * 90))
             app.expand.emit("clicked")
             while app.adj.get_upper() <= app.adj.get_page_size() or app.adj.get_value() < 24:
                 yield
@@ -875,6 +888,16 @@ def gui():
             assert app.quick_key(Gdk.KEY_F11, plain)
             while not app.window.is_fullscreen():
                 yield
+            # A chat its agent has no name for goes by its first prompt, in the header and the sidebar.
+            app.restore({"instance": app.backend.instance_id, "sessionId": "unnamed", "title": None, "cwd": None})
+            assert app.app_title.get_title() == "Untitled Chat"
+            while app.busy:
+                yield
+            assert app.app_title.get_title() == "First question", app.app_title.get_title()
+            assert next(s for s in app.sessions if s["sessionId"] == "unnamed")["title"] == "First question"
+            assert all(s["title"] for s in app.sessions), app.sessions
+            app.new_chat()
+            yield
             app.fill("Draft for old chat")
             app.attach("Note", {"type": "text", "text": "Selection: Example"})
             while not any(row.session["sessionId"] == "old" for row in app.chat_list):
@@ -890,11 +913,11 @@ def gui():
             assert action_bars[1].get_first_child().get_tooltip_text() == "Copy Answer"
             for bar in action_bars:
                 copy = bar.get_first_child()
-                assert copy.get_label() == "Copy" and isinstance(copy.get_child(), Gtk.Label)
+                assert copy.get_icon_name() == "edit-copy-symbolic"
             assert app.app_mode and app.window.get_content() is app.app_layout
             assert app.input() == "Draft for old chat" and len(app.items) == 1
             assert app.window.is_fullscreen()
-            app.fullscreen_button.emit("clicked")
+            app.activate_action("fullscreen", None)
             while app.window.is_fullscreen():
                 yield
             assert app.window.is_maximized()

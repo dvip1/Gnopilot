@@ -61,6 +61,15 @@ class General(Section):
     dismiss: bool = True
     agent: str = "hermes"
     local_only: bool = False
+    welcomed: bool = False
+    project_folders: list[str] = Field(default_factory=list)
+
+    @field_validator("project_folders")
+    @classmethod
+    def absolute_folders(cls, value):
+        """Missing folders stay: their drive may not be connected."""
+        paths = (os.path.expanduser(path.strip()) for path in value)
+        return list(dict.fromkeys(os.path.normpath(path) for path in paths if os.path.isabs(path)))
 
 
 class Appearance(Section):

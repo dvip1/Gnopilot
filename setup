@@ -20,7 +20,8 @@ if '--doctor' in sys.argv[1:]:
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, Gtk, Gdk
-from gnopilot.shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, LEGACY_BASE, LEGACY_TOGGLE, capture_path, is_copilot, capture_label
+import json
+from gnopilot.shortcuts import CAPTURES, SCHEMA as schema, KEY as key, TOGGLE as path, LEGACY_BASE, LEGACY_TOGGLE, capture_path, is_copilot, capture_label, KEY_CHOICES, binding_label, normalize_accel, system_conflicts, copilot_binding, shell_quote_arg
 
 parser = argparse.ArgumentParser()
 maintenance = parser.add_mutually_exclusive_group()
@@ -29,7 +30,8 @@ maintenance.add_argument("--recover", action="store_true", help="Undo interrupte
 maintenance.add_argument("--rollback", action="store_true", help="Restore the previous installation")
 maintenance.add_argument("--doctor", action="store_true", help="Offline checks before GTK. Use --doctor [--export NEW_FILE]")
 parser.add_argument("--autostart", action="store_true")
-parser.add_argument("--key", help="GTK accelerator, e.g. '<Super>space'")
+parser.add_argument("--key", help="Toggle key: 'copilot', 'Alt+Space' or a GTK accelerator such as '<Super>space'. "
+                    "Without it, setup asks in a terminal")
 parser.add_argument("--no-key", action="store_true")
 parser.add_argument("--extension", action="store_true", help="Install the optional GNOME 51 integration")
 parser.add_argument("--interactive", action="store_true", help="Install the optional generative-ui skill")
@@ -45,14 +47,6 @@ desktop = dest.parent / "applications/io.github.Gnopilot.desktop"
 legacy_desktop = dest.parent / "applications/io.github.HermesLauncher.desktop"
 startup = config_dir / "autostart/io.github.Gnopilot.desktop"
 legacy_startup = config_dir / "autostart/io.github.HermesLauncher.desktop"
-def shell_quote_arg(value):
-    text = str(value)
-    if any(ord(c) < 32 or ord(c) == 127 for c in text):
-        raise ValueError(f"Unsupported control character in path: {text!r}")
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
-    return '"' + escaped + '"'
-
-
 def desktop_exec_escape(cmd):
     return cmd.replace("%", "%%")
 
@@ -104,6 +98,75 @@ uuid = "gnopilot@local"
 extension = dest.parent / "gnome-shell/extensions" / uuid
 extension_files = ["extension.js", "metadata.json", "pip-symbolic.svg"]
 transaction = Transaction(dest, settings, shortcut if settings is not None else None, key, Gio.Settings.sync)
+# GNOME keybindings this installer released so the toggle could use their key.
+released_record = dest / "released-keybindings.json"
+
+
+def released():
+    try:
+        return [tuple(item) for item in json.loads(released_record.read_text())]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def restore_released(keep, into=None):
+    """Give back released GNOME keybindings that are no longer needed."""
+    for item in released():
+        if item in keep:
+            continue
+        schema_id, name, accel = item
+        try:
+            current = list(Gio.Settings.new(schema_id).get_strv(name))
+        except Exception:
+            continue
+        if accel in current:
+            continue
+        if into is not None:
+            into.add('gsetting', schema_id + " " + name, current + [accel])
+        else:
+            Gio.Settings.new(schema_id).set_strv(name, current + [accel])
+            Gio.Settings.sync()
+
+
+def ask_key(current):
+    """Let the person pick the toggle key. Returns an accelerator, or "" for no shortcut."""
+    choices = [(label, accel or copilot_binding()) for label, accel in KEY_CHOICES]
+    default = current or choices[0][1]
+    print("Which key should show and hide Gnopilot?")
+    default_index = None
+    for index, (label, accel) in enumerate(choices, 1):
+        is_default = Gtk.accelerator_parse(accel) == Gtk.accelerator_parse(default)
+        if is_default:
+            default_index = index
+        print(f"  {index}) {label}" + (" (current)" if current and is_default else ""))
+    custom, none = len(choices) + 1, len(choices) + 2
+    print(f"  {custom}) Another key (type it, e.g. Ctrl+Alt+G)")
+    print(f"  {none}) No global shortcut")
+    if default_index is None:
+        print(f"  Enter) Keep {binding_label(default)}")
+    while True:
+        try:
+            answer = input(f"Choose [{default_index or 'Enter'}]: ").strip()
+        except EOFError:
+            return default
+        if not answer:
+            return default
+        if answer.isdigit() and 1 <= int(answer) <= len(choices):
+            return choices[int(answer) - 1][1]
+        if answer == str(none):
+            return ""
+        if answer == str(custom):
+            try:
+                answer = input("Key combination: ").strip()
+            except EOFError:
+                return default
+        accel = normalize_accel(answer)
+        parsed = Gtk.accelerator_parse(accel)
+        if parsed[0] and parsed[1]:
+            return accel
+        print("Not a key combination. Try e.g. Alt+Space or <Super>g.")
+
+
 try:
     if args.recover or args.rollback or (dest / '.setup-pending').exists():
         with locked(dest):
@@ -131,6 +194,8 @@ try:
                     for field in ("name", "command", "binding"):
                         item.reset(field)
                 Gio.Settings.sync()
+            restore_released(set())
+            released_record.unlink(missing_ok=True)
             for file in [desktop, startup, dest.parent / app_icon, *(dest / f for f in files)]:
                 file.unlink(missing_ok=True)
             legacy_launcher = legacy_dest / "launcher.py"
@@ -172,6 +237,19 @@ try:
 except (OSError, ValueError, RuntimeError) as exc:
     parser.error(str(exc))
 
+if args.key and args.key.strip().lower() == "copilot":
+    args.key = copilot_binding()
+elif args.key:
+    args.key = normalize_accel(args.key)
+if settings is not None and not args.key and not args.no_key and sys.stdin.isatty() and sys.stdout.isatty():
+    current_binding = entry.get_string("binding") if path in paths else ""
+    if not current_binding and LEGACY_TOGGLE in paths:
+        current_binding = legacy_entry.get_string("binding")
+    chosen = ask_key(current_binding)
+    if chosen:
+        args.key = chosen
+    else:
+        args.no_key = True
 if not args.no_key and settings is None:
     parser.error("GNOME custom shortcuts schema is unavailable on this desktop. Re-run with --no-key.")
 
@@ -219,19 +297,31 @@ if not args.no_key:
     if path in paths and entry.get_string("command") not in ("", command):
         parser.error("Launcher shortcut has been repurposed. Use --no-key to preserve it.")
     if not binding:
-        display = Gdk.Display.get_default()
-        symbol = "F23"
-        if display:
-            success, keys, vals = display.map_keycode(201)
-            if success and vals and Gdk.keyval_name(vals[0]) == "XF86TouchpadOff":
-                symbol = "XF86TouchpadOff"
-        binding = "<Shift><Super>" + symbol
+        binding = copilot_binding()
     parsed = Gtk.accelerator_parse(binding)
     if not parsed[0] or not parsed[1]:
         parser.error("Invalid key combination")
     for location in paths:
         if location not in (path, *legacy_shortcut_paths) and Gtk.accelerator_parse(shortcut(location).get_string("binding")) == parsed:
             parser.error("Shortcut already in use. Select another with --key.")
+    conflicts = system_conflicts(binding)
+    for schema_id, name, accel in conflicts:
+        print(f"Releasing GNOME shortcut {accel} from {name} so it opens Gnopilot "
+              "(./setup --uninstall gives it back)")
+        target_key = schema_id + " " + name
+        transaction.add('gsetting', target_key,
+                        [a for a in Gio.Settings.new(schema_id).get_strv(name) if a != accel])
+    # Keys released by an earlier run still belong to this choice.
+    conflicts += [item for item in released()
+                  if item not in conflicts and Gtk.accelerator_parse(item[2]) == parsed]
+if settings is not None:
+    # Return keys released for an earlier choice; remember the ones released now.
+    conflicts = [] if args.no_key else conflicts
+    restore_released(set(conflicts), transaction)
+    if conflicts:
+        transaction.add('file', released_record, encoded(json.dumps(sorted(conflicts)).encode(), 0o600))
+    elif released_record.exists():
+        transaction.add('file', released_record, None)
 
 assets = {name: (source / name).read_bytes() for name in files}
 external[dest.parent / app_icon] = (source / app_icon).read_bytes()
@@ -383,15 +473,7 @@ if args.voice:
         result = subprocess.run(command)
         if result.returncode:
             raise SystemExit("The launcher is installed. Voice setup failed. Check network access and retry ./setup --voice.")
-    voice = dest / "voice"
-    python = str(voice / "bin/python")
-    if not Path(python).exists():
-        voice_install(["uv", "venv", "--python", "3.13", str(voice)])
-    voice_install(["uv", "pip", "install", "--python", python, "faster-whisper==1.2.1"])
-    voice_install([python, "-c", """from faster_whisper import WhisperModel
-try:
-    WhisperModel('base.en', device='cpu', compute_type='int8', local_files_only=True)
-except (OSError, ValueError):
-    WhisperModel('base.en', device='cpu', compute_type='int8')
-"""])
+    from gnopilot.actions import voice_install_steps
+    for _, step in voice_install_steps(dest / "voice"):
+        voice_install(step)
     print("Local dictation ready")

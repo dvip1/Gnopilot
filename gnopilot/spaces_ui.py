@@ -1,9 +1,13 @@
 """GTK4 / libadwaita UI for hierarchical topic Spaces: popover picker, right panel, and filing pills."""
 from pathlib import Path
+import sqlite3
+import time
 
 from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
-from .palette import clear
+from .desktop import background
+from .history import identity
+from .projects import ProjectMap, key_project, project_key, scan
 from .spaces import (
     context_layers,
     effective_cwd,
@@ -20,35 +24,131 @@ from .spaces import (
     split_space,
     write_readme,
 )
+from .tabs import in_front
 
 VERTICAL = Gtk.Orientation.VERTICAL
 CENTER = Gtk.Align.CENTER
+RESCAN = 300  # Seconds before new project folders are looked for again.
 
 
-def _heading(title, aside=None):
-    box = Gtk.Box(spacing=8, css_classes=["side-heading"])
-    box.append(Gtk.Label(label=title, xalign=0, hexpand=True, css_classes=["heading", "dim-label"]))
-    if aside:
-        box.append(Gtk.Label(label=aside, xalign=1, css_classes=["caption", "dim-label"]))
-    return box
-
-
-def _tag(text):
-    return Gtk.Label(label=text, valign=CENTER, css_classes=["space-tag", "caption-heading", "dim-label"])
+def _heading(title):
+    return Gtk.Label(label=title, xalign=0, css_classes=["heading", "side-heading"])
 
 
 class SpacesUI:
     """Mixin on Launcher providing Space selection, popover picker, panel cards, and filing pills."""
 
     def init_spaces_ui(self):
-        self.active_space = None
-        self._space_snapshot = None
-        self._space_context_sent = False
         self._space_popover = None
         self._space_cache = None
+        self._projects = None
+        self._projects_sessions = None
+        self._projects_scanned = None
+        self._projects_scanning = False
 
     def scratch_dir(self):
         return Path(self.backend._scratch)
+
+    # Projects: folders on this computer, found without the user linking them
+
+    def project_folders(self):
+        return tuple(self.settings.general.project_folders)
+
+    def project_map(self):
+        """The known projects. A scan of the user's project folders runs in the background when it is due."""
+        if self._projects is None:
+            self._projects = ProjectMap(self.project_folders(), scratch=self.scratch_dir())
+            self._projects_sessions = None
+        if self._projects_sessions is not self.sessions:
+            self._projects_sessions = self.sessions
+            self._add_chat_projects(self._projects)
+        due = self._projects_scanned is None or time.monotonic() - self._projects_scanned > RESCAN
+        if due and not self._projects_scanning and (folders := self.project_folders()):
+            self._projects_scanning = True
+
+            def scanned(projects):
+                self._projects_scanning = False
+                if folders != self.project_folders():
+                    self.project_map()  # Changed meanwhile: look again.
+                    return
+                self._projects_scanned = time.monotonic()
+                if self._projects is not None and set(projects) <= set(self._projects.projects):
+                    return
+                self._projects = ProjectMap(folders, projects, self.scratch_dir())
+                self._add_chat_projects(self._projects)
+                self.update_space_ui()
+                self.draw_chats()
+
+            background(lambda: scan(folders), scanned, lambda _message: scanned(()))
+        return self._projects
+
+    def _add_chat_projects(self, projects):
+        """Projects of earlier chats count too, wherever they are."""
+        paths = {s.get(k) for s in self.sessions or () for k in ("cwd", "workspace")}
+        projects.add(filter(None, map(projects.owner, sorted(filter(None, paths)))))
+
+    def projects_changed(self):
+        """The user chose other project folders."""
+        self._projects = self._projects_scanned = None
+        if self.window is None:
+            return  # The first-run welcome is open; the map is made when it is needed.
+        self.project_map()
+        self.update_space_ui()
+        self.draw_chats()
+
+    def chat_project(self, session):
+        """The project folder a chat without a topic belongs to, or None for General."""
+        projects = self.project_map()
+        workspace = session.get("workspace")
+        if workspace == "":
+            return None  # Moved to General by the user.
+        return (projects.owner(workspace) or (Path(workspace) if workspace else None)
+                or projects.owner(session.get("cwd")) or projects.match(session.get("title")))
+
+    def active_row(self):
+        active = (self.backend.instance_id, self.backend.session)
+        return next((s for s in self.sessions or () if identity(s) == active), None) if active[1] else None
+
+    def current_project(self):
+        """The open chat's project folder when it has no topic."""
+        if self.active_space:
+            return None
+        row = self.active_row()
+        if row is not None and row.get("workspace") == "":
+            return None
+        projects = self.project_map()
+        if self._agent_workspace is not None:
+            return projects.owner(self._agent_workspace) or self._agent_workspace
+        return self.chat_project(row) if row is not None else projects.owner(self.backend.cwd)
+
+    def route_new_chat(self, text):
+        """Start a chat in the project its first message names, unless the user chose a place."""
+        if self.backend.session or self.active_space or self.backend.selected_cwd:
+            return
+        project = self.project_map().match(text)
+        if project is not None and project.is_dir():
+            self._start_in(project)
+
+    def _start_in(self, project):
+        self.backend.set_cwd(str(project) if project else None)
+        self.sync_workspace(cwd=self.backend.cwd, is_replay=False, explicit_cwd=True)
+
+    def move_to(self, project):
+        """List the open chat under a project, or under General with None. A new chat starts there."""
+        self.active_space = None
+        if not self.backend.session:
+            self._start_in(project)
+            return
+        try:
+            self.index.set_space(self.backend.instance_id, self.backend.session, None)
+            self.index.set_workspace(self.backend.instance_id, self.backend.session, project or "")
+            self.sessions = self.index.recent()
+        except (OSError, sqlite3.Error):
+            self.notice("Could not move this chat. Try again.")
+            return
+        self._agent_workspace = project
+        self._project_votes = None
+        self.sync_workspace()
 
     def invalidate_space_cache(self):
         self._space_cache = None
@@ -92,14 +192,17 @@ class SpacesUI:
         spaces_list, _, resolved_root, linked_repos, cwd_cache = (
             _cache if _cache is not None else self._spaces_cache()
         )
-        if cwd in cwd_cache:
-            return cwd_cache[cwd]
-        inferred = infer_space_from_cwd(
-            self.scratch_dir(), cwd,
-            spaces=spaces_list, resolved_root=resolved_root, linked_repos=linked_repos,
-        )
-        cwd_cache[cwd] = inferred
-        return inferred
+        workspace = session.get("workspace")
+        if workspace == "":
+            return None
+        key = (workspace, cwd)
+        if key not in cwd_cache:
+            # A linked worktree belongs to the topic of its main repository.
+            places = [p for path in key if path for p in (path, linked_repos and self.project_map().owner(path)) if p]
+            cwd_cache[key] = next(filter(None, (infer_space_from_cwd(
+                self.scratch_dir(), str(place), spaces=spaces_list, resolved_root=resolved_root,
+                linked_repos=linked_repos) for place in places)), None)
+        return cwd_cache[key]
 
     def current_space_info(self):
         if not self.active_space:
@@ -113,6 +216,11 @@ class SpacesUI:
                 return catalog[key]
         return get_space(self.scratch_dir(), key)
 
+    @staticmethod
+    def topic_name(info):
+        """A topic's name as people read it, the same in the header, sidebar, menus and panel."""
+        return f"{humanize(info.topic)} / {info.title}" if info.subtopic else info.title
+
     def space_icon_name(self, info):
         if info is None:
             return "user-home-symbolic"
@@ -124,13 +232,13 @@ class SpacesUI:
         """Composer Space chip (shown for new chats before a session starts)."""
         content = Gtk.Box(spacing=6)
         self.space_button_icon = Gtk.Image(icon_name="folder-symbolic", pixel_size=14)
-        self.space_button_label = Gtk.Label(label="Auto", ellipsize=Pango.EllipsizeMode.END, max_width_chars=22)
+        self.space_button_label = Gtk.Label(label="Automatic Topic", ellipsize=Pango.EllipsizeMode.END, max_width_chars=22)
         arrow = Gtk.Image(icon_name="pan-down-symbolic", pixel_size=14)
         content.append(self.space_button_icon)
         content.append(self.space_button_label)
         content.append(arrow)
         btn = Gtk.Button(child=content, valign=CENTER, focus_on_click=False,
-                         css_classes=["flat", "space-pill"], tooltip_text="Choose Topic Space for This Chat")
+                         css_classes=["flat", "space-pill"], tooltip_text="Choose a Topic for This Chat")
         btn.connect("clicked", lambda b: self.open_space_popover(b))
         self.space_button = btn
         return btn
@@ -139,34 +247,16 @@ class SpacesUI:
         info = self.current_space_info()
         in_session = bool(self.backend.session)
 
-        # Header breadcrumb (Adw.SplitButton) in expanded app mode
-        crumb = getattr(self, "space_crumb", None)
-        if crumb is not None:
-            project = getattr(self, "_agent_workspace", None)
-            if info:
-                if info.is_project:
-                    text = f"{info.key} → {shorten_home(info.linked_repo)}"
-                else:
-                    text = info.breadcrumb
-                icon = "emblem-symbolic-link-symbolic" if info.is_project else "folder-symbolic"
-            elif project is not None:
-                text = project.name
-                icon = "folder-symbolic"
-            elif in_session:
-                text = "General"
-                icon = "user-home-symbolic"
-            else:
-                text = "Auto (Scratch)"
-                icon = "folder-symbolic"
-            self.space_crumb_icon.set_from_icon_name(icon)
-            self.space_crumb_label.set_label(text)
-            crumb.set_tooltip_text(
-                f"Working Folder: {shorten_home(project)}" if project is not None
-                else f"Space: {text} — Click to Inspect Context, Arrow to Change"
-            )
-            crumb.update_property([Gtk.AccessibleProperty.LABEL], [f"Space: {text}"])
+        # The app window's subtitle says where the chat belongs.
+        title = getattr(self, "app_title", None)
+        self.queue_tabs()
+        if title is not None and in_front(self):
+            project = self.current_project()
+            title.set_subtitle(self.topic_name(info) if info else self.project_map().label(project)
+                               if project is not None else "General" if in_session or self._no_project else "Automatic Topic")
+            title.set_tooltip_text(f"Working Folder: {shorten_home(self._agent_workspace or self.backend.cwd)}")
 
-        # The expanded header already provides a space selector. Keep the composer chip
+        # The expanded header already names the topic. Keep the composer chip
         # for compact new chats assigned to a topic.
         btn = getattr(self, "space_button", None)
         if btn is not None:
@@ -176,20 +266,36 @@ class SpacesUI:
                 self.space_button_icon.set_from_icon_name(
                     "emblem-symbolic-link-symbolic" if info.is_project else "folder-symbolic"
                 )
-                self.space_button_label.set_label(info.breadcrumb)
+                self.space_button_label.set_label(self.topic_name(info))
                 btn.add_css_class("set")
             else:
                 self.space_button_icon.set_from_icon_name("folder-symbolic")
-                self.space_button_label.set_label("Auto (Scratch)")
+                self.space_button_label.set_label("Automatic Topic")
                 btn.remove_css_class("set")
         if getattr(self, "empty_chat", None) is not None and self.root.has_css_class("starting"):
             self.sync_empty_chat(True)
 
     def apply_space(self, space_key, *, announce=True, allow_undo=True):
-        """Set or move the active chat's space, updating cwd, SQLite history, sidebar, and panel."""
-        normalized = normalize_space(space_key)
-        previous = self.active_space
-        if normalized == previous and self.backend.session:
+        """Set or move the active chat's space, updating cwd, SQLite history, sidebar, and panel.
+
+        A project key from projects.py lists it under that folder, and None under General."""
+        project = key_project(space_key)
+        before = self.current_project()
+        previous = self.active_space or (project_key(before) if before else None)
+        normalized = None if project else normalize_space(space_key)
+        if (space_key if project else normalized) == previous and self.backend.session:
+            return
+        if project or not normalized and self.backend.session:
+            self.move_to(project)
+            if self.backend.session and announce:
+                self.append_filed_pill(
+                    f"Chat moved to <b>{GLib.markup_escape_text(self.project_map().label(project) if project else 'General')}</b>",
+                    icon_name="folder-symbolic" if project else "user-home-symbolic", on_view=True,
+                    on_undo=(lambda: self.apply_space(previous, announce=False)) if allow_undo else None)
+            self._space_context_sent = False
+            self.update_space_ui()
+            self.draw_chats()
+            self.draw_context()
             return
         scratch = self.scratch_dir()
         if normalized:
@@ -211,10 +317,10 @@ class SpacesUI:
                 pass
             if announce and normalized != previous:
                 info = get_space(scratch, normalized) if normalized else None
-                dest = info.breadcrumb if info else "General"
+                dest = self.topic_name(info) if info else "General"
                 if info:
                     layers = context_layers(scratch, info.key)
-                    extra = f" · {len(layers)} context layer{'s' if len(layers) != 1 else ''} next turn"
+                    extra = f", {len(layers)} note{'s' if len(layers) != 1 else ''} read next time"
                 else:
                     extra = ""
                 icon = "user-home-symbolic" if not info else (
@@ -222,7 +328,7 @@ class SpacesUI:
                 )
                 undo_cb = (lambda prev=previous: self.apply_space(prev, announce=False)) if allow_undo else None
                 self.append_filed_pill(
-                    f"Moved to <b>{GLib.markup_escape_text(dest)}</b>{GLib.markup_escape_text(extra)}",
+                    f"Chat moved to <b>{GLib.markup_escape_text(dest)}</b>{GLib.markup_escape_text(extra)}",
                     icon_name=icon,
                     on_view=True,
                     on_undo=undo_cb,
@@ -235,7 +341,9 @@ class SpacesUI:
 
     def new_chat_in_space(self, space_key):
         """Start a fresh chat pre-assigned to the chosen topic/subtopic."""
-        if not self.start_new_chat():
+        if self.app_mode and self.busy:
+            self.new_tab()  # Leave the working chat alone.
+        elif not self.start_new_chat():
             return
         if getattr(self, "app_mode", False):
             self.chat_list.unselect_all()
@@ -289,7 +397,7 @@ class SpacesUI:
                 on_undo()
                 if pill.get_parent() is self.thread:
                     self.thread.remove(pill)
-                self.notice("Reverted space change.")
+                self.notice("Change undone")
 
             undo_btn.connect("clicked", do_undo)
             pill.append(undo_btn)
@@ -301,32 +409,13 @@ class SpacesUI:
         pop, self._space_popover = self._space_popover, None
         if pop is not None:
             pop.popdown()
-            if not getattr(pop, "_space_split", False) and not self._popover_in_split(pop):
+            if pop.get_parent() is not None:
                 pop.unparent()
-
-    @staticmethod
-    def _popover_in_split(pop):
-        """A SplitButton's popover is parented to its internal MenuButton, not the SplitButton."""
-        parent = pop.get_parent()
-        while parent is not None:
-            if isinstance(parent, Adw.SplitButton):
-                return True
-            parent = parent.get_parent()
-        return False
 
     def open_space_popover(self, anchor):
         self.close_space_popover()
-        split = isinstance(anchor, Adw.SplitButton)
-        if split and anchor.get_popover() is not None:
-            pop = anchor.get_popover()
-            pop.set_child(None)
-        else:
-            pop = Gtk.Popover(has_arrow=True, autohide=True, css_classes=["agent-popover", "space-popover"])
-            if split:
-                anchor.set_popover(pop)
-            else:
-                pop.set_parent(anchor)
-        pop._space_split = split
+        pop = Gtk.Popover(has_arrow=True, autohide=True, css_classes=["background", "agent-popover", "space-popover"])
+        pop.set_parent(anchor)
         pop.set_size_request(300, -1)
 
         stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
@@ -338,13 +427,16 @@ class SpacesUI:
 
         # --- View 1: Pick ---
         pick_box = Gtk.Box(orientation=VERTICAL, spacing=4)
-        search = Gtk.SearchEntry(placeholder_text="Filter spaces…")
+        search = Gtk.SearchEntry(placeholder_text="Search Topics")
         pick_box.append(search)
 
         list_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         scroll_win = Gtk.ScrolledWindow(child=list_box, hscrollbar_policy=Gtk.PolicyType.NEVER,
                                         propagate_natural_height=True, max_content_height=300)
         pick_box.append(scroll_win)
+
+        here = self.current_project()
+        projects = self.project_map()
 
         def add_pick_row(icon, title, subtitle, value, *, subtopic=False, branch=""):
             row = Gtk.ListBoxRow()
@@ -362,7 +454,7 @@ class SpacesUI:
                 txt.append(Gtk.Label(label=subtitle, xalign=0, ellipsize=Pango.EllipsizeMode.END,
                                      css_classes=["caption", "dim-label"]))
             box.append(txt)
-            selected = (self.active_space == value)
+            selected = value == (self.active_space or (project_key(here) if here else None))
             if selected:
                 box.append(Gtk.Image(icon_name="object-select-symbolic", pixel_size=14, css_classes=["check"]))
             row.set_child(box)
@@ -383,9 +475,9 @@ class SpacesUI:
                 list_box.remove(r)
             q = query.strip().casefold()
 
-            if not in_session and (not q or q in "auto scratch"):
-                add_pick_row("folder-symbolic", "Auto (Scratch)",
-                             "Agent files into a topic if needed", None)
+            if not in_session and (not q or q in "automatic topic scratch"):
+                add_pick_row("folder-symbolic", "Automatic Topic",
+                             "The agent files the chat if needed", None)
 
             for info in spaces_list:
                 matching_subs = [sub for sub in info.subtopics
@@ -402,14 +494,20 @@ class SpacesUI:
                         sub_bits.append(f"{len(info.subtopics)} subtopic{'s' if len(info.subtopics) != 1 else ''}")
                     sub = " · ".join(sub_bits)
                     ico = "folder-symbolic"
-                add_pick_row(ico, info.key, sub, info.key)
+                add_pick_row(ico, info.title, sub, info.key)
                 for idx, sub_name in enumerate(matching_subs):
                     branch = "└" if idx == len(matching_subs) - 1 else "├"
-                    add_pick_row("folder-symbolic", sub_name, None, f"{info.key}/{sub_name}",
+                    add_pick_row("folder-symbolic", humanize(sub_name), None, f"{info.key}/{sub_name}",
                                  subtopic=True, branch=branch)
 
+            # Every project when searching, otherwise the ones chats were in last.
+            used = dict.fromkeys(filter(None, map(self.chat_project, (self.sessions or ()) if not q else ())))
+            for path in (sorted(projects.projects, key=lambda p: p.name.casefold()) if q else list(used)[:8]):
+                if not q or q in str(path).casefold():
+                    add_pick_row("folder-symbolic", projects.label(path), shorten_home(path), project_key(path))
+
             if in_session and (not q or q in "general one-off uncategorized"):
-                add_pick_row("user-home-symbolic", "General", "One-offs, no topic folder", None)
+                add_pick_row("user-home-symbolic", "General", "No topic folder", None)
 
         populate_pick()
         search.connect("search-changed", lambda e: populate_pick(e.get_text()))
@@ -426,14 +524,14 @@ class SpacesUI:
         new_btn = Gtk.Button(css_classes=["flat"], halign=Gtk.Align.FILL)
         nb = Gtk.Box(spacing=8)
         nb.append(Gtk.Image(icon_name="list-add-symbolic", pixel_size=15))
-        nb.append(Gtk.Label(label="New topic…", xalign=0, hexpand=True))
+        nb.append(Gtk.Label(label="New Topic…", xalign=0, hexpand=True))
         new_btn.set_child(nb)
         footer.append(new_btn)
 
         link_btn = Gtk.Button(css_classes=["flat"], halign=Gtk.Align.FILL)
         lb = Gtk.Box(spacing=8)
         lb.append(Gtk.Image(icon_name="emblem-symbolic-link-symbolic", pixel_size=15))
-        lb.append(Gtk.Label(label="Link local folder…", xalign=0, hexpand=True))
+        lb.append(Gtk.Label(label="Link Local Folder…", xalign=0, hexpand=True))
         link_btn.set_child(lb)
         footer.append(link_btn)
         pick_box.append(footer)
@@ -450,17 +548,17 @@ class SpacesUI:
             back1 = Gtk.Button(icon_name="go-previous-symbolic", css_classes=["flat"])
             back1.connect("clicked", lambda *_: stack.set_visible_child_name("pick"))
             new_head.append(back1)
-            new_head.append(Gtk.Label(label="New topic", xalign=0, css_classes=["heading"]))
+            new_head.append(Gtk.Label(label="New Topic", xalign=0, css_classes=["heading"]))
             new_box.append(new_head)
 
             new_box.append(Gtk.Label(label="Name", xalign=0, css_classes=["caption", "dim-label"]))
-            nt_entry = Gtk.Entry(placeholder_text="e.g. probability or maths")
+            nt_entry = Gtk.Entry(placeholder_text="Probability")
             new_box.append(nt_entry)
 
             new_box.append(Gtk.Label(label="Inside", xalign=0, css_classes=["caption", "dim-label"]))
             parent_topics = [s for s in spaces_list if not s.is_project]
             parent_keys = [""] + [s.key for s in parent_topics]
-            parent_labels = ["Nothing (top-level topic)"] + [f"{s.title} ({s.key}/)" for s in parent_topics]
+            parent_labels = ["Nothing"] + [f"{s.title} ({s.key}/)" for s in parent_topics]
             nt_parent = Gtk.DropDown(model=Gtk.StringList.new(parent_labels))
             cur_top, _ = split_space(self.active_space)
             if cur_top in parent_keys:
@@ -478,7 +576,7 @@ class SpacesUI:
                 parent = parent_keys[pidx] if 0 <= pidx < len(parent_keys) else ""
                 key = f"{parent}/{slug}" if (parent and slug) else slug
                 nt_preview.set_label(
-                    f"Creates scratch/{key or '…'}/README.md (max 2 levels)"
+                    f"Creates scratch/{key or '…'}/README.md"
                 )
                 nt_create.set_sensitive(bool(slug))
 
@@ -513,10 +611,10 @@ class SpacesUI:
             back2 = Gtk.Button(icon_name="go-previous-symbolic", css_classes=["flat"])
             back2.connect("clicked", lambda *_: stack.set_visible_child_name("pick"))
             link_head.append(back2)
-            link_head.append(Gtk.Label(label="Link local folder", xalign=0, css_classes=["heading"]))
+            link_head.append(Gtk.Label(label="Link Local Folder", xalign=0, css_classes=["heading"]))
             link_box.append(link_head)
 
-            link_box.append(Gtk.Label(label="Project folder", xalign=0, css_classes=["caption", "dim-label"]))
+            link_box.append(Gtk.Label(label="Project Folder", xalign=0, css_classes=["caption", "dim-label"]))
             path_row = Gtk.Box(spacing=6)
             lk_path = Gtk.Entry(placeholder_text="/path/to/project", hexpand=True)
             lk_choose = Gtk.Button(label="Choose…")
@@ -524,16 +622,16 @@ class SpacesUI:
             path_row.append(lk_choose)
             link_box.append(path_row)
 
-            link_box.append(Gtk.Label(label="Space name", xalign=0, css_classes=["caption", "dim-label"]))
-            lk_name = Gtk.Entry(placeholder_text="derived from folder")
+            link_box.append(Gtk.Label(label="Topic Name", xalign=0, css_classes=["caption", "dim-label"]))
+            lk_name = Gtk.Entry(placeholder_text="Same as the folder")
             link_box.append(lk_name)
 
             lk_note = Gtk.Label(
-                label="Agents run with cwd in that folder. Your notes stay in scratch/<name>/README.md outside git.",
+                label="Agents work in that folder. Your notes stay outside it, so they never reach git.",
                 xalign=0, wrap=True, css_classes=["caption", "dim-label"],
             )
             link_box.append(lk_note)
-            lk_create = Gtk.Button(label="Link folder", css_classes=["suggested-action"])
+            lk_create = Gtk.Button(label="Link Folder", css_classes=["suggested-action"])
             link_box.append(lk_create)
 
             def sync_lk(*_):
@@ -542,7 +640,7 @@ class SpacesUI:
                 lk_create.set_sensitive(bool(p and p.is_absolute() and derived))
 
             def pick_local_folder(*_):
-                dialog = Gtk.FileDialog(title="Choose project folder")
+                dialog = Gtk.FileDialog(title="Choose Project Folder")
                 picking[0] = True
                 pop.set_autohide(False)
                 self.open_modal(dialog)
@@ -612,30 +710,12 @@ class SpacesUI:
                 return True
             if self._space_popover is pop:
                 self._space_popover = None
-            if attached_split or getattr(pop, "_space_split", False):
-                pop.set_child(None)
-            else:
+            if pop.get_parent() is not None:
                 pop.unparent()
 
-        attached_split = split or bool(getattr(pop, "_space_split", False)) or self._popover_in_split(pop)
-        if attached_split:
-            if not getattr(pop, "_space_closed_connected", False):
-                pop.connect("closed", self._space_popover_closed)
-                pop._space_closed_connected = True
-            pop._space_closed = closed
-        else:
-            pop.connect("closed", closed)
+        pop.connect("closed", closed)
         self._space_popover = pop
-        if not pop.get_visible():
-            pop.popup()
-
-    def _space_popover_closed(self, pop):
-        """Single persistent closed handler for the SplitButton's reused popover."""
-        callback = getattr(pop, "_space_closed", None)
-        if callback is None:
-            return
-        if not callback():
-            pop._space_closed = None
+        pop.popup()
 
     # Right Context Panel: Space card & layered README.md viewer/editor
 
@@ -644,99 +724,43 @@ class SpacesUI:
         scratch = self.scratch_dir()
         info = self.current_space_info()
 
-        box.append(_heading("Space"))
+        box.append(_heading("Topic"))
         card = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
-        if info:
-            kind_tag = "PROJECT" if info.is_project else ("SUBTOPIC" if info.subtopic else "TOPIC")
-            row = Adw.ActionRow(
-                title=info.breadcrumb,
-                subtitle=f"scratch/{info.key}",
-                use_markup=False,
-                title_lines=1,
-                subtitle_lines=2,
-            )
-            row.add_prefix(Gtk.Image(
-                icon_name="emblem-symbolic-link-symbolic" if info.is_project else "folder-symbolic",
-                css_classes=["space-accent-icon"],
-            ))
-            row.add_suffix(_tag(kind_tag))
-            card.append(row)
-            if info.is_project:
-                repo_row = Adw.ActionRow(
-                    title="Linked repository",
-                    subtitle=shorten_home(info.linked_repo),
-                    use_markup=False,
-                    title_lines=1,
-                    subtitle_lines=2,
-                )
-                repo_row.add_prefix(Gtk.Image(icon_name="folder-open-symbolic"))
-                repo_row.add_suffix(_tag("CWD"))
-                if getattr(self, "workspace", None) is not None and self.workspace.root.available:
-                    repo_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", css_classes=["dim-label"]))
-                    repo_row.set_activatable(True)
-                    repo_row.connect("activated", lambda *_: self.workspace.browse_files())
-                card.append(repo_row)
-        else:
-            row = Adw.ActionRow(
-                title="General" if self.backend.session else "Auto (Scratch)",
-                subtitle="scratch/ (no topic folder)",
-                use_markup=False,
-                title_lines=1,
-                subtitle_lines=2,
-            )
-            row.add_prefix(Gtk.Image(icon_name="user-home-symbolic"))
-            card.append(row)
+        project = bool(info and info.is_project)
+        folder = info.linked_repo if project and info.linked_repo.is_dir() else info.directory if info else scratch
+        place = self.current_project()
+        if place is not None:
+            folder = place
+        row = Adw.ActionRow(title=self.topic_name(info) if info else self.project_map().label(place) if place else
+                            "General" if self.backend.session else "Automatic Topic",
+                            subtitle=shorten_home(folder), use_markup=False, title_lines=1, subtitle_lines=2,
+                            activatable=True, tooltip_text="Move to Topic")
+        row.add_prefix(Gtk.Image(icon_name="emblem-symbolic-link-symbolic" if project else
+                                 "folder-symbolic" if info or place else "user-home-symbolic"))
+        row.add_suffix(Gtk.Image(icon_name="pan-down-symbolic"))
+        row.connect("activated", self.open_space_popover)
+        card.append(row)
+        browsable = getattr(self, "workspace", None) is not None and self.workspace.root.available
+        browse = Adw.ActionRow(title="Browse Files" if browsable else "Open Folder", activatable=True)
+        browse.add_suffix(Gtk.Image(icon_name="go-next-symbolic" if browsable else "adw-external-link-symbolic"))
+        browse.connect("activated", lambda *_: self.workspace.browse_files() if browsable
+                       else self.open_space_folder(folder))
+        card.append(browse)
         box.append(card)
 
-        actions = Gtk.Box(spacing=6, homogeneous=True, margin_top=4)
-        chg = Gtk.Button(label="Change space", css_classes=["space-action"])
-        chg.connect("clicked", lambda b: self.open_space_popover(b))
-        actions.append(chg)
-        open_btn = Gtk.Button(label="Open folder", css_classes=["space-action"])
-        target_dir = info.linked_repo if (info and info.is_project and info.linked_repo.is_dir()) else (
-            info.directory if info else scratch
-        )
-        open_btn.connect("clicked", lambda *_, p=target_dir: self.open_space_folder(p))
-        actions.append(open_btn)
-        box.append(actions)
-
-        # Loaded context layers
         if not info:
-            box.append(_heading("Loaded context"))
-            empty_card = Gtk.Box(orientation=VERTICAL, spacing=6, halign=Gtk.Align.FILL,
-                                 css_classes=["card", "space-empty-card"])
-            empty_card.append(Gtk.Label(label="No topic context", css_classes=["heading"]))
-            empty_card.append(Gtk.Label(
-                label="One-off chats stay in General so scratch/ stays uncluttered.",
-                wrap=True, justify=Gtk.Justification.CENTER, css_classes=["caption", "dim-label"],
-            ))
-            move_btn = Gtk.Button(label="Move to a topic…", halign=CENTER, margin_top=4)
-            move_btn.connect("clicked", lambda b: self.open_space_popover(b))
-            empty_card.append(move_btn)
-            box.append(empty_card)
             return
-
+        # Notes every agent reads in this topic, the broadest first
         layers = context_layers(scratch, info.key)
-        aside = f"{len(layers)} layer{'s' if len(layers) != 1 else ''} · top-down"
-        box.append(_heading("Loaded context", aside=aside))
+        if not layers:
+            return
+        box.append(_heading("Notes"))
+        layer_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+        box.append(layer_list)
         for idx, (rel_label, readme_path, text) in enumerate(layers):
-            if idx > 0:
-                arrow = Gtk.Image(icon_name="go-down-symbolic", pixel_size=13,
-                                  halign=CENTER, css_classes=["dim-label"])
-                box.append(arrow)
-            layer_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
             layer_space = info.topic if (idx == 0 and info.subtopic) else info.key
-            subtitle = "Topic" if (idx == 0 and not info.is_project) else (
-                "Project" if info.is_project else "Subtopic"
-            )
-            exp = Adw.ExpanderRow(
-                title=rel_label,
-                subtitle=subtitle,
-                use_markup=False,
-                expanded=(idx == len(layers) - 1),
-            )
-            badge = Gtk.Label(label=str(idx + 1), valign=CENTER, css_classes=["layer-num", "caption-heading"])
-            exp.add_prefix(badge)
+            exp = Adw.ExpanderRow(title=f"{humanize(layer_space.rpartition('/')[2])} Notes", subtitle=rel_label,
+                                  use_markup=False)
 
             body = Gtk.Box(orientation=VERTICAL, spacing=6, margin_top=6, margin_bottom=8,
                            margin_start=10, margin_end=10)
@@ -749,15 +773,15 @@ class SpacesUI:
                 bottom_margin=6,
                 left_margin=8,
                 right_margin=8,
-                css_classes=["readme-view", "caption"],
+                css_classes=["well", "readme-view", "caption"],
             )
-            tv.get_buffer().set_text(text or "(empty)")
+            tv.get_buffer().set_text(text or "No notes yet")
             sc = Gtk.ScrolledWindow(child=tv, hscrollbar_policy=Gtk.PolicyType.NEVER,
                                     propagate_natural_height=True, max_content_height=180)
             body.append(sc)
 
             foot = Gtk.Box(spacing=6)
-            hint = Gtk.Label(label="Shared across all agents", xalign=0, hexpand=True,
+            hint = Gtk.Label(label="Every agent reads these", xalign=0, hexpand=True,
                              css_classes=["caption", "dim-label"])
             edit_btn = Gtk.Button(label="Edit", css_classes=["flat"])
             cancel_btn = Gtk.Button(label="Cancel", css_classes=["flat"], visible=False)
@@ -780,7 +804,7 @@ class SpacesUI:
                 view.grab_focus()
 
             def cancel_edit(_, view=tv, eb=edit_btn, cb=cancel_btn, sb=save_btn, orig=text):
-                view.get_buffer().set_text(orig or "(empty)")
+                view.get_buffer().set_text(orig or "No notes yet")
                 view.set_editable(False)
                 view.set_cursor_visible(False)
                 view.remove_css_class("editing")
@@ -804,4 +828,3 @@ class SpacesUI:
 
             exp.add_row(body)
             layer_list.append(exp)
-            box.append(layer_list)

@@ -1,4 +1,4 @@
-"""The expanded Hermes window: recent chats, the conversation, and what the chat contains.
+"""The expanded Gnopilot window: recent chats, the conversation, and what the chat contains.
 
 The launcher's own widgets move into this layout and back, so the conversation, draft,
 attachments and Hermes session are never copied between two windows.
@@ -6,11 +6,10 @@ attachments and Hermes session are never copied between two windows.
 import datetime
 import json
 import os
-from pathlib import Path
 import socket
 import sqlite3
 
-from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gtk
 
 from . import companion
 from .answers import AnswerView, export_file, tool_text
@@ -19,33 +18,16 @@ from .const import (CHATS_SIDEBAR_WIDTH, COMPACT_MIN_HEIGHT, CONTEXT_PANEL_WIDTH
 from .desktop import background, home_path as home, keycap
 from .palette import clear
 from .shortcuts import LOCAL
+from .tabs import bound, in_front
 from .workspace_files import is_external_document, resolve_within_root
 from .workspace_ui import WorkspacePane
-from .workspace_tracking import locate_project, tool_workspace
+from .workspace_tracking import ProjectVotes, locate_file, locate_project, tool_mentions, tool_workspace
 
 VERTICAL = Gtk.Orientation.VERTICAL
 
 
-class _AppTitle(Gtk.Box):
-    """Header title widget holding the conversation title above the Space breadcrumb split button."""
-
-    def __init__(self, title="New chat"):
-        super().__init__(orientation=VERTICAL, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER,
-                         spacing=5, css_classes=["app-titlebox"])
-        self._label = Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END,
-                                max_width_chars=64, css_classes=["app-conversation-title"])
-        self.append(self._label)
-
-    def get_title(self):
-        return self._label.get_label()
-
-    def set_title(self, title):
-        self._label.set_label(title or "New chat")
-        self._label.set_tooltip_text(title or None)
-
-
 def header(title):
-    return Gtk.Label(label=title, xalign=0, css_classes=["heading", "dim-label", "side-heading"])
+    return Gtk.Label(label=title, xalign=0, css_classes=["heading", "side-heading"])
 
 
 def _niri_ipc(sock_path, payload):
@@ -87,54 +69,71 @@ def recenter_niri(width, height):
         return False
 
 
+class ChatTitle(Adw.Bin):
+    """The window title, which clears the old text completely when it changes.
+
+    GTK only redraws the area it computes for a text, but letters can reach a pixel row above it.
+    Without help, the tops of a long title stay on screen after a shorter one replaces it."""
+
+    MARGIN = 4
+
+    def __init__(self, title):
+        self.label = Adw.WindowTitle(title=title)
+        super().__init__(child=self.label)
+        self.changes = 0
+        for name in ("title", "subtitle"):
+            self.label.connect(f"notify::{name}", self.changed)
+
+    def changed(self, *_):
+        self.changes += 1
+        self.queue_draw()
+
+    def do_snapshot(self, snapshot):
+        # An invisible rectangle that differs after every change makes GTK redraw all it covers.
+        margin = self.MARGIN + self.changes % 2
+        snapshot.append_color(Gdk.RGBA(0, 0, 0, 0), Graphene.Rect().init(
+            -margin, -margin, self.get_width() + 2 * margin, self.get_height() + 2 * margin))
+        Adw.Bin.do_snapshot(self, snapshot)
+
+    def get_title(self):
+        return self.label.get_title()
+
+    def set_title(self, title):
+        self.label.set_title(title)
+
+    def get_subtitle(self):
+        return self.label.get_subtitle()
+
+    def set_subtitle(self, subtitle):
+        self.label.set_subtitle(subtitle)
+
+
 class AppMode:
     def init_app_mode(self):
         self.app_mode = False
-        self.chat_items = []
         self._chat_row_ids = ()
         self._context_key = None
         self._size_reset = False
-        self._workspace_is_replay = False
-        self._workspace_explicit_cwd = True
 
         sidebar = self.build_sidebar()
 
         # Conversation
-        self.app_title = _AppTitle("New chat")
-        crumb_box = Gtk.Box(spacing=6)
-        self.space_crumb_icon = Gtk.Image(icon_name="folder-symbolic", pixel_size=14)
-        self.space_crumb_label = Gtk.Label(label="Auto (Scratch)", ellipsize=Pango.EllipsizeMode.END,
-                                           max_width_chars=34)
-        crumb_box.append(self.space_crumb_icon)
-        crumb_box.append(self.space_crumb_label)
-        self.space_crumb = Adw.SplitButton(child=crumb_box, halign=Gtk.Align.CENTER,
-                                           focus_on_click=False, css_classes=["space-crumb"])
-        self.space_crumb.set_dropdown_tooltip("Change space")
-        self.space_crumb.connect("clicked", lambda *_: self.focus_space_panel())
-        self.space_crumb_pop = Gtk.Popover(has_arrow=True, autohide=True,
-                                           css_classes=["agent-popover", "space-popover"])
-        self.space_crumb_pop.connect("show", lambda pop: self.open_space_popover(self.space_crumb)
-                                     if pop.get_child() is None else None)
-        self.space_crumb.set_popover(self.space_crumb_pop)
-        self.app_title.append(self.space_crumb)
+        self.app_title = ChatTitle("New Chat")
         self.center_bar = Adw.HeaderBar(show_start_title_buttons=False, title_widget=self.app_title)
         self.panel_toggle = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic",
                                              valign=Gtk.Align.CENTER,
                                              tooltip_text="Workspace")
-        collapse = Gtk.Button(icon_name="focus-windows-symbolic", valign=Gtk.Align.CENTER,
-                              tooltip_text="Collapse to Launcher (Ctrl+E)")
-        collapse.connect("clicked", lambda *_: self.set_app_mode(False))
         self.center_bar.pack_end(self.panel_toggle)
-        self.center_bar.pack_end(collapse)
-        self.fullscreen_button = Gtk.Button(valign=Gtk.Align.CENTER)
-        self.fullscreen_button.connect("clicked", self.toggle_fullscreen)
-        self.center_bar.pack_start(self.fullscreen_button)
+        self.chat_menu = self.build_chat_menu()
+        self.center_bar.pack_end(self.chat_menu)
         self.window.connect("notify::fullscreened", self.sync_fullscreen)
         self.sync_fullscreen()
-        self.clamp = Adw.Clamp(maximum_size=self.settings.layout.reading_width,
-                               tightening_threshold=TIGHTEN_BELOW)
-        center = Adw.ToolbarView(content=self.clamp)
+        self.build_tabs()
+        center = Adw.ToolbarView(content=self.tab_view)
         center.add_top_bar(self.center_bar)
+        center.add_top_bar(self.tab_bar)
+        center.add_top_bar(self.tab_banner)
+        self.center_bar.pack_end(self.tab_count)
 
         # Workspace utility pane: Context, Files, Diff, Subagents
         self.context_box = Gtk.Box(orientation=VERTICAL, spacing=8, css_classes=["context"])
@@ -162,6 +161,9 @@ class AppMode:
         chats_button = Gtk.ToggleButton(icon_name="sidebar-show-symbolic",
                                          tooltip_text="Toggle Chats Sidebar")
         self.center_bar.pack_start(chats_button)
+        self.center_bar.pack_start(self.new_tab_button)
+        self.app_layout.connect("notify::collapsed", lambda *_: self._sync_tab_count())
+        self.tab_view.connect("notify::n-pages", lambda *_: self._sync_tab_count())
         self.app_layout.bind_property("collapsed", chats_button, "visible", GObject.BindingFlags.SYNC_CREATE)
         self.app_layout.bind_property("show-sidebar", chats_button, "active",
                                       GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
@@ -182,7 +184,31 @@ class AppMode:
                 point.add_setter(split, "collapsed", True)
             self.window.add_breakpoint(point)
         self.window.connect("close-request", self.closing)
-        self.build_empty_chat()
+
+    def menu_action(self, name, callback):
+        if not self.lookup_action(name):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda *_: callback())
+            self.add_action(action)
+
+    def build_chat_menu(self):
+        """What can be done with this chat and its window; the title already says where it belongs."""
+        menu, chat, self.window_menu = Gio.Menu(), Gio.Menu(), Gio.Menu()
+        # After the menu itself has closed, so the two popovers never overlap.
+        self.menu_action("move-chat", lambda: GLib.idle_add(self.open_space_popover, self.chat_menu))
+        self.menu_action("open-folder", self.open_chat_folder)
+        self.menu_action("fullscreen", self.toggle_fullscreen)
+        self.menu_action("return-to-launcher", lambda: self.set_app_mode(False))
+        chat.append("_Move to Topic…", "app.move-chat")
+        chat.append("_Open Folder", "app.open-folder")
+        menu.append_section(None, chat)
+        menu.append_section(None, self.window_menu)
+        button = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="Chat Menu")
+        button.update_property([Gtk.AccessibleProperty.LABEL], ["Chat Menu"])
+        return button
+
+    def open_chat_folder(self):
+        self.open_space_folder(self._agent_workspace or self.backend.cwd)
 
     def main_menu(self):
         """The primary menu: Preferences, Keyboard Shortcuts and About, as in other GNOME apps."""
@@ -234,31 +260,34 @@ class AppMode:
                                         margin_start=side, margin_end=side, margin_top=top,
                                         accessible_role=Gtk.AccessibleRole.PRESENTATION,
                                         css_classes=["sparkle", f"sparkle-{index}"]))
-        self.empty_title = Gtk.Label(label="What should we work on?", css_classes=["title-1"], wrap=True,
+        self.empty_title = Gtk.Label(label="What Should We Work On?", css_classes=["title-1"], wrap=True,
                                      justify=Gtk.Justification.CENTER)
         self.empty_detail = Gtk.Label(css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER)
-        starts = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        starts = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
         self.start_buttons = []
-        for index, (title, keys, action) in enumerate((
-                ("Attach what’s selected in another app", LOCAL["selection"][0],
-                 lambda: self.run_action("selection")),
-                ("Ask about a screenshot", LOCAL["screen"][0],
-                 lambda: self.run_action("screen")),
-                ("Find a local file", "/find", lambda: self.fill("/find ")),
-                ("Compare numbers in a bar chart", None,
-                 lambda: self.fill("Compare these numbers in a bar chart: ")))):
-            # HIG: buttons outside header bars carry either an icon or a label, not both.
-            content = Gtk.Box(spacing=12)
-            content.append(Gtk.Label(label=title, xalign=0, hexpand=True, wrap=True))
+        for title, keys, action in (
+                ("Attach Selected Text", LOCAL["selection"][0], lambda: self.run_action("selection")),
+                ("Capture Screen", LOCAL["screen"][0], lambda: self.run_action("screen")),
+                ("Find a Local File", "/find", lambda: self.fill("/find ")),
+                ("Draw a Bar Chart", None, lambda: self.fill("Compare these numbers in a bar chart: "))):
+            row = Adw.ActionRow(title=title, activatable=True)
             if keys:
-                content.append(keycap(keys))
-            button = Gtk.Button(child=content, css_classes=["card", "start"])
-            button.update_property([Gtk.AccessibleProperty.LABEL], [title])
-            button.connect("clicked", lambda _, act=action: (act(), self.editor.grab_focus()))
-            self.start_buttons.append(button)
-            starts.attach(button, index % 2, index // 2, 1, 1)
+                row.add_suffix(keycap(keys))
+            row.connect("activated", lambda _, act=action: (act(), self.editor.grab_focus()))
+            self.start_buttons.append(row)
+            starts.append(row)
+        self.start_list = starts
+        # A new tab offers projects instead.
+        self.project_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"],
+                                        visible=self.chat.new_tab)
+        starts.set_visible(not self.chat.new_tab)
+        lists = Gtk.Box(orientation=VERTICAL)
+        lists.append(starts)
+        lists.append(self.project_list)
+        if self.chat.new_tab:
+            self.fill_project_list()
         for widget in (stage, self.empty_title, self.empty_detail,
-                       Adw.Clamp(child=starts, maximum_size=640, margin_top=14)):
+                       Adw.Clamp(child=lists, maximum_size=420, margin_top=14)):
             inner.append(widget)
         self.empty_chat = Gtk.ScrolledWindow(child=inner, vexpand=True, visible=False,
                                              hscrollbar_policy=Gtk.PolicyType.NEVER,
@@ -276,6 +305,9 @@ class AppMode:
         self.history.get_parent().set_vexpand(self.app_mode and not shown)
         if not shown:
             return
+        if self.chat.new_tab and not (self.active_space or self.backend.selected_cwd):
+            self.empty_detail.set_label("Pick a project, or name it in your message")
+            return
         if self.local_only:
             detail = ["Local actions only"]
         elif self.backend.unavailable and not self.backend.command:
@@ -283,12 +315,12 @@ class AppMode:
         else:
             detail = [self.backend.driver.name]
             model = self.agent_label.get_label()
-            if model not in (self.backend.driver.name, "Set up", "Sign in"):
+            if model not in (self.backend.driver.name, "Set Up Agent", "Sign In"):
                 detail.append(model)
         detail = [GLib.markup_escape_text(part) for part in detail]
         info = self.current_space_info()
         if info:
-            detail.append("in <b>" + GLib.markup_escape_text(info.breadcrumb) + "</b>")
+            detail.append("in <b>" + GLib.markup_escape_text(self.topic_name(info)) + "</b>")
         self.empty_detail.set_markup(" · ".join(detail))
 
     def perk_hero(self):
@@ -305,9 +337,13 @@ class AppMode:
             self.window.fullscreen()
 
     def sync_fullscreen(self, *_):
-        active = self.window.is_fullscreen()
-        self.fullscreen_button.set_icon_name("view-restore-symbolic" if active else "view-fullscreen-symbolic")
-        self.fullscreen_button.set_tooltip_text("Leave Fullscreen (F11)" if active else "Fullscreen (F11)")
+        self.window_menu.remove_all()
+        for text, action, key in (
+                ("Leave _Fullscreen" if self.window.is_fullscreen() else "_Fullscreen", "fullscreen", "fullscreen"),
+                ("_Return to Launcher", "return-to-launcher", "expand")):
+            item = Gio.MenuItem.new(text, "app." + action)
+            item.set_attribute_value("accel", GLib.Variant.new_string(LOCAL[key][1]))
+            self.window_menu.append_item(item)
 
     def focus_editor(self):
         folded = False
@@ -328,7 +364,7 @@ class AppMode:
                     if self.window.get_focus() is not None or self.editor.grab_focus():
                         return False
                     return GLib.get_monotonic_time() < deadline
-                GLib.timeout_add(20, retry)
+                GLib.timeout_add(20, bound(self, retry))
             return
         self.editor.grab_focus()
 
@@ -352,8 +388,15 @@ class AppMode:
             target_cwd = self.backend.cwd if self._workspace_explicit_cwd else None
         else:
             target_cwd = cwd
+        self._workspace_cwd = target_cwd
+        self.show_workspace()
+
+    def show_workspace(self):
+        """Point the workspace panel at the folder of the chat on screen."""
+        if not in_front(self):
+            return
         self.workspace.set_workspace(
-            target_cwd,
+            self._workspace_cwd,
             is_replay=self._workspace_is_replay,
             explicit_cwd=self._workspace_explicit_cwd or self._agent_workspace is not None,
         )
@@ -362,15 +405,14 @@ class AppMode:
         if not self.backend.session:
             return
         evidence = tool_workspace(call, self.backend.cwd, tool_text(call))
-        if evidence is None or (self._workspace_confirmed and not evidence.explicit):
+        if evidence is None or not evidence.explicit:
+            if not self._workspace_confirmed:
+                self.count_project_votes(call)
             return
         backend = self.backend
         session, turn = backend.session, backend.turn_id
         probe = (backend, session, turn, evidence)
         if probe == self._workspace_probe:
-            return
-        # Prefer a project report to incidental commands while its path is being resolved.
-        if self._workspace_probe and self._workspace_probe[-1].explicit and not evidence.explicit:
             return
         self._workspace_probe = probe
         scratch = backend._scratch
@@ -382,26 +424,62 @@ class AppMode:
             if path is None:
                 self._workspace_probe = None
                 return
-            self._workspace_confirmed = self._workspace_confirmed or evidence.explicit
-            if self._agent_workspace == path:
-                return
-            self._agent_workspace = path
-            self.sync_workspace()
-            if self.response is not None:
-                self.response.set_link_base(str(path))
-            try:
-                self.index.set_workspace(backend.instance_id, session, path)
-                self.sessions = self.index.recent()
-            except (OSError, sqlite3.Error):
-                pass
-            self.update_space_ui()
-            self.draw_context()
+            self._workspace_confirmed = True
+            self.move_to_project(path)
 
-        background(lambda: locate_project(evidence, scratch), found, lambda _message: found(None))
+        background(lambda: locate_project(evidence, scratch), bound(self, found),
+                   bound(self, lambda _message: found(None)))
+
+    def count_project_votes(self, call):
+        """Without a report from the agent, follow the project most of its tools work in."""
+        backend = self.backend
+        session = backend.session
+        mentions = tool_mentions(call, backend.cwd, tool_text(call))
+        if not mentions:
+            return
+        if self._project_votes is None or self._project_votes[0] != session:
+            start = self._agent_workspace or self.project_map().owner(backend.cwd)
+            self._project_votes = (session, ProjectVotes(start))
+        votes, scratch, owner = self._project_votes[1], backend._scratch, self.project_map().owner
+
+        def counted(found):
+            if (self.backend is not backend or backend.session != session or self._workspace_confirmed
+                    or self._project_votes is None or self._project_votes[1] is not votes):
+                return
+            # An explicit report that is still being resolved wins.
+            if (path := votes.add(found)) is not None and self._workspace_probe is None:
+                self.move_to_project(path)
+
+        background(lambda: [(locate_file(path, scratch, owner), points) for path, points in mentions],
+                   bound(self, counted), lambda _message: None)
+
+    def move_to_project(self, path):
+        """The agent works in this project now: show its files and list the chat under it."""
+        if self._agent_workspace == path:
+            return
+        backend = self.backend
+        self._agent_workspace = path
+        self.sync_workspace()
+        if self.response is not None:
+            self.response.set_link_base(str(path))
+        try:
+            row = self.active_row()
+            if row is None or row.get("workspace") != "":  # Empty: the user moved the chat to General.
+                self.index.set_workspace(backend.instance_id, backend.session, path)
+            self.sessions = self.index.recent()
+        except (OSError, sqlite3.Error):
+            pass
+        self.update_space_ui()
+        self.draw_chats()
+        self.draw_context()
 
     def workspace_base_dir(self, *, replay=False):
         workspace = getattr(self, "workspace", None)
-        if workspace is not None and workspace.root.available and workspace.root.resolved is not None:
+        if not in_front(self):
+            # The panel shows another tab's folder.
+            if self._workspace_cwd and (self._workspace_explicit_cwd or self._agent_workspace is not None):
+                return self._workspace_cwd
+        elif workspace is not None and workspace.root.available and workspace.root.resolved is not None:
             return str(workspace.root.resolved)
         if replay:
             return None
@@ -427,7 +505,8 @@ class AppMode:
     def _settle_editor_focus(self):
         """Re-assert editor focus after reparenting/layout ticks if GTK handed it to a button."""
         def restore():
-            if (self.window and self.window.get_visible() and not self.modal
+            # Tab, Escape or a click in the workspace panel ends this early.
+            if (self._refocus_until and self.window and self.window.get_visible() and not self.modal
                     and not self.window.get_visible_dialog()):
                 focus = self.window.get_focus()
                 if (focus is None or not isinstance(focus, (Gtk.TextView, Gtk.Editable))) and not self.focus_in_workspace(focus):
@@ -437,6 +516,7 @@ class AppMode:
         GLib.idle_add(restore)
         GLib.timeout_add(60, restore)
         GLib.timeout_add(160, restore)
+        GLib.timeout_add(400, restore)  # A slow first layout can still move the focus this late.
 
     def set_app_mode(self, on, *, closing=False):
         if on == self.app_mode or self.window is None:
@@ -484,18 +564,12 @@ class AppMode:
             self.window.set_size_request(self.launcher_width, COMPACT_MIN_HEIGHT)
             self.window.set_default_size(self.launcher_width, 0)
             self.window.set_resizable(False)
-        self.history.get_parent().set_vexpand(on)
-        self.sync_empty_chat(self.root.has_css_class("starting"))
-        self.heading.set_visible(not on and bool(self.title_label.get_label()))
-        for widget in (self.recent, self.expand, self.pin_icon):
-            widget.set_visible(not on)
-        self.search_title(self.reveal)
-        self.update_divider()
-        self.compact_fit() if hasattr(self, "compact_fit") else self.resize_thread()
+        self.sync_page_mode()
         self.update_space_ui()
-        self.update_agent_button()
         self.draw_chats()
         self.draw_context()
+        if on:
+            self.restore_tabs()
         if was_visible and not closing and not on and not os.environ.get("NIRI_SOCKET"):
             # Remapping when collapsing back to the compact launcher lets Mutter (and the
             # GNOME Shell extension) spawn it centered on the focused monitor instead of
@@ -523,13 +597,28 @@ class AppMode:
             GLib.idle_add(center)
             GLib.timeout_add(40, center)
         if not closing:
-            self._refocus_until = GLib.get_monotonic_time() + 180_000
+            self._refocus_until = GLib.get_monotonic_time() + 420_000
             self.window.set_focus(self.editor)
             self.editor.grab_focus()
             self._settle_editor_focus()
 
+    def sync_page_mode(self):
+        """Fit the chat in use to the launcher or the app window."""
+        on = self.app_mode
+        self.history.get_parent().set_vexpand(on)
+        self.sync_empty_chat(self.root.has_css_class("starting"))
+        self.heading.set_visible(not on and bool(self.title_label.get_label()))
+        for widget in (self.recent, self.expand, self.pin_icon):
+            widget.set_visible(not on)
+        self.search_title(self.reveal)
+        self.update_divider()
+        if on:
+            self.history.set_max_content_height(self.room)
+        self.compact_fit()
+        self.update_agent_button()
+
     def closing(self, *_):
-        # Closing the big window returns Hermes to the launcher; any running reply carries on.
+        # Closing the big window returns Gnopilot to the launcher; any running reply carries on.
         if self.app_mode:
             self.set_app_mode(False, closing=True)
         return False
@@ -570,10 +659,14 @@ class AppMode:
         self.save_settings(failure=None)
 
     def set_reading_width(self, width):
-        self.clamp.set_maximum_size(width)
+        for _ in self.each_chat():
+            self.clamp.set_maximum_size(width)
 
     def new_chat(self):
         """New Chat from the sidebar, the palette or Ctrl+N, in either layout."""
+        if self.app_mode and self.busy:
+            self.new_tab()  # Leave the working chat alone.
+            return
         if not self.start_new_chat():
             return
         if self.app_mode:
@@ -587,7 +680,7 @@ class AppMode:
             stamp = datetime.datetime.now(datetime.timezone.utc).isoformat() if self.sent else ""
             recorded_cwd = self.backend.cwd if (getattr(self, "_workspace_explicit_cwd", True) or self.sent) else None
             self.update_index(self.backend.instance_id, [{
-                "sessionId": self.backend.session, "title": getattr(self.backend, "title", None),
+                "sessionId": self.backend.session, "title": getattr(self.backend, "title", None) or self.chat_name or None,
                 "cwd": recorded_cwd, "space": self.active_space, "updatedAt": stamp
             }])
         self.refresh_chats()
@@ -599,7 +692,7 @@ class AppMode:
     # Attachments and files in the conversation
 
     def draw_context(self, *, force=False):
-        if not getattr(self, "app_mode", False):
+        if not getattr(self, "app_mode", False) or not in_front(self):
             return
         files = {}
         child = self.thread.get_first_child()
@@ -635,7 +728,7 @@ class AppMode:
             self.close_space_popover()
         clear(self.context_box)
         if self._agent_workspace is not None:
-            self.context_box.append(header("Working folder"))
+            self.context_box.append(header("Working Folder"))
             rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
             path = self._agent_workspace
             row = Adw.ActionRow(title=path.name, subtitle=home(path), use_markup=False,
@@ -645,7 +738,7 @@ class AppMode:
             rows.append(row)
             self.context_box.append(rows)
         self.draw_space_context(self.context_box)
-        groups = [("In draft", self.items), ("Sent", self.chat_items)]
+        groups = [("In Draft", self.items), ("Sent", self.chat_items)]
         for title, items in groups:
             if not items:
                 continue
@@ -655,7 +748,7 @@ class AppMode:
                 rows.append(self.attachment_row(name, block, items is self.items))
             self.context_box.append(rows)
         if files:
-            self.context_box.append(header("Mentioned in replies"))
+            self.context_box.append(header("Mentioned in Replies"))
             rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
             for path in files:
                 row = Adw.ActionRow(title=path.name, subtitle=home(path.parent), use_markup=False,

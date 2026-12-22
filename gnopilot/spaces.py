@@ -566,6 +566,13 @@ def strip_space_hint(text):
     return SPACE_HINT_RE.sub("", text)
 
 
+def chat_title(text):
+    """A provider's chat title on one line, without the notes Gnopilot adds to a prompt, which may be cut short."""
+    if not isinstance(text, str):
+        return None
+    return " ".join(re.split(r"\s*\[/?Gnopilot [a-z ]+\]", text, maxsplit=1)[0].split())[:512] or None
+
+
 def snapshot_scratch(scratch):
     """Capture a lightweight snapshot of README.md files and mtimes inside scratch/ (max 2 levels)."""
     root = Path(scratch)

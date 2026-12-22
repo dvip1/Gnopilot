@@ -13,6 +13,7 @@ from .agents import driver_name
 from .answers import export_file
 from .palette import clear
 from .shortcuts import action_tip
+from .tabs import in_front
 from .workspace_files import (
     WorkspaceRoot,
     discover_external_editors,
@@ -255,10 +256,10 @@ class WorkspacePane:
         # HeaderBar
         self.title_widget = Adw.WindowTitle(title="Context", subtitle="")
         self.header = Adw.HeaderBar(title_widget=self.title_widget, show_start_title_buttons=False)
-        self.browse_button = _icon_button("folder-open-symbolic", action_tip("Browse files", "browse"), self.browse_files)
+        self.browse_button = _icon_button("folder-open-symbolic", action_tip("Browse Files", "browse"), self.browse_files)
         self.back_button = _icon_button("go-previous-symbolic", "Back (Esc)", self.go_back)
         self.refresh_button = _icon_button("view-refresh-symbolic", "Refresh", self.refresh_current)
-        self.source_button = _icon_button("document-open-symbolic", "Open working file", self.open_changed_file)
+        self.source_button = _icon_button("document-open-symbolic", "Open Working File", self.open_changed_file)
         self.external_button = self._build_external_menu()
 
         self.header.pack_start(self.browse_button)
@@ -272,8 +273,6 @@ class WorkspacePane:
         self.toasts = Adw.ToastOverlay(child=self.views)
         self.toolbar = Adw.ToolbarView(
             content=self.toasts,
-            top_bar_style=Adw.ToolbarStyle.RAISED,
-            bottom_bar_style=Adw.ToolbarStyle.RAISED,
         )
         self.toolbar.add_top_bar(self.header)
         self.toolbar.add_bottom_bar(self.switcher)
@@ -291,7 +290,7 @@ class WorkspacePane:
     # --- Widget builders ---
 
     def _build_file_browser(self):
-        self.search_entry = Gtk.SearchEntry(placeholder_text="Search files",
+        self.search_entry = Gtk.SearchEntry(placeholder_text="Search Files",
                                             margin_top=12, margin_bottom=6, margin_start=12, margin_end=12)
         self.search_entry.update_property([Gtk.AccessibleProperty.LABEL], ["Search workspace files"])
         self.search_entry.connect("search-changed", lambda *_: self._render_file_rows())
@@ -330,7 +329,7 @@ class WorkspacePane:
     def _build_source_pane(self):
         box = Gtk.Box(orientation=VERTICAL, vexpand=True)
         self.source_fallback_banner = Adw.Banner(
-            title="Plain text view — install GtkSourceView 5 for syntax highlighting.",
+            title="Install GtkSourceView 5 for syntax highlighting",
             revealed=(self.gtksource is None),
         )
         box.append(self.source_fallback_banner)
@@ -372,10 +371,10 @@ class WorkspacePane:
         btn = Gtk.MenuButton(
             icon_name="view-more-symbolic",
             menu_model=self._external_popover_menu,
-            tooltip_text="Open externally",
+            tooltip_text="Open Externally",
             css_classes=["flat"],
         )
-        btn.update_property([Gtk.AccessibleProperty.LABEL], ["Open externally"])
+        btn.update_property([Gtk.AccessibleProperty.LABEL], ["Open Externally"])
         btn.set_focusable(True)  # Gtk.MenuButton is not a tab stop by default.
         btn.insert_action_group("workspace", self._action_group)
         btn.set_create_popup_func(lambda *_: self._refresh_external_menu())
@@ -539,7 +538,7 @@ class WorkspacePane:
                     title, subtitle = "Subagent", ""
             else:
                 title = "Subagents"
-                subtitle = driver_name(self.app.backend.instance_id) if self._subagents_supported() else ""
+                subtitle = driver_name(self._backend.instance_id) if self._subagents_supported() else ""
 
         self.title_widget.set_title(title)
         self.title_widget.set_subtitle(subtitle)
@@ -884,11 +883,11 @@ class WorkspacePane:
             # Stack the actions vertically so two pills never dictate the pane's minimum width.
             box = Gtk.Box(orientation=VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
             if self._root.available:
-                browse = Gtk.Button(label="Browse files", css_classes=["pill"])
+                browse = Gtk.Button(label="Browse Files", css_classes=["pill"])
                 browse.connect("clicked", lambda *_: self.browse_files())
                 box.append(browse)
             if result.abs_path is not None:
-                ext = Gtk.Button(label="Open externally", css_classes=["pill"])
+                ext = Gtk.Button(label="Open Externally", css_classes=["pill"])
                 ext.connect("clicked", lambda *_: self._open_current_default())
                 box.append(ext)
             heading = {
@@ -1042,7 +1041,7 @@ class WorkspacePane:
 
         if status.truncated:
             self.diff_list_box.append(Gtk.Label(
-                label="Change list truncated for a large working tree.",
+                label="Only the first changes are listed",
                 xalign=0, wrap=True, css_classes=["caption", "dim-label"],
             ))
         self.diff_stack.set_visible_child_name("list")
@@ -1199,15 +1198,21 @@ class WorkspacePane:
 
     # --- Subagents ---
 
+    @property
+    def _backend(self):
+        """The agent of the chat on screen, also while another tab's agent reports something."""
+        front = getattr(self.app, "front", None)
+        return front.state["backend"] if hasattr(front, "state") else self.app.backend
+
     def _active_provider_session(self):
-        backend = self.app.backend
+        backend = self._backend
         session = backend.session or backend.loading
         return backend.instance_id, session
 
     def _subagents_supported(self):
         if getattr(self.app, "local_only", False):
             return False
-        backend = self.app.backend
+        backend = self._backend
         if backend.status.subagents:
             return True
         # Before Codex initializes, recognize the Codex native driver id without claiming capabilities for others.
@@ -1235,6 +1240,8 @@ class WorkspacePane:
             self._render_subagent_detail(record)
 
     def refresh_subagents(self):
+        if not in_front(self.app):
+            return
         provider, session = self._active_provider_session()
         running, finished = self.subagent_store.list_for(provider, session)
 
@@ -1253,7 +1260,7 @@ class WorkspacePane:
                 name = driver_name(provider)
                 self.subagents_empty.set_title("Subagents Unavailable")
                 self.subagents_empty.set_description(
-                    f"{name} does not expose structured subagent events here."
+                    f"{name} does not report its subagents"
                 )
             self.subagents_stack.set_visible_child_name("empty")
             self.sync_header()

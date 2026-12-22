@@ -1,4 +1,4 @@
-"""Click-to-run illustrations. Ordinary replies never import WebKit."""
+"""Click-to-run illustrations. Replies without them never import WebKit, except to draw formulas (math_web)."""
 from hashlib import sha256
 import html
 from pathlib import Path
@@ -46,11 +46,14 @@ class CardHost:
     def __init__(self, app):
         self.app = app
         self.active = None
-        self.ready = False
+        # Another tab has already checked that cards can run here.
+        chats = getattr(app, "chats", None)
+        others = [chat.state.get("card_host") for chat in chats] if isinstance(chats, list) else []
+        self.ready = any(host is not None and host.ready for host in others)
         self.checking = False
         self.receipts = Path(GLib.get_user_state_dir()) / 'gnopilot' / 'completed-cards'
         self.legacy_receipts = Path(GLib.get_user_state_dir()) / 'hermes-launcher' / 'completed-cards'
-        if self.enabled():
+        if self.enabled() and not self.ready:
             self.probe()
 
     def enabled(self):

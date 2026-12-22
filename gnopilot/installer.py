@@ -17,7 +17,8 @@ def modules(source):
     if pkg.is_dir():
         files.extend(str(p.relative_to(source)) for p in pkg.rglob('*.py')
                      if '__pycache__' not in p.parts and not p.name.startswith('test'))
-    files.extend(('gnopilot/assets/studio.css', 'gnopilot/assets/studio.js'))
+    files.extend(f'gnopilot/assets/{name}' for name in
+                 ('studio.css', 'studio.js', 'temml.css', 'temml.min.js', 'temml.woff2', 'temml-LICENSE.txt'))
     files.extend(str(p.relative_to(source)) for p in (source / 'icons').rglob('*.svg'))
     return sorted(set(files))
 
@@ -206,6 +207,10 @@ class Transaction:
     def read(self, kind, target):
         if kind == 'file':
             return snapshot(Path(target))
+        if kind == 'gsetting':
+            from gi.repository import Gio
+            schema, _, name = target.partition(' ')
+            return list(Gio.Settings.new(schema).get_strv(name))
         if self.settings is None:
             return [] if kind == 'paths' else ''
         if kind == 'paths':
@@ -220,6 +225,14 @@ class Transaction:
     def write(self, kind, target, value):
         if kind == 'file':
             replace(Path(target), value)
+            return
+        if kind == 'gsetting':
+            from gi.repository import Gio
+            schema, _, name = target.partition(' ')
+            ok = Gio.Settings.new(schema).set_strv(name, value)
+            self.sync()
+            if not ok or self.read(kind, target) != value:
+                raise OSError(f"Cannot update {schema} {name}")
             return
         if self.settings is None:
             raise OSError(f"Cannot update shortcut {kind}: GNOME shortcut schema unavailable")

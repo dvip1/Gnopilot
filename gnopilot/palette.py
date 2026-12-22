@@ -13,23 +13,31 @@ import sqlite3
 from .const import CHATS_LISTED
 from .shortcuts import LOCAL, local_action
 from .spaces import shorten_home
+from .tabs import bound
+
+UNTITLED = 'Untitled Chat'
 
 ACTIONS = {
-    'selection': 'Attach selected text', 'clipboard': 'Attach copied text',
-    'attach': 'Choose files', 'screen': 'Capture a screenshot', 'window': 'Attach window title',
-    'history': 'Search conversations', 'new': 'New conversation',
-    'pin': 'Toggle pin', 'open': 'Open application', 'find': 'Find local files',
-    'calc': 'Calculate locally', 'skill': 'Choose a Hermes skill', 'copy': 'Copy last answer',
-    'replace': 'Paste answer into previous window…', 'preferences': 'Preferences',
-    'context': 'Show Hermes context', 'tools': 'List Hermes tools',
-    'compress': 'Compress this conversation', 'help': 'Hermes commands',
-    'expand': 'Open in a window or collapse', 'shortcuts': 'Keyboard shortcuts',
+    'selection': 'Attach Selected Text', 'clipboard': 'Attach Clipboard Text',
+    'attach': 'Choose Files', 'screen': 'Capture Screen', 'window': 'Attach Window Title',
+    'history': 'Search Chats', 'new': 'New Chat',
+    'pin': 'Pin Window', 'open': 'Open App', 'find': 'Find a Local File',
+    'calc': 'Calculate', 'skill': 'Choose a Hermes Skill', 'copy': 'Copy Last Answer',
+    'replace': 'Paste Answer…', 'preferences': 'Preferences',
+    'context': 'Show Hermes Context', 'tools': 'List Hermes Tools',
+    'compress': 'Compress This Chat', 'help': 'Hermes Commands',
+    'expand': 'Switch Window Mode', 'shortcuts': 'Keyboard Shortcuts',
     'about': 'About Gnopilot', 'quit': 'Quit Gnopilot',
+}
+# Other words people type for the same action.
+KEYWORDS = {
+    'screen': 'screenshot', 'clipboard': 'copied text', 'history': 'conversations recent', 'new': 'conversation',
+    'expand': 'open in a window collapse', 'open': 'application', 'pin': 'toggle',
 }
 ICONS = {
     'selection': 'edit-select-all-symbolic', 'clipboard': 'edit-paste-symbolic',
     'attach': 'mail-attachment-symbolic', 'screen': 'applets-screenshooter-symbolic',
-    'window': 'focus-windows-symbolic', 'history': 'document-open-recent-symbolic',
+    'window': 'focus-windows-symbolic', 'history': 'system-search-symbolic',
     'new': 'chat-message-new-symbolic', 'pin': 'view-pin-symbolic', 'open': 'system-run-symbolic',
     'find': 'system-search-symbolic', 'calc': 'accessories-calculator-symbolic',
     'skill': 'emoji-objects-symbolic', 'copy': 'edit-copy-symbolic', 'replace': 'edit-paste-symbolic',
@@ -85,10 +93,8 @@ def clear(box):
 
 
 class Palette:
-    def init_palette(self, root):
-        self.setup_desktop()
-        self.items = []
-        self.last_answer = ''
+    def init_library(self):
+        """What every chat shares: the chat history, installed apps and skills, and file drops."""
         self.index = History(Path(GLib.get_user_state_dir()) / 'gnopilot')
         self.imported = set()
         self.sessions = None
@@ -97,12 +103,14 @@ class Palette:
         self._apps = None
         self._app_monitor = Gio.AppInfoMonitor.get()
         self._app_monitor.connect('changed', lambda *_: setattr(self, '_apps', None))
-        self.search_id = 0
-        self.rows = []
-        self.paths = ()
-        self.notice_timer = None
-        self.saved_draft = None
         self.recent_actions = deque(maxlen=40)
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect('notify::current-drop', lambda target, _: (
+            self.root.add_css_class if target.get_current_drop() else self.root.remove_css_class)('dropping'))
+        drop.connect('drop', self.drop_files)
+        self.window.add_controller(drop)
+
+    def init_palette(self, root):
         self.note = Gtk.Label(wrap=True, xalign=0, visible=False, margin_start=20,
                               margin_end=18, margin_top=8, css_classes=['caption', 'dim-label', 'note'])
         self.results = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, margin_top=6,
@@ -139,11 +147,6 @@ class Palette:
             visible=False, css_classes=['chips-scroll'])
         root.append(self.chips_scroll)
         self.init_attachment_tools(root)
-        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
-        drop.connect('notify::current-drop', lambda target, _: (
-            root.add_css_class if target.get_current_drop() else root.remove_css_class)('dropping'))
-        drop.connect('drop', self.drop_files)
-        self.window.add_controller(drop)
 
     def notice(self, text):
         if self.notice_timer:
@@ -151,7 +154,7 @@ class Palette:
             self.notice_timer = None
         if text and text != self.note.get_label():
             self.note.remove_css_class('arrive')
-            GLib.idle_add(lambda: self.note.add_css_class('arrive') and False)
+            GLib.idle_add(bound(self, lambda: self.note.add_css_class('arrive') and False))
         self.note.set_label(text)
         self.note.set_visible(bool(text))
         if hasattr(self, 'compact_fit'):
@@ -159,7 +162,7 @@ class Palette:
         else:
             self.resize_thread()
         if text and self.capture is None:
-            self.notice_timer = GLib.timeout_add_seconds(6, self.expire, text)
+            self.notice_timer = GLib.timeout_add_seconds(6, bound(self, self.expire), text)
 
     def expire(self, text):
         self.notice_timer = None
@@ -215,7 +218,7 @@ class Palette:
             names = [n for n in names if n not in HERMES_COMMANDS and n != 'skill']
         if getattr(self, 'app_mode', False):
             names = [n for n in names if n != 'pin']
-        matches = ranked(names, query, lambda n: (n, ACTIONS[n]))
+        matches = ranked(names, query, lambda n: (n, ACTIONS[n], KEYWORDS.get(n, n)))
         remote = [] if self.local_only else [
             ('/' + name, self.backend.driver.name, lambda n=name: self.agent_command(n), 'go-up-symbolic', None)
             for name in self.backend.status.commands
@@ -380,7 +383,7 @@ class Palette:
         elif name == 'find':
             self.show_rows([], empty='Searching…' if query else 'Type a file name, such as notes in downloads')
             if query:
-                GLib.timeout_add(220, self.search_files, self.search_id, query)
+                GLib.timeout_add(220, bound(self, self.search_files), self.search_id, query)
         elif name == 'history':
             if self.sessions is None:
                 self.show_rows([], empty='Loading conversations…')
@@ -441,7 +444,7 @@ class Palette:
             if self.search_id == token:
                 self.show_rows([], empty=error)
         root = self.settings.capture.files_root or None
-        background(lambda: files(query, root), found, failed)
+        background(lambda: files(query, root), bound(self, found), bound(self, failed))
 
     def open_path(self, path):
         executable = path.is_file() and os.access(path, os.X_OK)
@@ -494,10 +497,13 @@ class Palette:
                 self.notice(rows)
 
         if force or backend.process:
-            if not backend.list_sessions(listed) and force:
+            if not backend.list_sessions(bound(self, listed)) and force:
                 self.notice("Already refreshing conversations…")
 
     def restore(self, item):
+        if (there := self.tab_with(item)) not in (None, self.chat):
+            self.select_tab(there)  # Already open in another tab.
+            return True
         if self.navigation_blocked("switching chats"):
             return False
         if item['instance'] != self.backend.instance_id or self.local_only:
@@ -509,7 +515,7 @@ class Palette:
         self.active_space = self.chat_space(item)
         self._space_context_sent = True
         self.update_space_ui()
-        self.set_title(item.get('title') or 'Previous conversation')
+        self.set_title(item.get('title') or UNTITLED)
         self.busy = True
         self.sent = ''
         self.saved_draft = draft
@@ -572,6 +578,10 @@ class Palette:
             if not (self.app_mode and hasattr(self, "workspace_browse")):
                 return False
             self.workspace_browse()
+        elif action in ('newtab', 'closetab', 'reopentab'):
+            if not self.app_mode:
+                return False
+            {'newtab': self.new_tab, 'closetab': self.close_tab, 'reopentab': self.reopen_tab}[action]()
         elif action == 'pin' and self.app_mode:
             # Pin belongs to the compact launcher; never consume the key in the app window.
             return False

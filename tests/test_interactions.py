@@ -87,8 +87,8 @@ class Headless(unittest.TestCase):
                 self.assertNotIn(accel, seen, f"{label} duplicates {seen.get(accel)}")
                 seen[accel] = label
         browse_accel = Gtk.accelerator_parse("<Ctrl>p")[1:]
-        self.assertEqual(seen.get(browse_accel), "Browse files")
-        self.assertIn("Pin window", seen.values())
+        self.assertEqual(seen.get(browse_accel), "Browse Files")
+        self.assertIn("Pin Window", seen.values())
 
     def test_phases_are_static(self):
         # Status text is derived from events, never chosen at random.
@@ -617,7 +617,9 @@ def gui():
             for button in approval_buttons:
                 assert button.get_visible() and bottom(button) <= height + 0.5, button.get_label()
             assert app.status_phase[0] == "approval" and app.permissions.get_visible()
-            assert "Alt+D" in app.status.get_label() and "approval" in app.last_announcement
+            assert "permission" in app.status.get_label() and "Alt+D" in app.last_announcement
+            tips = [button.get_tooltip_text() for button in app.permissions.get_last_child()]
+            assert tips == ["Deny (Alt+D)", "Allow Once (Alt+L)"]
             assert focused(app.editor), "approval must not steal focus"
             focus = app.window.get_focus()
             assert not isinstance(focus, Gtk.Button)
@@ -757,14 +759,12 @@ def gui():
                 yield
             assert app.window.get_width() > app.launcher_width, app.window.get_width()
             assert len(app.start_buttons) == 4
-            for button in app.start_buttons:
-                first = button.get_child().get_first_child()
-                assert isinstance(first, Gtk.Label), "start cards are label-only buttons"
-                assert button.get_property("accessible-role") == Gtk.AccessibleRole.BUTTON
-                child = first
-                while child:
-                    assert not isinstance(child, Gtk.Image), "start cards are label-only buttons"
-                    child = child.get_next_sibling()
+            for row in app.start_buttons:
+                assert isinstance(row, Adw.ActionRow) and row.get_activatable() and row.get_title()
+            for _ in range(20):  # The app puts focus back within 400 ms of expanding.
+                if focused(app.editor):
+                    break
+                yield
             assert focused(app.editor), "App Mode expansion dropped editor focus"
             assert not app.inner.get_show_sidebar(), "empty context panel should stay closed by default"
             app.app_layout.set_collapsed(True)
@@ -914,7 +914,7 @@ def gui():
                 assert app.chat_list.get_selected_row().session == app.sessions[-1]
             app._agent_filter = "agy"
             app.draw_chats()
-            assert app.chat_list.get_row_at_index(1) is None and app.chats_title.get_subtitle()
+            assert app.chat_list.get_row_at_index(1) is None and app.filter_label.get_label() != "All Agents"
             app._agent_filter = None
             # New Chat from the sidebar button offers Undo; Ctrl+Z outside the draft must not steal it.
             app.fill("Sidebar draft")
@@ -952,7 +952,7 @@ def gui():
             app.buffer.select_range(app.buffer.get_iter_at_offset(0), app.buffer.get_iter_at_offset(5))
             assert not press(Gdk.KEY_c, ctrl)
             # Preferences rows work after the dialog closes: Keyboard shortcuts opens Shortcuts,
-            # and Agents and models keeps the normal app window size.
+            # and Agents and Models keeps the normal app window size.
             normal_size = (app.window.get_width(), app.window.get_height())
             assert normal_size[0] > app.launcher_width and normal_size[1] > 480, normal_size
             app.preferences()
@@ -960,7 +960,7 @@ def gui():
                 yield
             dialog = app.window.get_visible_dialog()
             assert isinstance(dialog, Preferences)
-            activate_row(dialog, "Keyboard shortcuts")
+            activate_row(dialog, "Keyboard Shortcuts")
             for _ in range(6):
                 yield
             assert app._shortcuts_dialog is not None and app._shortcuts_dialog.get_visible()
@@ -974,7 +974,7 @@ def gui():
                 yield
             dialog = app.window.get_visible_dialog()
             assert isinstance(dialog, Preferences)
-            activate_row(dialog, "Agents and models")
+            activate_row(dialog, "Agents and Models")
             for _ in range(8):
                 yield
             assert app.app_mode and app.agent_dialog is not None and app.agent_dialog.get_visible()
@@ -997,7 +997,7 @@ def gui():
                 yield
             prefs = app._preferences_dialog
             assert isinstance(prefs, Preferences) and prefs.get_visible()
-            activate_row(prefs, "Keyboard shortcuts")
+            activate_row(prefs, "Keyboard Shortcuts")
             for _ in range(6):
                 yield
             assert app._shortcuts_dialog is not None and app._shortcuts_dialog.get_visible()
@@ -1012,7 +1012,7 @@ def gui():
                 yield
             prefs = app._preferences_dialog
             assert isinstance(prefs, Preferences) and prefs.get_visible()
-            activate_row(prefs, "Agents and models")
+            activate_row(prefs, "Agents and Models")
             for _ in range(10):
                 yield
             assert app.app_mode and app.agent_dialog is not None and app.agent_dialog.get_visible()
