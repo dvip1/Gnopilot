@@ -27,7 +27,7 @@ frame _answer_chunks _turn_chunks _replay_role _replay_chunks _button_state syst
 chat_name _agent_workspace _workspace_probe _workspace_confirmed backend local_only _project_votes
 _space_context_sent _space_snapshot active_space _workspace_explicit_cwd _workspace_is_replay
 _workspace_cwd _no_project
-answer answer_ready approvals asked denied tools busy failed generation follow unseen grow_pending
+answer answer_ready approvals asked denied tools subagent_groups busy failed generation follow unseen grow_pending
 last_announcement last_answer latest_actions latest_paste edit_prompt response sent sent_items
 items chat_items saved_draft undo _undoing live_run progress status status_icon status_phase
 slumped caught catch_timer oops_timer escape_timer notice_timer mic_timer record_timer
@@ -40,6 +40,7 @@ agent_button agent_icon agent_label agent_thinking_label space_button space_butt
 note results panel empty_result controls enter_label attach_hint reveal chips chips_scroll suggestions
 offer_button offer_extra offer_handler offer_extra_handler undo_bar undo_button
 empty_chat empty_title empty_detail hero start_buttons start_list project_list
+shell_mode shell_runs shell_mark shell_hint shell_hint_label _shell_at _shell_typing _shell_filling
 """.split()
 
 _generations = itertools.count(1)
@@ -55,9 +56,11 @@ class Chat:
         self.page = None       # Its Adw.TabPage, once the window has one.
         self.closed = False
         self.unread = False    # A reply finished here while another tab was on screen.
+        self.ran = False       # The same for a command of the user's.
         self.saved = None      # The session to load when this tab is first opened.
         self.shown = None      # What its tab says now.
         self.listed = False    # The sidebar knows about the turn that is running.
+        self.woken = False     # The agent started the running turn by itself.
         self.new_tab = False   # Opened as a new tab, so its empty page offers projects.
         self.state = {name: None for name in (
             "frame", "_replay_role", "_button_state", "_agent_workspace", "_workspace_probe", "_project_votes",
@@ -69,10 +72,11 @@ class Chat:
         self.state.update(dict.fromkeys((
             "system_hint", "_instructions_sent", "_workspace_confirmed", "local_only", "_space_context_sent",
             "_workspace_is_replay", "answer_ready", "busy", "failed", "unseen", "grow_pending", "_undoing",
-            "slumped", "recording", "voice_hold", "_no_project"), False))
+            "slumped", "recording", "voice_hold", "_no_project", "shell_mode", "_shell_filling"), False))
         self.state.update(chat_name="", last_answer="", sent="", follow=True, _workspace_explicit_cwd=True,
-                          approvals={}, tools={}, denied=set(), items=[], chat_items=[], sent_items=[],
+                          approvals={}, tools={}, subagent_groups={}, denied=set(), items=[], chat_items=[], sent_items=[],
                           _answer_chunks=[], _turn_chunks=[], _replay_chunks=[], rows=[], paths=(),
+                          shell_runs=[], _shell_at=None, _shell_typing="",
                           search_id=0, generation=next_generation())
 
 
@@ -138,11 +142,12 @@ def state_icon(state):
     return Gio.BytesIcon.new(GLib.Bytes.new(svg.encode()))
 
 
-STATES = {"ask": "Needs your permission", "work": "Working", "new": "New reply", "": ""}
+STATES = {"ask": "Needs your permission", "work": "Working", "run": "Running a command", "new": "New reply",
+          "ran": "Command finished", "": ""}
 
 
 def state_mark(state):
-    if state == "work":
+    if state in ("work", "run"):
         return Adw.Spinner(width_request=16, height_request=16)
     return Gtk.Image(gicon=state_icon(state), pixel_size=16)
 
@@ -215,7 +220,8 @@ class Tabs:
         self.tab_count = Adw.TabButton(view=self.tab_view, visible=False, tooltip_text="Open Chats")
         self.tab_count.connect("clicked", lambda *_: self.show_open_chats())
         for name, callback in (("tab-new", self.new_tab), ("tab-reopen", self.reopen_tab),
-                               ("tab-folder", self._open_tab_folder), ("tab-close-others", self._close_other_tabs),
+                               ("tab-folder", self._open_tab_folder), ("tab-terminal", self._open_tab_terminal),
+                               ("tab-close-others", self._close_other_tabs),
                                ("tab-close", lambda: self.close_tabs([self._menu_chat or self.front]))):
             self.menu_action(name, callback)
         show = Gio.SimpleAction.new("show-chat", GLib.VariantType.new("u"))
@@ -223,7 +229,7 @@ class Tabs:
         self.add_action(show)
         menu = Gio.Menu()
         for rows in ((("_New Tab", "tab-new", "newtab"), ("_Reopen Closed Tab", "tab-reopen", "reopentab")),
-                     (("_Open Folder", "tab-folder", None),),
+                     (("_Open Folder", "tab-folder", None), ("Open in _Terminal", "tab-terminal", None)),
                      (("Close _Other Tabs", "tab-close-others", None), ("_Close", "tab-close", "closetab"))):
             section = Gio.Menu()
             for text, action, key in rows:
@@ -323,7 +329,7 @@ class Tabs:
         # A click in the old tab may have led here; what follows is meant for the new one.
         self._inside[:] = [chat if c is old else c for c in self._inside]
         with self.inside(chat):
-            chat.unread = False
+            chat.unread = chat.ran = False
             if not self.app_mode:
                 self.clamp.set_child(None)
                 self.root.remove_css_class("app")
@@ -377,17 +383,28 @@ class Tabs:
         chats = [chat for chat in chats if chat in self.chats]
         if not chats:
             return
-        busy = [chat for chat in chats if chat.state["busy"]]
+        helpers = {}
+        for chat in chats:
+            with self.inside(chat):
+                helpers[chat] = 0 if self.busy else self.running_subagents()
+        busy = [chat for chat in chats if chat.state["busy"] or chat.state["shell_runs"] or helpers[chat]]
         if not busy:
             self._close_now(chats)
             return
         if len(busy) == 1:
             with self.inside(busy[0]):
                 place = self._tab_place()
-                body = (f"{driver_name(self.backend.instance_id)} is still working"
-                        + (f" in {place}" if place else "") + ". The chat stays in the sidebar.")
+                count = helpers[busy[0]]
+                what = (f"{driver_name(self.backend.instance_id)} is still working" if self.busy else
+                        f"{count} subagent{' is' if count == 1 else 's are'} still working" if count else
+                        "A command is still running")
+                body = (what
+                        + (f" in {place}" if place else "") + "."
+                        # Commands alone make no saved chat.
+                        + (" The chat stays in the sidebar." if self.backend.session or self.busy else ""))
         else:
-            body = f"{len(busy)} chats are still working. They stay in the sidebar."
+            saved = all(chat.state["busy"] or chat.state["backend"].session for chat in busy)
+            body = f"{len(busy)} chats are still working." + (" They stay in the sidebar." if saved else "")
         alert = Adw.AlertDialog(heading="Stop and Close?", body=body, prefer_wide_layout=True)
         alert.add_response("cancel", "Cancel")
         alert.add_response("close", "Stop and Close")
@@ -441,6 +458,7 @@ class Tabs:
                     GLib.source_remove(source)
                     chat.state[name] = None
             chat.closed = True
+            self.end_shell()
             self.backend.close()
             if self.visual_bridge:
                 self.visual_bridge.close()
@@ -472,6 +490,10 @@ class Tabs:
         with self.inside(self._menu_chat or self.front):
             self.open_chat_folder()
 
+    def _open_tab_terminal(self):
+        with self.inside(self._menu_chat or self.front):
+            self.open_terminal()
+
     # What each tab says
 
     def tab_state(self, chat):
@@ -479,7 +501,9 @@ class Tabs:
             return "ask"
         if chat.state["busy"]:
             return "work"
-        return "new" if chat.unread else ""
+        if chat.state["shell_runs"]:
+            return "run"
+        return "new" if chat.unread else "ran" if chat.ran else ""
 
     def _tab_place(self):
         """The topic or project of the chat in use, or None when it has none."""
@@ -522,9 +546,9 @@ class Tabs:
             chat.shown = name, tip, state
             chat.page.set_title(name)
             chat.page.set_tooltip(GLib.markup_escape_text(tip))
-            chat.page.set_loading(state == "work")
-            chat.page.set_icon(state_icon(state) if state in ("ask", "new") else None)
-            chat.page.set_needs_attention(state in ("ask", "new"))
+            chat.page.set_loading(state in ("work", "run"))
+            chat.page.set_icon(state_icon(state) if state in ("ask", "new", "ran") else None)
+            chat.page.set_needs_attention(state in ("ask", "new", "ran"))
         self._sync_tab_banner(places)
         shown = tuple((self._session_of(chat), self.tab_state(chat)) for chat in places)
         if shown != self._tabs_shown:

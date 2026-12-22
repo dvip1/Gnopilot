@@ -26,6 +26,8 @@ from .const import COMPACT_MIN_HEIGHT
 from .agents import PROVIDER_PREFIX, driver_name
 from .appmode import TIGHTEN_BELOW, AppMode, recenter_niri
 from .settings import Settings, settings_path
+from .shell import kill_all, strip_shell_output
+from .shell_ui import SHELL_CSS, Shell
 from .shortcuts import CAPTURES, SCHEMA as SHORTCUT_SCHEMA, action_tip, configured, global_bindings
 from .desktop import Desktop, home_path, keycap
 from .palette import Palette, ACTIONS, ICONS, SEARCH, HERMES_COMMANDS, UNTITLED
@@ -40,6 +42,7 @@ from .spaces import (
 )
 from .sidebar import Sidebar
 from .spaces_ui import SpacesUI
+from .subagents_ui import Subagents
 from .tabs import ChatEditor, Tabs, bound, in_front, install, next_generation
 from .workspace_tracking import workspace_prompt
 
@@ -122,6 +125,9 @@ button.done { color: var(--success-color); }
 .activity title > expander { opacity: var(--dim-opacity); }
 .activity-line { margin-left: 6px; }
 .activity-body { padding-top: 6px; }
+.subagent-card { padding: 12px; }
+.subagent-card > button { margin: 0 0 -4px -10px; }
+.subagent-note { padding: 12px; }
 .activity-list row.action { min-height: 0; }
 .activity-list row.action row.header, .activity-list row.action row.header box.header { min-height: 44px; }
 .tool-content { padding: 10px 12px; }
@@ -208,6 +214,9 @@ button.done { color: var(--success-color); }
 /* App window: a reading column with a floating composer */
 .app .thread { padding: 18px 24px 24px 24px; }
 .app .composer { margin: 0 24px 18px 24px; padding: 8px 10px; }
+/* In line with the composer's card: 12px of their own margin, and the rest here. */
+.app .chips-scroll { margin: 0 10px 0 12px; }
+.app .suggestions { margin: 0 12px 8px 12px; }
 .app .permission { margin: 0 24px 12px 24px; }
 .side-heading { margin: 14px 6px 4px 6px; }
 /* Sidebar: libadwaita's 6px gutter (header buttons, row inset) with 12px headings */
@@ -375,7 +384,8 @@ def strip_instructions(text):
     return head if found else text
 
 
-class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onboarding, SpacesUI, Tabs):
+class Launcher(Adw.Application, Shell, Desktop, Palette, Answers, AppMode, Sidebar, Onboarding, SpacesUI, Tabs,
+               Subagents):
     def __init__(self):
         super().__init__(application_id="io.github.Gnopilot", flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.initial_request = None
@@ -656,7 +666,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
     def build(self):
         display = Gdk.Display.get_default()
         css = Gtk.CssProvider()
-        css.load_from_string(CSS + companion.CSS)
+        css.load_from_string(CSS + companion.CSS + SHELL_CSS)
         Gtk.IconTheme.get_for_display(display).add_search_path(str(companion.ICONS))
         Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         monitors = display.get_monitors()
@@ -685,6 +695,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.app_mode = False
         self.setup_desktop()
         self.init_library()
+        self.init_shell()
         self.init_agents()
         self.init_spaces_ui()
         self.build_chat()
@@ -775,6 +786,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.slash.append(keycap("/", dim=False))
         self.slash.append(Gtk.Label(label="Actions"))
         placeholder.append(self.slash)
+        self.build_shell(line, placeholder)
         overlay.add_overlay(placeholder)
         line.append(overlay)
         bar.append(self.build_tools())
@@ -921,11 +933,12 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         start = not (self.history.get_visible() or self.reveal.get_reveal_child()
                      or self.busy or self.recording or self.items)
         # Show the subtle "/ actions" hint whenever the composer is empty and idle, including on first open.
-        show_slash = (empty and not self.busy and not self.recording
+        show_slash = (empty and not self.busy and not self.recording and not self.shell_mode
                       and not self.history.get_visible() and not self.reveal.get_reveal_child())
         if self.slash.get_visible() != show_slash:
             self.slash.set_visible(show_slash)
-        show_hint = empty and not self.recording
+        show_hint = empty and not self.recording and not self.shell_mode
+        self.shell_hint.set_visible(empty and not self.recording and self.shell_mode)
         if self.hint.get_visible() != show_hint:
             self.hint.set_visible(show_hint)
         if start != self.root.has_css_class("starting"):
@@ -1000,7 +1013,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
                 if answer is not None:
                     self.thread_selection.select_all(answer)
                     return True
-        if self.quick_key(key, mods):
+        if self.shell_key(key, modifiers) or self.quick_key(key, mods):
             return True
         # While set_app_mode() reparents the composer, GTK can briefly focus None or a toolbar button.
         # Forward immediate typing to the editor so Ctrl+E never drops early characters.
@@ -1145,6 +1158,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
 
     def reset(self, *, _for_restore=False):
         self.expire_undo()
+        self.end_shell()
         if self.visual_bridge:
             self.visual_bridge.cancel()
         self.card_host.stop()
@@ -1214,6 +1228,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.catch_context()
         self.permissions.hide()
         self.tools = {}
+        self.subagent_groups = {}
         self.denied = set()  # Tool calls the user refused; agents report those as plain failures.
         self.asked = None  # When the oldest waiting permission request appeared.
         self.edit_prompt = None
@@ -1234,7 +1249,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.refresh()
         self.update_welcome()
         empty = self.buffer.get_char_count() == 0
-        state = (self.busy, empty, self.reveal.get_reveal_child())
+        state = (self.busy, empty, self.reveal.get_reveal_child(), self.shell_mode)
         if state != self._button_state:
             self._button_state = state
             self.button.set_sensitive(self.busy or not empty)
@@ -1250,6 +1265,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             else:
                 self.button.remove_css_class("busy")
                 self.button.add_css_class("suggested-action")
+            self.shell_button()
 
         self.palette_button()
         self.update_suggestions()
@@ -1284,22 +1300,36 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         self.editor.grab_focus()
 
     def scroll_end(self, *_):
-        if self.follow:
-            self.adj.set_value(max(0, self.adj.get_upper() - self.adj.get_page_size()))
+        end = max(0, self.adj.get_upper() - self.adj.get_page_size())
+        if self.follow and end != self.adj.get_value():
+            self.adj.set_value(end)
+            # This often runs while GTK is laying the thread out, which then keeps the old position.
+            GLib.idle_add(self.history.get_child().queue_allocate)
 
     def stop(self):
         if self.busy:
             self._workspace_probe = None
             self.failed = True
             self.set_status("stopping")
-            self.approvals.clear()
+            self.drop_approvals()
             self.queue_tabs()
             self.show_permission()
             if self.visual_bridge:
                 self.visual_bridge.cancel()
             self.backend.cancel()
+        else:
+            self.stop_command()
+
+    def drop_approvals(self):
+        """The turn is over. A subagent in the background may still be waiting for its answer."""
+        for key in [key for key in self.approvals
+                    if not str(key[-1]).startswith("background-") or key not in self.backend.permissions]:
+            del self.approvals[key]
 
     def action(self):
+        if self.shell_mode and self.buffer.get_char_count():
+            self.run_shell()
+            return
         if self.busy:
             self.stop()
             return
@@ -1313,9 +1343,11 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         if text.startswith("=") or word[1:] in SEARCH and text.startswith("/"):
             self.notice("Choose a local result or refine your search.")
             return
-        if self.items and word.startswith("/") and word[1:] in HERMES_COMMANDS:
-            self.notice("Remove attachments before running a Hermes command.")
-            return
+        if word.startswith("/") and word[1:] in HERMES_COMMANDS:
+            if self.own_items():
+                self.notice("Remove attachments before running a Hermes command.")
+                return
+            self.drop_outputs()
         if text.startswith("/") and text[1:] in ACTIONS:
             self.run_action(text[1:])
             return
@@ -1358,6 +1390,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         if not self.backend.used:
             self.name_chat(text)
         self.sent = text
+        self.chat.woken = False
         self.chat.listed = False
         self.response = None
         self.tools = {}
@@ -1516,7 +1549,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         if self.busy or self.recording or self.reveal.get_reveal_child():
             self.notice("Finish the current action first.")
             return
-        if (self.input() or self.items) and (self.input() != self.sent or self.items != self.sent_items):
+        outputs, items = self.output_items(), self.own_items()
+        if (self.input() or items) and (self.input() != self.sent or items != self.own_items(self.sent_items)):
             self.notice("Clear your draft and attachments to reuse the last prompt.")
             return
         if retry and self.tools and not confirmed:
@@ -1532,7 +1566,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             confirm.connect("closed", lambda *_: self.dialog_closed(confirm))
             confirm.present(self.window)
             return
-        self.items = self.sent_items[:]
+        self.items = (self.sent_items + [item for item in outputs if item not in self.sent_items])[:8]
         self.draw_chips()
         self.fill(self.sent)
         if retry:
@@ -1550,7 +1584,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if self.edit_prompt:
                 self.edit_prompt.show()
             # A failed reply carries its own Retry, unless actions may already have run.
-            if not failed and not self.backend.outcome_unknown:
+            if not failed and not self.backend.outcome_unknown and not self.chat.woken:
                 self.latest_actions.append(icon_button("view-refresh-symbolic", "Retry",
                                                        lambda *_: self.reuse_prompt(True)))
         if self.latest_actions.get_first_child():
@@ -1574,7 +1608,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         action = None
         if unknown and not self.backend.instance_id.startswith(PROVIDER_PREFIX):
             action = ("Review Changes", self.review_changes)
-        elif was_busy and self.sent and not unknown and self.backend.status.auth != "unauthenticated":
+        elif was_busy and self.sent and not self.chat.woken and not unknown and self.backend.status.auth != "unauthenticated":
             action = ("Retry", lambda: self.reuse_prompt(True))
         if action:
             button = Gtk.Button(label=action[0], valign=CENTER, focus_on_click=False)
@@ -1624,9 +1658,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if self.last_answer:
                 self.add(self.copy_bar(self.last_answer))
                 self.last_answer = ""
+            text, outputs = strip_shell_output(text)
             prompt = strip_hint(strip_space_hint(text)).removesuffix(CARD_HINT).removesuffix(LEGACY_HINT)
             prompt = strip_instructions(strip_visual_hint(prompt))
-            message = self.bubble(prompt)
+            message = self.bubble(prompt, outputs)
             if not self.chat_name and self.title_label.get_label() == UNTITLED:
                 self.name_chat(prompt)
         else:
@@ -1670,7 +1705,9 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if text:
                 self._replay_chunks.append(text)
         elif kind == "offline":
-            self.update_pip()
+            self.drop_approvals()
+            self.show_permission()
+            self.queue_tabs()
             self.thread.append(label(value, "dim-label", "arrive"))
             self.hint.set_label("Start a new conversation…")
         elif kind == "ready":
@@ -1687,8 +1724,20 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
                 self.workspace.refresh_subagents()
         elif kind == "subagent":
             if getattr(self, "workspace", None) is not None:
-                provider, parent_session, payload = value
-                self.workspace.ingest_subagent(provider, parent_session, payload)
+                self.subagent_event(value)
+        elif kind == "subagents_over":
+            for record in self.workspace.end_subagents(*value) if getattr(self, "workspace", None) is not None else ():
+                if record.subagent_id in self.subagent_groups:
+                    self.subagent_groups[record.subagent_id].update(record)
+            self.drop_approvals()
+            self.show_permission()
+            self.queue_tabs()
+        elif kind == "withdrawn":
+            if self.approvals.pop(value, None):
+                self.show_permission()
+                self.queue_tabs()
+        elif kind == "wake":
+            self.wake()
         elif kind == "thinking":
             phase = self.status_phase[0] if self.busy and self.status_phase else None
             if phase and phase not in ("approval", "stopping", "thinking") and not self.approvals:
@@ -1731,7 +1780,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.approvals[ident] = call
             self.queue_tabs()
             self.show_permission()
-            self.set_status("approval")
+            if self.busy:
+                self.set_status("approval")
             self.announce_approval(call)
             self.inform("Agent Needs Your Approval", self.window.pip_state)
         elif kind in ("done", "error"):
@@ -1744,7 +1794,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             self.queue_tabs()
             self.slumped = self.failed
             self.disarm_escape()
-            self.approvals.clear()
+            self.drop_approvals()
             self.show_permission()
             self.slump(self.failed)
             title = "Agent Encountered an Error" if kind == "error" else "Agent Finished"
@@ -1825,7 +1875,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
                             on_undo=revert_readme,
                         )
             self.update_space_ui()
-            if was_busy and kind == "error" and self.sent and not self.backend.outcome_unknown and not self.buffer.get_char_count() and not self.items:
+            if (was_busy and kind == "error" and self.sent and not self.chat.woken and not self.backend.outcome_unknown
+                    and not self.buffer.get_char_count() and not self.own_items() and not self.shell_mode):
                 self.reuse_prompt(False)
             self.changed()
             self.draw_context()
@@ -1851,6 +1902,8 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             call = {**call, **{k: v for k, v in entry[1].data.items() if v}}
         always_only = self.backend.permission_scope(ident) == "always"
         title, caption = self.permission_text(call, always_only)
+        if asker := call.get("subagent"):
+            caption = f"Asked by the subagent “{asker}”" + (f", {caption[:1].lower()}{caption[1:]}" if caption else "")
         head = Gtk.Box(spacing=12)
         # Pip already shows the attention mood in the composer, so the card uses the plain warning icon.
         head.append(Gtk.Image(icon_name="dialog-warning-symbolic", valign=CENTER, css_classes=["warning"]))
@@ -2024,6 +2077,10 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
         """Explain, and return True, when switching now could lose or misdirect input."""
         if self.busy:
             reason = "Finish the current request"
+        elif self.shell_runs:
+            reason = "Stop the running command"
+        elif self.running_subagents():
+            reason = "Stop the running subagents or let them finish"
         elif self.recording:
             reason = "Finish dictating"
         elif self.capture is not None:
@@ -2081,10 +2138,12 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
     def draw_chips(self, added=False):
         self.expire_undo()
         Desktop.draw_chips(self, added)
+        self.sync_outputs()
 
     def remove_item(self, button, item):
         self.expire_undo()
         Desktop.remove_item(self, button, item)
+        self.sync_outputs()
 
     def do_shutdown(self):
         if self._idle_warm_timer is not None:
@@ -2101,6 +2160,7 @@ class Launcher(Adw.Application, Desktop, Palette, Answers, AppMode, Sidebar, Onb
             if self.app_mode:
                 self.save_app_size()
         self.stop_refresh()
+        kill_all()
         for _ in self.each_chat():
             self.backend.close()
         Adw.Application.do_shutdown(self)

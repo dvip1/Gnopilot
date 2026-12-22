@@ -1,12 +1,15 @@
 """Native Claude Code stream-JSON transport (the protocol used by its Agent SDK)."""
 import asyncio
+from datetime import datetime
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import uuid
 
 from .agents import mapping, records
+from .claude_subagents import STATUS, TOOLS, ClaudeSubagents, report_text, saved_agents, saved_messages
 from .const import AGENT_TIMEOUT, MAX_LINE, CHATS_LISTED
 from .native_agent import AgentError, Disconnected, NativeAgent, Wire, iso_date, mcp_config, option, prompt_blocks, system_append
 
@@ -14,7 +17,15 @@ from .native_agent import AgentError, Disconnected, NativeAgent, Wire, iso_date,
 TOOL_KINDS = {"Read": "read", "NotebookRead": "read", "Grep": "search", "Glob": "search", "LS": "search",
               "Edit": "edit", "Write": "edit", "MultiEdit": "edit", "NotebookEdit": "edit",
               "Bash": "execute", "WebFetch": "fetch", "WebSearch": "fetch"}
+STALE_RESULT = 3  # Seconds a queued prompt has to start its own turn, less than the app waits after Stop.
 MODES = {"default": "Ask before changes", "acceptEdits": "Auto-accept edits", "plan": "Plan only"}
+
+
+def unix_time(text):
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (TypeError, ValueError):
+        return 0
 
 
 def transcript_entries(path):
@@ -71,6 +82,9 @@ class ClaudeAgent(NativeAgent):
         self.commands = []
         self.prompt_sent = False
         self.interrupt_sent = False
+        self.children = ClaudeSubagents(self.subagent, TOOL_KINDS)
+        self.stale = False  # Another turn ended while the prompt was waiting.
+        self.heard = 0  # Counts the parent agent's own messages.
 
     async def check_account(self):
         proc = await asyncio.create_subprocess_exec(self.binary, "auth", "status", "--json",
@@ -100,7 +114,7 @@ class ClaudeAgent(NativeAgent):
             await proc.wait()
             raise Disconnected from None
         self.version = raw.decode(errors="replace").split(" ")[0].strip()
-        return self.capabilities(self.version, self.auth)
+        return self.capabilities(self.version, self.auth, subagents=True)
 
     async def check_login(self):
         if self.auth != "authenticated":
@@ -155,6 +169,9 @@ class ClaudeAgent(NativeAgent):
         if self.wire:
             await self.wire.close()
             self.wire = None
+            for ident in self.children.running():  # They ran inside the process that just ended.
+                self.children.report(ident, status="interrupted")
+            self.rest()
         if self.mcp_file:
             self.mcp_file.cleanup()
             self.mcp_file = None
@@ -229,15 +246,19 @@ class ClaudeAgent(NativeAgent):
         if resume and not path:
             raise AgentError("Claude Code conversation is unavailable.")
         self.persisted = bool(path)
+        self.children.reset()
         if path:
             # Render real user/assistant text from the native history on resume.
             seen = set()
+            saved = await asyncio.to_thread(saved_agents, path)
             for entry in transcript_entries(path):
                 role = entry.get("type")
                 if role not in ("user", "assistant"):
                     continue
                 message = mapping(entry.get("message"))
                 content = message.get("content")
+                if self.replay_subagents(entry, content, saved):
+                    continue
                 texts = [content] if isinstance(content, str) else [
                     block.get("text") for block in records(content) if block.get("type") == "text"]
                 for text in texts:
@@ -248,9 +269,58 @@ class ClaudeAgent(NativeAgent):
                                   new=True)
                         if len(seen) % 64 == 0:
                             await asyncio.sleep(0.01)
+            for ident in self.children.running():
+                self.children.report(ident, status="unknown")
+            self.children.when = None
         await self.open_wire(params, resume=resume)
         self.update("available_commands_update", availableCommands=self.commands)
         return {"sessionId": self.session, **self.options()}
+
+    def replay_subagents(self, entry, content, saved):
+        """Name the subagents of a loaded conversation. Their steps are read when one is opened.
+
+        True for a message that only told the parent agent about one, which nobody typed."""
+        self.children.when = unix_time(entry.get("timestamp"))
+        for block in records(content):
+            ident = block.get("id") if block.get("type") == "tool_use" else block.get("tool_use_id")
+            if block.get("type") == "tool_use" and block.get("name") in TOOLS and isinstance(ident, str):
+                self.children.launch(ident, mapping(block.get("input")))
+                if task := saved.get(ident):
+                    self.children.tasks[task] = ident
+                    self.children.report(ident, hasMore=True)
+            elif block.get("type") == "tool_result" and ident in self.children.states:
+                details = mapping(entry.get("toolUseResult"))
+                self.children.settle(ident, block, details)
+        # What a background subagent reported later is stored as a message to the parent.
+        if entry.get("type") == "user" and mapping(entry.get("origin")).get("kind") == "task-notification":
+            text = content if isinstance(content, str) else report_text(content)
+            task = re.search(r"<task-id>([\w-]+)</task-id>", text)
+            ident = self.children.tasks.get(task[1]) if task else None
+            if ident:
+                status = re.search(r"<status>(\w+)</status>", text)
+                result = re.search(r"<result>(.*)</result>", text, re.S)
+                self.children.report(ident, status=STATUS.get(status[1] if status else "", "completed"),
+                                     message=result[1].strip()[:8000] if result else "")
+            return True
+        return False
+
+    async def read_subagent(self, ident):
+        path, task = self.transcript(self.session), self.children.task_of(ident)
+        if not path or not task:
+            return
+        entries = await asyncio.to_thread(lambda: list(saved_messages(path, task)))
+        reader = ClaudeSubagents(lambda known, **fields: self.subagent(known, **fields, replay=True), TOOL_KINDS)
+        for index, entry in enumerate(entries):
+            reader.child(entry, ident, replay=True)
+            if index % 64 == 63:
+                await asyncio.sleep(0.01)
+        self.subagent(ident, hasMore=False, replay=True)
+
+    async def stop_subagent(self, ident):
+        if (task := self.children.task_of(ident)) and self.wire and ident in self.children.running():
+            await self.wire.request("stop_task", {"task_id": task}, control=True)
+            if ident in self.children.running():
+                self.children.report(ident, status="interrupted")
 
     async def close_session(self):
         if self.wire:
@@ -259,6 +329,9 @@ class ClaudeAgent(NativeAgent):
         if self.mcp_file:
             self.mcp_file.cleanup()
             self.mcp_file = None
+        self.rest()
+        self.cancel_approvals(background=True)
+        self.children.reset()
         self.session = None
 
     async def shutdown(self):
@@ -287,7 +360,8 @@ class ClaudeAgent(NativeAgent):
         return self.options()
 
     async def prompt(self, params):
-        self.prompt_sent = self.interrupt_sent = False
+        self.prompt_sent = self.interrupt_sent = self.stale = False
+        await self.quiet.wait()  # Claude Code would answer both turns with results that look alike.
         if self.restart:
             await self.open_wire(self.session_params, resume=self.persisted)
         if self.cancelled:
@@ -309,13 +383,14 @@ class ClaudeAgent(NativeAgent):
             await self.cancel()
 
     async def cancel(self):
-        if self.wire and self.prompt_id is not None and self.prompt_sent and not self.interrupt_sent:
-            self.interrupt_sent = True
+        started = self.waking or (self.prompt_id is not None and self.prompt_sent)
+        if self.wire and started and not self.interrupt_sent:
+            self.interrupt_sent = self.prompt_id is not None and self.prompt_sent
             await self.wire.request("interrupt", {}, control=True)
 
     async def approval(self, message):
         request = mapping(message.get("request"))
-        ident = message["request_id"]
+        ident, wire = message["request_id"], self.wire
         if request.get("subtype") != "can_use_tool":
             reply = {"subtype": "error", "request_id": ident, "error": "Unsupported control request"}
         else:
@@ -323,11 +398,18 @@ class ClaudeAgent(NativeAgent):
             raw = mapping(request.get("input"))
             call = {"toolCallId": str(request.get("tool_use_id") or ident),
                     "title": name, "rawInput": raw}
-            allowed = await self.approve(call)
+            asker = self.children.tasks.get(request.get("agent_id"))
+            if asker:
+                call["subagent"] = self.children.titles.get(asker) or "A subagent"
+                call["subagentId"] = asker
+            allowed = await self.approve(call, background=self.children.in_background(asker), request=ident)
+            if allowed is None:
+                return
             result = {"behavior": "allow", "updatedInput": raw} if allowed else {
                 "behavior": "deny", "message": "The user declined this action."}
             reply = {"subtype": "success", "request_id": ident, "response": result}
-        await self.wire.send({"type": "control_response", "response": reply})
+        if wire is not None and wire is self.wire:  # A restarted agent knows nothing of this question.
+            await wire.send({"type": "control_response", "response": reply})
 
     def receive(self, message):
         if message.get("_disconnected"):
@@ -337,10 +419,28 @@ class ClaudeAgent(NativeAgent):
         if kind == "control_request":
             self.launch(self.approval(message))
             return
-        if self.prompt_id is None:
+        if kind == "control_cancel_request":
+            # Its task may only be about to start, so let it get as far as asking first.
+            asyncio.get_running_loop().call_soon(lambda: self.withdraw(request=message.get("request_id")))
+            return
+        if kind == "system":
+            if message.get("subtype") == "init":  # Every turn starts with it, before the model is asked.
+                self.heard += 1
+                if self.stale:
+                    self.stale = False
+                    if self.cancelled:  # Stop only reached the turn before this one.
+                        self.interrupt_sent = False
+                        self.launch(self.cancel())
+            self.children.system(message)
             return
         if message.get("parent_tool_use_id") is not None:
+            self.children.child(message)
             return
+        if kind in ("stream_event", "assistant"):
+            self.wake()
+        if self.prompt_id is None and not self.waking:
+            return
+        self.heard += 1
         if kind == "stream_event":
             event = mapping(message.get("event"))
             if event.get("type") == "message_start":
@@ -374,6 +474,8 @@ class ClaudeAgent(NativeAgent):
                         self.text(text[len(partial):] if partial and text.startswith(partial) else text,
                                   "agent_thought_chunk" if block_kind == "thinking" else "agent_message_chunk",
                                   new=not partial or not text.startswith(partial))
+                elif block_kind == "tool_use" and block.get("name") in TOOLS:
+                    self.children.launch(block.get("id"), mapping(block.get("input")))
                 elif block_kind == "tool_use" and block.get("id") not in self.tools:
                     ident = block.get("id")
                     self.tools.add(ident)
@@ -387,12 +489,30 @@ class ClaudeAgent(NativeAgent):
                               raw=raw, kind=kind, locations=locations)
         elif kind == "user":
             for block in records(mapping(message.get("message")).get("content")):
-                if block.get("type") == "tool_result":
+                if block.get("type") == "tool_result" and block.get("tool_use_id") in self.children.states:
+                    self.children.settle(block["tool_use_id"], block, message.get("tool_use_result"))
+                elif block.get("type") == "tool_result":
                     self.tool(block.get("tool_use_id"), status="failed" if block.get("is_error") else "completed",
                               output=block.get("content"))
         elif kind == "result":
             self.persisted = bool(self.transcript(self.session))
+            if self.waking:
+                self.children.turn_over("interrupted" if self.cancelled else "unknown")
+                self.rest()
+                return
+            if mapping(message.get("origin")).get("kind") == "task-notification":
+                # A subagent finished just as the prompt was sent, and that turn ran first.
+                self.stale, self.interrupt_sent = True, False
+                self.launch(self.stale_result(self.prompt_id, self.heard))
+                return
+            self.children.turn_over("interrupted" if self.cancelled else "unknown")
             error = None
             if (message.get("is_error") or message.get("subtype") != "success") and not self.cancelled:
                 error = AgentError("Claude Code could not complete the turn.")
             self.finish(error)
+
+    async def stale_result(self, prompt, heard):
+        """The prompt's own result follows, unless Claude Code answered both in one turn."""
+        await asyncio.sleep(STALE_RESULT)
+        if self.prompt_id == prompt and self.heard == heard:
+            self.finish()

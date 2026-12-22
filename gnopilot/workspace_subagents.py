@@ -6,11 +6,15 @@ thought/reasoning content, and never claims routing or cancellation capabilities
 from dataclasses import dataclass, replace
 from pathlib import Path
 import re
+import time
 
 from .workspace_files import resolve_within_root
 
 MAX_SUBAGENTS_PER_SESSION = 200
 MAX_TEXT_LEN = 8000
+MAX_STEPS = 200
+MAX_STEP_TEXT = 4000
+STEP_KINDS = ("tool", "text", "message", "error")
 
 _COLLAB_AGENT_STATUS = {
     "pendingInit": "pending",
@@ -34,7 +38,7 @@ STATUS_LABELS = {
     "running": "Running",
     "completed": "Completed",
     "failed": "Failed",
-    "interrupted": "Interrupted",
+    "interrupted": "Stopped",
     "closed": "Closed",
     "unavailable": "Not found",
     "unknown": "Reported",
@@ -90,10 +94,36 @@ class SubagentRecord:
     result: str = ""
     last_tool: str = ""
     call_ids: tuple[str, ...] = ()
+    kind: str = ""            # The agent type it was started as, such as "Explore".
+    progress: str = ""        # What it is doing right now, in the agent's words.
+    steps: tuple = ()         # Its own messages and actions, oldest first.
+    dropped: int = 0          # Older steps left out.
+    parent_id: str = ""       # The subagent that started this one, if one did.
+    started: float = 0
+    finished: float = 0
+    tokens: int = 0
+    can_stop: bool = False
+    has_more: bool = False    # The agent can still be asked for the steps.
 
     @property
     def is_active(self):
         return self.status in ("pending", "running")
+
+    @property
+    def name(self):
+        """The title as a person would write it; some agents name a subagent "layout_checker"."""
+        text = self.title
+        if " " not in text and ("_" in text or "-" in text):
+            text = re.sub(r"[_-]+", " ", text).strip()
+        return text[:1].upper() + text[1:]
+
+    def seconds(self, now=None):
+        """How long it worked, or None when the agent never said when it started."""
+        if not self.started:
+            return None
+        if self.finished:
+            return max(0, self.finished - self.started)
+        return max(0, (now or time.time()) - self.started) if self.is_active else None
 
     @property
     def status_label(self):
@@ -106,6 +136,9 @@ class SubagentRecord:
 
 def _derive_status(event, existing_status=None):
     """Map verified provider fields to a normalized lifecycle state without guessing."""
+    if event.get("itemType") == "report":  # Already translated by the agent's own adapter.
+        status = event.get("status")
+        return status if status in STATUS_LABELS else existing_status or "unknown"
     item_type = event.get("itemType")
     if item_type == "subAgentActivity":
         mapped = _ACTIVITY_KIND_STATUS.get(str(event.get("activityKind") or ""))
@@ -131,6 +164,49 @@ def _derive_status(event, existing_status=None):
         if tool == "interruptAgent":
             return "interrupted"
     return existing_status or "unknown"
+
+
+def _clean_step(step):
+    if not isinstance(step, dict) or step.get("kind") not in STEP_KINDS:
+        return None
+    ident = step.get("id")
+    if not isinstance(ident, str) or not ident:
+        return None
+    clean = {"id": ident, "kind": step["kind"]}
+    if step["kind"] == "tool":
+        call = step.get("call")
+        if not isinstance(call, dict):
+            return None
+        clean["call"] = {key: value for key, value in call.items() if value is not None}
+    else:
+        clean["text"] = _clean_text(step.get("text"), MAX_STEP_TEXT)
+        if not clean["text"]:
+            return None
+    return clean
+
+
+def _merge_steps(existing, updates, dropped):
+    """Add new steps and complete the known ones, keeping the newest MAX_STEPS."""
+    if not isinstance(updates, list):
+        return existing, dropped
+    steps = {step["id"]: step for step in existing}
+    for update in updates[-MAX_STEPS:]:
+        step = _clean_step(update)
+        if step is None:
+            continue
+        old = steps.get(step["id"])
+        if old and "call" in old and "call" in step:
+            step["call"] = {**old["call"], **step["call"]}
+        elif step["kind"] == "tool" and not step["call"].get("title"):
+            continue  # The result of a call that was never seen.
+        steps[step["id"]] = step
+    found = tuple(steps.values())
+    extra = max(0, len(found) - MAX_STEPS)
+    return found[extra:], dropped + extra
+
+
+def _time(value, fallback):
+    return float(value) if isinstance(value, (int, float)) and value > 0 else fallback
 
 
 class SubagentStore:
@@ -187,8 +263,12 @@ class SubagentStore:
         result = message or (existing.result if existing else "")
         resolved_model = model or (existing.model if existing else "")
 
+        kind = _clean_text(event.get("agentType"), 64) or (existing.kind if existing else "")
+        given = _clean_text(event.get("title"), 160)
         title = ""
-        if agent_path:
+        if given:
+            title = " ".join(given.split())
+        elif agent_path:
             title = agent_path
         elif existing and existing.title and not existing.title.startswith("Subagent "):
             title = existing.title
@@ -202,7 +282,38 @@ class SubagentStore:
         if call_id and call_id not in call_ids:
             call_ids = (*call_ids[-15:], call_id)
 
+        steps, dropped = _merge_steps(existing.steps if existing else (), event.get("steps"),
+                                      existing.dropped if existing else 0)
+        active = status in ("pending", "running")
+        was_active = existing is not None and existing.is_active
+        live = not event.get("replay")
+        now = time.time() if live else 0
+        started = _time(event.get("startedAt"), existing.started if existing else 0) or (now if active else 0)
+        finished = _time(event.get("finishedAt"), existing.finished if existing else 0)
+        if active:
+            if existing is not None and not was_active and existing.finished and not event.get("startedAt"):
+                started = now  # It was given more work.
+            finished = 0
+        elif was_active and not finished:
+            finished = now
+        progress = _clean_text(event.get("progress"), 200) or (existing.progress if existing else "")
+
+        def kept(field, attribute):
+            value = event.get(field)
+            return value if isinstance(value, bool) else bool(existing and getattr(existing, attribute))
+
+        tokens = event.get("tokens")
         record = SubagentRecord(
+            kind=kind,
+            progress=progress if active else "",
+            steps=steps,
+            dropped=dropped,
+            parent_id=_clean_text(event.get("parentSubagentId"), 160) or (existing.parent_id if existing else ""),
+            started=started,
+            finished=finished,
+            tokens=tokens if isinstance(tokens, int) and tokens > 0 else existing.tokens if existing else 0,
+            can_stop=kept("canStop", "can_stop"),
+            has_more=kept("hasMore", "has_more"),
             provider=provider,
             parent_session=parent_session,
             subagent_id=subagent_id,
@@ -232,6 +343,14 @@ class SubagentStore:
         if not provider or not parent_session or not subagent_id:
             return None
         return self._sessions.get((provider, parent_session), {}).get(subagent_id)
+
+    def end_running(self, provider, parent_session):
+        """The agent process is gone, and its subagents with it."""
+        bucket = self._sessions.get((provider, parent_session), {})
+        for ident, record in bucket.items():
+            if record.is_active:
+                bucket[ident] = replace(record, status="interrupted", progress="", can_stop=False,
+                                        finished=time.time() if record.started else 0)
 
     def clear_session(self, provider, parent_session):
         if provider and parent_session:

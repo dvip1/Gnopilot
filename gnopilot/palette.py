@@ -22,6 +22,7 @@ ACTIONS = {
     'attach': 'Choose Files', 'screen': 'Capture Screen', 'window': 'Attach Window Title',
     'history': 'Search Chats', 'new': 'New Chat',
     'pin': 'Pin Window', 'open': 'Open App', 'find': 'Find a Local File',
+    'shell': 'Run a Command', 'terminal': 'Open in Terminal',
     'calc': 'Calculate', 'skill': 'Choose a Hermes Skill', 'copy': 'Copy Last Answer',
     'replace': 'Paste Answer…', 'preferences': 'Preferences',
     'context': 'Show Hermes Context', 'tools': 'List Hermes Tools',
@@ -32,6 +33,7 @@ ACTIONS = {
 # Other words people type for the same action.
 KEYWORDS = {
     'screen': 'screenshot', 'clipboard': 'copied text', 'history': 'conversations recent', 'new': 'conversation',
+    'shell': 'bash fish', 'terminal': 'console',
     'expand': 'open in a window collapse', 'open': 'application', 'pin': 'toggle',
 }
 ICONS = {
@@ -39,6 +41,7 @@ ICONS = {
     'attach': 'mail-attachment-symbolic', 'screen': 'applets-screenshooter-symbolic',
     'window': 'focus-windows-symbolic', 'history': 'system-search-symbolic',
     'new': 'chat-message-new-symbolic', 'pin': 'view-pin-symbolic', 'open': 'system-run-symbolic',
+    'shell': 'utilities-terminal-symbolic', 'terminal': 'utilities-terminal-symbolic',
     'find': 'system-search-symbolic', 'calc': 'accessories-calculator-symbolic',
     'skill': 'emoji-objects-symbolic', 'copy': 'edit-copy-symbolic', 'replace': 'edit-paste-symbolic',
     'preferences': 'preferences-system-symbolic', 'context': 'dialog-information-symbolic',
@@ -54,7 +57,7 @@ VERBS = {
     'screen': 'Capture', 'window': 'Attach', 'new': 'New chat', 'pin': 'Toggle pin',
     'copy': 'Copy', 'replace': 'Review paste', 'preferences': 'Open',
     'calc': 'Calculate', 'skill': 'Choose skill', 'expand': 'Switch', 'shortcuts': 'Open',
-    'about': 'Open', 'quit': 'Quit',
+    'about': 'Open', 'quit': 'Quit', 'shell': 'Type a command', 'terminal': 'Open',
 }
 
 
@@ -141,7 +144,7 @@ class Palette:
         root.append(self.reveal)
         root.append(self.note)
         self.chips = Adw.WrapBox(child_spacing=6, line_spacing=6, margin_start=12,
-            margin_end=14, margin_top=10, visible=False)
+            margin_end=14, margin_top=10, margin_bottom=2, visible=False)
         self.chips_scroll = Gtk.ScrolledWindow(child=self.chips, propagate_natural_height=True,
             hscrollbar_policy=Gtk.PolicyType.NEVER, vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
             visible=False, css_classes=['chips-scroll'])
@@ -227,15 +230,16 @@ class Palette:
             self.show_rows([('Send to agent', 'No local match', self.submit_prompt, 'go-up-symbolic')], 'Send')
             return
         self.show_rows([(ACTIONS[name], '/' + name, lambda n=name: self.run_action(n), ICONS[name],
-                          LOCAL[name][0] if name in LOCAL else None)
+                          LOCAL[name][0] if name in LOCAL else '!' if name == 'shell' else None)
                         for name in matches] + remote,
                        empty='No matching actions. Try a shorter name.')
 
     def agent_command(self, name):
-        if self.items or (self.saved_draft and self.saved_draft[0]):
+        if self.own_items() or (self.saved_draft and self.saved_draft[0]):
             self.notice("Keep the current draft or clear it before sending an agent command.")
             return
         self.leave_search()
+        self.drop_outputs()
         self.fill('/' + name)
         self.submit_prompt()
 
@@ -246,7 +250,7 @@ class Palette:
             return
         if self.busy:
             return
-        if name in HERMES_COMMANDS and (self.items or (self.saved_draft and self.saved_draft[0])):
+        if name in HERMES_COMMANDS and (self.own_items() or (self.saved_draft and self.saved_draft[0])):
             self.notice('Clear the draft and attachments before running a Hermes command.')
             return
         if name in SEARCH:
@@ -255,6 +259,7 @@ class Palette:
         self.recent_actions.appendleft(name)
         self.leave_search()
         if name in HERMES_COMMANDS:
+            self.drop_outputs()
             self.fill('/' + name)
             self.submit_prompt()
         elif name == 'new':
@@ -265,6 +270,7 @@ class Palette:
              'window': self.context, 'pin': self.pin, 'preferences': self.preferences,
              'shortcuts': self.show_shortcuts, 'about': self.show_about, 'quit': self.quit,
              'copy': self.copy_answer, 'replace': self.replace,
+             'shell': self.start_shell, 'terminal': self.open_terminal,
              'expand': lambda: self.set_app_mode(not self.app_mode)}[name]()
 
     def palette_button(self):

@@ -177,12 +177,16 @@ class NativeAgent:
         self.turn = None
         self.tasks = set()
         self.approvals = {}
+        self.askers = {}  # Question ID -> the subagent that asks and the agent's own ID for the question.
         self.serial = 0
         self.disconnected = asyncio.Event()
         self.wire = None
         self.said = False  # The current turn already has reply text.
         self.cancelled = False
         self.lifecycle = asyncio.Lock()
+        self.waking = False  # The agent started a turn by itself, usually because a subagent finished.
+        self.quiet = asyncio.Event()  # Set while no such turn is running.
+        self.quiet.set()
 
     def send(self, **message):
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False) + "\n")
@@ -234,13 +238,38 @@ class NativeAgent:
             fields["rawInput"] = raw if len(encoded) <= TOOL_OUTPUT_RANGE[1] else encoded[:TOOL_OUTPUT_RANGE[1]]
         self.update("tool_call" if initial else "tool_call_update", **fields)
 
-    async def approve(self, tool):
-        if self.cancelled or self.prompt_id is None:
+    def subagent(self, ident, /, **fields):
+        self.update("subagent_update", provider=self.name, parentSessionId=self.session, subagentId=ident,
+                    itemType="report", **fields)
+        if fields.get("status") in ("completed", "failed", "interrupted"):
+            self.withdraw(owner=ident)  # Nobody waits for its answers any more.
+
+    def wake(self):
+        """The agent goes on without a new message. Its reply is shown like any other."""
+        if not self.waking and self.prompt_id is None and self.session:
+            self.waking, self.cancelled, self.said, self.interrupt_sent = True, False, False, False
+            self.quiet.clear()
+            self.update("turn_started")
+
+    def rest(self):
+        if self.waking:
+            self.waking = False
+            self.quiet.set()
+            if self.prompt_id is None:
+                self.cancel_approvals()
+                self.update("turn_finished", stopReason="cancelled" if self.cancelled else "end_turn")
+
+    async def approve(self, tool, *, background=False, request=None):
+        """Ask the user. A subagent in the background may ask while no turn is running.
+
+        None means that the agent took the question back."""
+        if not background and (self.cancelled or (self.prompt_id is None and not self.waking)):
             return False
         self.serial += 1
-        ident = f"permission-{self.serial}"
+        ident = f"{'background' if background else 'permission'}-{self.serial}"
         future = asyncio.get_running_loop().create_future()
         self.approvals[ident] = future
+        self.askers[ident] = tool.get("subagentId"), request
         self.send(id=ident, method="session/request_permission", params={
             "sessionId": self.session, "toolCall": tool,
             "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
@@ -249,10 +278,19 @@ class NativeAgent:
             return await future
         finally:
             self.approvals.pop(ident, None)
+            self.askers.pop(ident, None)
 
-    def cancel_approvals(self):
-        for future in self.approvals.values():
-            if not future.done():
+    def withdraw(self, *, owner=None, request=None):
+        """The agent no longer needs these answers, so the app takes the questions away."""
+        for ident, future in self.approvals.items():
+            asker, asked = self.askers[ident]
+            if not future.done() and (owner is not None and asker == owner or request is not None and asked == request):
+                future.set_result(None if request is not None else False)
+                self.update("permission_withdrawn", requestId=ident)
+
+    def cancel_approvals(self, *, background=False):
+        for ident, future in self.approvals.items():
+            if not future.done() and (background or not str(ident).startswith("background-")):
                 future.set_result(False)
 
     def launch(self, coroutine):
@@ -303,7 +341,8 @@ class NativeAgent:
             future = self.approvals.get(ident)
             if future and not future.done():
                 outcome = mapping(mapping(message.get("result")).get("outcome"))
-                future.set_result(outcome.get("optionId") == "allow" and not self.cancelled)
+                future.set_result(outcome.get("optionId") == "allow"
+                                  and (not self.cancelled or str(ident).startswith("background-")))
             return
         try:
             if method == "initialize":
@@ -332,6 +371,12 @@ class NativeAgent:
                 self.cancel_approvals()
                 await self.cancel()
                 return
+            elif method in ("session/subagent_stop", "session/subagent_read"):
+                if params.get("sessionId") != self.session or not isinstance(params.get("subagentId"), str):
+                    raise AgentError("Unknown subagent.")
+                act = self.stop_subagent if method == "session/subagent_stop" else self.read_subagent
+                await act(params["subagentId"])
+                result = {}
             elif method in ("session/set_config_option", "session/set_model") and params.get("sessionId") == self.session:
                 result = await self.configure(params)
             else:
@@ -369,7 +414,7 @@ class NativeAgent:
                     self.launch(self.handle(message))
         finally:
             transport.close()
-            self.cancel_approvals()
+            self.cancel_approvals(background=True)
             for task in self.tasks:
                 task.cancel()
             await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -382,6 +427,12 @@ class NativeAgent:
 
     async def close_session(self):
         self.session = None
+
+    async def stop_subagent(self, ident):
+        raise AgentError("This subagent cannot be stopped on its own.")
+
+    async def read_subagent(self, ident):
+        """Send the steps of a subagent that a loaded conversation only named."""
 
     def receive(self, message):
         raise NotImplementedError

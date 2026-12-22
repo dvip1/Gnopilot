@@ -197,10 +197,12 @@ class AppMode:
         # After the menu itself has closed, so the two popovers never overlap.
         self.menu_action("move-chat", lambda: GLib.idle_add(self.open_space_popover, self.chat_menu))
         self.menu_action("open-folder", self.open_chat_folder)
+        self.menu_action("open-terminal", self.open_terminal)
         self.menu_action("fullscreen", self.toggle_fullscreen)
         self.menu_action("return-to-launcher", lambda: self.set_app_mode(False))
         chat.append("_Move to Topic…", "app.move-chat")
         chat.append("_Open Folder", "app.open-folder")
+        chat.append("Open in _Terminal", "app.open-terminal")
         menu.append_section(None, chat)
         menu.append_section(None, self.window_menu)
         button = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="Chat Menu")
@@ -664,7 +666,7 @@ class AppMode:
 
     def new_chat(self):
         """New Chat from the sidebar, the palette or Ctrl+N, in either layout."""
-        if self.app_mode and self.busy:
+        if self.app_mode and (self.busy or self.shell_runs or self.running_subagents()):
             self.new_tab()  # Leave the working chat alone.
             return
         if not self.start_new_chat():

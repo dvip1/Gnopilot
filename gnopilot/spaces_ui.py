@@ -341,7 +341,7 @@ class SpacesUI:
 
     def new_chat_in_space(self, space_key):
         """Start a fresh chat pre-assigned to the chosen topic/subtopic."""
-        if self.app_mode and self.busy:
+        if self.app_mode and (self.busy or self.shell_runs or self.running_subagents()):
             self.new_tab()  # Leave the working chat alone.
         elif not self.start_new_chat():
             return

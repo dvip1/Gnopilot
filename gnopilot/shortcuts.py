@@ -46,7 +46,8 @@ LOCAL = {
 # The Keyboard Shortcuts window, in reading order. "slash" opens quick actions from the composer.
 # Items are (name, title) or (name, title, subtitle); "pin" and "browse" are deliberately distinct keys.
 GROUPS = (
-    ("Compose", (("quick", "Quick Actions"), ("newline", "New Line"), ("attach", "Choose Files"),
+    ("Compose", (("quick", "Quick Actions"), ("shell", "Run a Command"), ("newline", "New Line"),
+                 ("attach", "Choose Files"),
                  ("selection", "Attach Selected Text"), ("clipboard", "Attach Clipboard Text"),
                  ("screen", "Capture Screen"), ("window", "Attach Window Title"),
                  ("voice", "Dictate While Held"))),
@@ -60,7 +61,7 @@ GROUPS = (
 )
 # Keys shown in the dialog that are handled directly by widgets instead of LOCAL.
 # GTK 4.24 renders "Escape" as Escape and "<Shift>Return" as Shift+↵ in Adw.ShortcutsItem.
-DISPLAY = {"nexttab": "<Ctrl>Tab", "newline": "<Shift>Return", "escape": "Escape"}
+DISPLAY = {"shell": "exclam", "nexttab": "<Ctrl>Tab", "newline": "<Shift>Return", "escape": "Escape"}
 QUICK = "slash"
 KEYS = {tuple(Gtk.accelerator_parse(accel)[1:]): name for name, (_, accel) in LOCAL.items()}
 KEYS[(Gdk.KEY_question, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK)] = "shortcuts"

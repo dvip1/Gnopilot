@@ -178,7 +178,7 @@ class Status:
         self.antigravity = bool(agy_meta) and not mapping(mapping(caps.get("_meta")).get("gnopilot"))
         native_meta = mapping(mapping(caps.get("_meta")).get("gnopilot"))
         self.can_catalog = native_meta.get("catalog") is True
-        self.subagents = native_meta.get("subagents") is True
+        self.subagents = native_meta.get("subagents") is True or self.antigravity
         if native_meta.get("auth") in ("authenticated", "unauthenticated", "unknown"):
             self.auth = native_meta["auth"]
         self.system_prompt_append = mapping(agy_meta.get("systemPrompt")).get("append") is True

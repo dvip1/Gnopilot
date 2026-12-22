@@ -1,7 +1,9 @@
 """Codex App Server integration using the user's existing executable and login."""
 import asyncio
+import json
 import time
 
+from .activity import describe
 from .agents import mapping, records
 from .const import TOOL_OUTPUT_RANGE
 from .native_agent import AgentError, NativeAgent, Wire, iso_date, mcp_config, option, prompt_blocks, system_append
@@ -30,6 +32,9 @@ class CodexAgent(NativeAgent):
         self.tool_outputs = {}
         self.tool_output_times = {}
         self.interrupt_sent = False
+        self.children = {}  # Thread ID of each subagent -> what is known about it.
+        self.held = None    # Messages that arrive while a prompt's turn has no ID yet.
+        self.early = {}     # Messages of threads not known to be subagents yet.
 
     async def initialize(self):
         self.wire = await Wire.open([self.binary, "app-server"], None, self.receive)
@@ -127,6 +132,8 @@ class CodexAgent(NativeAgent):
         result = await self.wire.request("thread/resume" if resume else "thread/start", request)
         thread = mapping(result.get("thread"))
         self.session = thread.get("id")
+        self.children.clear()
+        self.early.clear()
         if not self.session:
             raise AgentError("Codex did not return a conversation ID.")
         self.model = str(result.get("model") or "")
@@ -141,14 +148,17 @@ class CodexAgent(NativeAgent):
             self.update("session_info_update", title=thread.get("name") or thread.get("preview"))
         return {"sessionId": self.session, **self.options()}
 
-    def emit_subagent(self, item, *, replay=False):
-        """Translate verified Codex collabAgentToolCall / subAgentActivity items without polluting parent chat."""
+    def emit_subagent(self, item, *, replay=False, parent=""):
+        """Translate verified Codex collabAgentToolCall / subAgentActivity items without polluting parent chat.
+
+        `parent` is the subagent that sent the item, when it was not the conversation's own agent."""
         if not self.session:
             return
         kind = item.get("type")
+        nested = {"parentSubagentId": parent} if parent else {}
         if kind == "collabAgentToolCall":
             sender = item.get("senderThreadId")
-            if isinstance(sender, str) and sender and sender != self.session:
+            if isinstance(sender, str) and sender and sender != (parent or self.session):
                 return
             tool = str(item.get("tool") or "")
             call_id = str(item.get("id") or "")
@@ -174,9 +184,12 @@ class CodexAgent(NativeAgent):
                         model=model[:120],
                         message="",
                         replay=bool(replay),
+                        **nested,
                     )
                 return
             for child_id in targets:
+                if child_id == self.session:
+                    continue  # A subagent may write to the agent that started it.
                 agent_state = mapping(states.get(child_id))
                 agent_status = agent_state.get("status") if isinstance(agent_state.get("status"), str) else ""
                 message = agent_state.get("message") if isinstance(agent_state.get("message"), str) else ""
@@ -194,10 +207,12 @@ class CodexAgent(NativeAgent):
                     model=model[:120],
                     message=message[:8000],
                     replay=bool(replay),
+                    **nested,
                 )
+                self.follow_child(child_id, replay=replay)
         elif kind == "subAgentActivity":
             agent_id = item.get("agentThreadId")
-            if not isinstance(agent_id, str) or not agent_id:
+            if not isinstance(agent_id, str) or not agent_id or agent_id == self.session:
                 return
             self.update(
                 "subagent_update",
@@ -210,7 +225,84 @@ class CodexAgent(NativeAgent):
                 agentPath=str(item.get("agentPath") or "")[:160],
                 model=str(item.get("model") or "")[:120],
                 replay=bool(replay),
+                **nested,
             )
+            self.follow_child(agent_id, title=str(item.get("agentPath") or "").rsplit("/", 1)[-1], replay=replay)
+
+    def follow_child(self, thread, title="", replay=False):
+        """From now on, show what this subagent's own thread reports."""
+        if thread not in self.children:
+            self.children[thread] = {"turn": None, "active": False, "title": title}
+            if replay:
+                self.subagent(thread, hasMore=True, replay=True)
+            for method, params in self.early.pop(thread, ()):
+                self.child_message(thread, method, params)
+        elif title:
+            self.children[thread]["title"] = title
+
+    def child_message(self, thread, method, params):
+        """One notification of a subagent's own thread."""
+        child, item = self.children[thread], mapping(params.get("item"))
+        if method == "turn/started":
+            child.update(turn=mapping(params.get("turn")).get("id"), active=True)
+            self.subagent(thread, status="running", canStop=True)
+        elif method == "turn/completed":
+            turn = mapping(params.get("turn"))
+            child["active"] = False
+            status = {"completed": "completed", "interrupted": "interrupted", "failed": "failed"}.get(turn.get("status"))
+            if status:
+                error = mapping(turn.get("error")).get("message")
+                self.subagent(thread, status=status, canStop=False,
+                              message=str(error)[:8000] if status == "failed" and error else "")
+        elif method == "thread/tokenUsage/updated":
+            total = mapping(mapping(params.get("tokenUsage")).get("total")).get("totalTokens")
+            if isinstance(total, int):
+                self.subagent(thread, tokens=total)
+        elif method in ("item/started", "item/completed"):
+            if item.get("type") in ("collabAgentToolCall", "subAgentActivity"):
+                self.emit_subagent(item, parent=thread)
+            else:
+                self.child_item(thread, item, method.endswith("completed"))
+
+    def child_item(self, thread, item, complete, replay=False):
+        kind, ident = item.get("type"), item.get("id")
+        extra = {"replay": True} if replay else {}
+        if kind == "agentMessage":
+            text = item.get("text")
+            if complete and isinstance(text, str) and text.strip() and ident:
+                # The last message is the result; earlier ones only say what comes next.
+                final = item.get("phase") in (None, "final_answer")
+                self.subagent(thread, steps=[{"id": str(ident), "kind": "text", "text": text[:8000]}],
+                              **({"message": text[:8000]} if final else {}), **extra)
+        elif kind not in ("userMessage", "hookPrompt", "reasoning", "plan", "contextCompaction", "sleep", None) and ident:
+            title, status, fields = self.describe_item(item, complete)
+            output = item.get("aggregatedOutput") or item.get("result") or item.get("error")
+            call = {"toolCallId": str(ident), "title": title[:2000], "status": status, "kind": fields["kind"],
+                    "rawInput": fields["raw"] if len(str(fields["raw"])) <= 8000 else None,
+                    "locations": fields["locations"] or None}
+            if output:
+                call["rawOutput"] = (output if isinstance(output, str) else json.dumps(output))[:8000]
+            self.subagent(thread, steps=[{"id": str(ident), "kind": "tool", "call": call}],
+                          **({} if complete else {"progress": describe(call)[1]}), **extra)
+
+    async def stop_subagent(self, ident):
+        child = self.children.get(ident)
+        if child and child["active"] and child["turn"]:
+            await self.wire.request("turn/interrupt", {"threadId": ident, "turnId": child["turn"]})
+
+    async def read_subagent(self, ident):
+        if ident not in self.children:
+            return
+        try:
+            page = await self.wire.request("thread/items/list", {"threadId": ident, "limit": 100, "sortDirection": "desc"})
+            items = [mapping(entry.get("item")) for entry in reversed(records(page.get("data")))]
+        except AgentError:
+            old = await self.wire.request("thread/read", {"threadId": ident, "includeTurns": True})
+            items = [item for turn in records(mapping(old.get("thread")).get("turns"))
+                     for item in records(turn.get("items"))]
+        for item in items:
+            self.child_item(ident, item, True, replay=True)
+        self.subagent(ident, hasMore=False, replay=True)
 
     def replay_item(self, item):
         if item.get("type") == "userMessage":
@@ -255,6 +347,8 @@ class CodexAgent(NativeAgent):
     async def close_session(self):
         if self.session and self.prompt_id is None:
             session = self.session
+            self.rest()
+            self.cancel_approvals(background=True)
             self.session = None
             try:
                 await self.wire.request("thread/unsubscribe", {"threadId": session})
@@ -278,6 +372,10 @@ class CodexAgent(NativeAgent):
         return self.options()
 
     async def prompt(self, params):
+        await self.quiet.wait()
+        if self.cancelled:
+            self.finish()
+            return
         self.turn = None
         self.interrupt_sent = False
         self.streamed.clear()
@@ -303,14 +401,20 @@ class CodexAgent(NativeAgent):
                            approvalPolicy="never" if self.mode == "full-access" else "on-request")
         elif self.mode_changed and self.default_policy and self.default_approval:
             request.update(sandboxPolicy=self.default_policy, approvalPolicy=self.default_approval)
-        result = await self.wire.request("turn/start", request)
+        self.held = []
+        try:
+            result = await self.wire.request("turn/start", request)
+            self.turn = mapping(result.get("turn")).get("id")
+        finally:
+            held, self.held = self.held, None
+            for message in held:
+                self.receive(message)
         if self.prompt_id is not None:
-            self.turn = mapping(result.get("turn")).get("id") or self.turn
             if self.cancelled:
                 await self.cancel()
 
     async def cancel(self):
-        if self.turn and self.prompt_id is not None and not self.interrupt_sent:
+        if self.turn and (self.prompt_id is not None or self.waking) and not self.interrupt_sent:
             self.interrupt_sent = True
             try:
                 await self.wire.request("turn/interrupt", {"threadId": self.session, "turnId": self.turn})
@@ -321,13 +425,22 @@ class CodexAgent(NativeAgent):
     async def approval(self, message):
         params = mapping(message.get("params"))
         method = message.get("method")
-        if params.get("threadId") != self.session or self.prompt_id is None:
+        thread = params.get("threadId")
+        for _ in range(50):
+            if thread == self.session or thread in self.children or self.disconnected.is_set():
+                break
+            await asyncio.sleep(.1)  # Its parent may name a new subagent a moment later.
+        child = self.children.get(thread)
+        if child is None and (params.get("threadId") != self.session or (self.prompt_id is None and not self.waking)):
             allowed = False
         else:
             call = {"toolCallId": str(params.get("itemId", message["id"])),
                     "title": "Run command" if params.get("command") else "Approve file change",
                     "rawInput": {k: params[k] for k in ("command", "cwd", "reason") if k in params}}
-            allowed = await self.approve(call)
+            if child:
+                call["subagent"] = child["title"].replace("_", " ").strip() or "A subagent"
+                call["subagentId"] = thread
+            allowed = await self.approve(call, background=bool(child and (child["active"] or child["turn"] is None)))
         await self.wire.send({"id": message["id"], "result": {"decision": "accept" if allowed else "decline"}})
 
     def item(self, item, complete):
@@ -339,11 +452,23 @@ class CodexAgent(NativeAgent):
             return
         if kind in ("userMessage", "hookPrompt"):
             return
+        title, status, fields = self.describe_item(item, complete)
+        initial = ident not in self.tools
+        self.tools.add(ident)
+        self.tool(ident, title, status, initial=initial,
+                  output=item.get("aggregatedOutput") or self.tool_outputs.get(ident) or item.get("result") or item.get("error"),
+                  **fields)
+        if complete:
+            self.tool_outputs.pop(ident, None)
+            self.tool_output_times.pop(ident, None)
+
+    @staticmethod
+    def describe_item(item, complete):
+        """(title, status, input and kind) of one Codex action, in ACP's terms."""
+        kind = item.get("type")
         title = str(item.get("command") or item.get("tool") or
                     {"fileChange": "File changes", "webSearch": "Web search"}.get(kind, kind or "Tool"))
         status = "failed" if item.get("status") in ("failed", "declined", "error") else "completed" if complete else "in_progress"
-        initial = ident not in self.tools
-        self.tools.add(ident)
         raw = item.get("arguments") or item.get("changes")
         tool_kind = None
         locations = []
@@ -357,12 +482,7 @@ class CodexAgent(NativeAgent):
         elif kind == "webSearch":
             raw = {"query": item["query"]} if isinstance(item.get("query"), str) else None
             tool_kind = "fetch"
-        self.tool(ident, title, status, initial=initial,
-                  output=item.get("aggregatedOutput") or self.tool_outputs.get(ident) or item.get("result") or item.get("error"),
-                  raw=raw, kind=tool_kind, locations=locations)
-        if complete:
-            self.tool_outputs.pop(ident, None)
-            self.tool_output_times.pop(ident, None)
+        return title, status, {"raw": raw, "kind": tool_kind, "locations": locations}
 
     def receive(self, message):
         if message.get("_disconnected"):
@@ -377,7 +497,21 @@ class CodexAgent(NativeAgent):
                 self.launch(self.wire.send({"id": message["id"], "error": {
                     "code": -32601, "message": "Operation not supported by this client."}}))
             return
-        if not self.session or params.get("threadId") != self.session:
+        thread = params.get("threadId")
+        if self.session and isinstance(thread, str) and thread != self.session:
+            if thread in self.children:
+                self.child_message(thread, method, params)
+            elif method in ("turn/started", "item/started", "item/completed", "turn/completed") and (
+                    thread in self.early or len(self.early) < 16):
+                # A subagent can start working before its parent's item names it.
+                waiting = self.early.setdefault(thread, [])
+                if len(waiting) < 64:
+                    waiting.append((method, params))
+            return
+        if not self.session or thread != self.session:
+            return
+        if self.held is not None:
+            self.held.append(message)  # Only the answer to turn/start tells which turn is the prompt's.
             return
         item = mapping(params.get("item"))
         if method in ("item/started", "item/completed") and item.get("type") in (
@@ -385,13 +519,16 @@ class CodexAgent(NativeAgent):
             # Child activity can outlive the prompt. Only accept parent-scoped activity here.
             self.emit_subagent(item)
             return
-        if self.prompt_id is None:
+        if method == "turn/started" and self.prompt_id is None:
+            self.wake()  # A subagent that finished later gave the parent agent more to do.
+            self.turn, self.interrupt_sent = None, False
+        if self.prompt_id is None and not self.waking:
             return
         turn = params.get("turnId")
         if self.turn and turn and turn != self.turn:
             return
         if method == "turn/started":
-            self.turn = mapping(params.get("turn")).get("id") or self.turn
+            self.turn = self.turn or mapping(params.get("turn")).get("id")
         elif method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta", "item/plan/delta"):
             new = params.get("itemId") not in self.streamed
             self.streamed.add(params.get("itemId"))
@@ -417,5 +554,9 @@ class CodexAgent(NativeAgent):
             status = finished.get("status")
             if status == "interrupted":
                 self.cancelled = True
+            if self.waking:
+                self.turn = None
+                self.rest()
+                return
             failed = AgentError("Codex could not complete the turn.") if status == "failed" and not self.cancelled else None
             self.finish(failed)

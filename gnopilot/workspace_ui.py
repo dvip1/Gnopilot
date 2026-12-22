@@ -33,6 +33,7 @@ from .workspace_git import (
     read_git_patch,
     read_git_status,
 )
+from .subagents_ui import Clock, SubagentPage, SubagentRow
 from .workspace_subagents import SubagentStore, extract_related_files
 
 VERTICAL = Gtk.Orientation.VERTICAL
@@ -193,6 +194,7 @@ class WorkspacePane:
         self._patch_numbers = []
 
         self._selected_subagent_id = None
+        self._subagent_rows, self._subagent_order = {}, None
         self._editors = []
         self._external_actions = []
 
@@ -242,7 +244,8 @@ class WorkspacePane:
             hscrollbar_policy=Gtk.PolicyType.NEVER,
         )
         self.subagents_stack.add_named(self.subagents_list_scroll, "list")
-        self.subagent_detail = Gtk.Box(orientation=VERTICAL, vexpand=True)
+        self._subagent_clock = Clock(self.subagents_list_scroll, lambda: self._subagent_rows.values())
+        self.subagent_detail = SubagentPage(self.app, self.open_file)
         self.subagents_stack.add_named(self.subagent_detail, "detail")
 
         for child, name, title, icon in (
@@ -254,17 +257,20 @@ class WorkspacePane:
             self.views.add_titled_with_icon(child, name, title, icon)
 
         # HeaderBar
-        self.title_widget = Adw.WindowTitle(title="Context", subtitle="")
+        from .appmode import ChatTitle  # Clears the old text; a plain title leaves specks behind.
+        self.title_widget = ChatTitle("Context")
         self.header = Adw.HeaderBar(title_widget=self.title_widget, show_start_title_buttons=False)
         self.browse_button = _icon_button("folder-open-symbolic", action_tip("Browse Files", "browse"), self.browse_files)
         self.back_button = _icon_button("go-previous-symbolic", "Back (Esc)", self.go_back)
         self.refresh_button = _icon_button("view-refresh-symbolic", "Refresh", self.refresh_current)
         self.source_button = _icon_button("document-open-symbolic", "Open Working File", self.open_changed_file)
         self.external_button = self._build_external_menu()
+        self.stop_button = _icon_button("media-playback-stop-symbolic", "Stop Subagent", self.stop_subagent)
 
         self.header.pack_start(self.browse_button)
         self.header.pack_start(self.back_button)
         self.header.pack_end(self.external_button)
+        self.header.pack_end(self.stop_button)
         self.header.pack_end(self.source_button)
         self.header.pack_end(self.refresh_button)
 
@@ -504,6 +510,9 @@ class WorkspacePane:
         self.source_button.set_visible(can_open_working)
         self.external_button.set_visible(on_source and self._current_file_abs is not None)
 
+        record = self._active_subagent_record(self._selected_subagent_id) if on_detail else None
+        self.stop_button.set_visible(record is not None and record.is_active and record.can_stop)
+
         root_title = self._root.title if self._root.available else ""
         if page == "context":
             title, subtitle = "Context", root_title
@@ -530,9 +539,8 @@ class WorkspacePane:
                 subtitle = f"{root_title} / {branch}" if root_title and branch else (branch or root_title)
         else:
             if on_detail:
-                record = self._active_subagent_record(self._selected_subagent_id)
                 if record is not None:
-                    title = record.title
+                    title = record.name
                     subtitle = " · ".join(p for p in (record.model, record.status_label) if p)
                 else:
                     title, subtitle = "Subagent", ""
@@ -1228,64 +1236,52 @@ class WorkspacePane:
         self.refresh_subagents()
 
     def ingest_subagent(self, provider, parent_session, payload):
+        """Remember one update and show it if it belongs to the chat on screen. Returns its record."""
         record = self.subagent_store.apply(provider, parent_session, payload)
-        if record is None:
-            return
-        cur_provider, cur_session = self._active_provider_session()
-        if (provider, parent_session) != (cur_provider, cur_session):
-            return
-        if self._is_visible() and self.views.get_visible_child_name() == "subagents":
-            self.refresh_subagents()
-        elif self._selected_subagent_id == record.subagent_id:
-            self._render_subagent_detail(record)
+        if record is not None and (provider, parent_session) == self._active_provider_session():
+            self.sync_subagent_badge()
+            if self._selected_subagent_id == f"pending:{payload.get('callId')}":
+                self._selected_subagent_id = record.subagent_id
+            if self._is_visible() and self.views.get_visible_child_name() == "subagents":
+                self.refresh_subagents()
+        return record
+
+    def end_subagents(self, provider, parent_session):
+        """Their agent's process is gone."""
+        self.subagent_store.end_running(provider, parent_session)
+        running, finished = self.subagent_store.list_for(provider, parent_session)
+        self.refresh_subagents()
+        return finished
+
+    def sync_subagent_badge(self):
+        """How many are working, on the page's own tab."""
+        running, _ = self.subagent_store.list_for(*self._active_provider_session())
+        self.views.get_page(self.subagents_stack).set_badge_number(len(running))
 
     def refresh_subagents(self):
         if not in_front(self.app):
             return
+        self.sync_subagent_badge()
         provider, session = self._active_provider_session()
         running, finished = self.subagent_store.list_for(provider, session)
 
         if not running and not finished:
             self._selected_subagent_id = None
+            self._subagent_rows, self._subagent_order = {}, None
+            clear(self.subagents_list_box)
+            name = driver_name(provider)
+            title, text = "Subagents Unavailable", f"{name} does not report its subagents"
             if getattr(self.app, "local_only", False):
-                self.subagents_empty.set_title("Subagents Unavailable")
-                self.subagents_empty.set_description("Local actions mode does not run an agent.")
+                text = "Local actions mode does not run an agent"
             elif self._subagents_supported():
-                name = driver_name(provider)
-                self.subagents_empty.set_title("No Subagents")
-                self.subagents_empty.set_description(
-                    f"Child tasks delegated by {name} in this chat will appear here."
-                )
-            else:
-                name = driver_name(provider)
-                self.subagents_empty.set_title("Subagents Unavailable")
-                self.subagents_empty.set_description(
-                    f"{name} does not report its subagents"
-                )
+                title, text = "No Subagents", f"Work that {name} hands to other agents in this chat appears here"
+            self.subagents_empty.set_title(title)
+            self.subagents_empty.set_description(text)
             self.subagents_stack.set_visible_child_name("empty")
             self.sync_header()
             return
 
-        focused = _focused_value(self.subagents_list_box, "_subagent_id")
-        clear(self.subagents_list_box)
-        reported = [record for record in finished if record.status == "unknown"]
-        terminal = [record for record in finished if record.status != "unknown"]
-        for heading, records in (("Running", running), ("Finished", terminal), ("Reported", reported)):
-            if not records:
-                continue
-            group = _section(heading)
-            for rec in records:
-                subtitle_parts = [p for p in (rec.model, rec.status_label) if p]
-                row = _action_row(
-                    rec.title,
-                    " · ".join(subtitle_parts),
-                    icon=rec.status_icon,
-                    activate=lambda sid=rec.subagent_id: self.open_subagent(sid),
-                )
-                row._subagent_id = rec.subagent_id
-                group.add(row)
-            self.subagents_list_box.append(group)
-
+        self._draw_subagent_list(running, finished)
         if self._selected_subagent_id:
             selected = self.subagent_store.get(provider, session, self._selected_subagent_id)
             if selected is not None:
@@ -1294,57 +1290,52 @@ class WorkspacePane:
                 self.sync_header()
                 return
             self._selected_subagent_id = None
-
         self.subagents_stack.set_visible_child_name("list")
         self.sync_header()
-        if focused is not None:
-            row = _row_with(self.subagents_list_box, "_subagent_id", focused)
-            if row is not None:
-                row.grab_focus()
+
+    def _draw_subagent_list(self, running, finished):
+        """Rows stay in place while they only change, so focus and scrolling survive each update."""
+        sections = [(heading, records) for heading, records in (
+            ("Running", running),
+            ("Finished", [record for record in reversed(finished) if record.status != "unknown"]),
+            ("Outcome Not Reported", [record for record in reversed(finished) if record.status == "unknown"]),
+        ) if records]
+        order = [(heading, [record.subagent_id for record in records]) for heading, records in sections]
+        if order != self._subagent_order:
+            focused = _focused_value(self.subagents_list_box, "_subagent_id")
+            clear(self.subagents_list_box)
+            self._subagent_order, self._subagent_rows = order, {}
+            for heading, records in sections:
+                group = _section(heading)
+                for record in records:
+                    row = self._subagent_rows[record.subagent_id] = SubagentRow(record.subagent_id, self.open_subagent)
+                    group.add(row)
+                self.subagents_list_box.append(group)
+            if focused in self._subagent_rows:
+                self._subagent_rows[focused].grab_focus()
+        for _, records in sections:
+            for record in records:
+                self._subagent_rows[record.subagent_id].update(record)
+        self._subagent_clock.wind()
 
     def open_subagent(self, subagent_id):
         record = self._active_subagent_record(subagent_id)
         if record is None:
             return
         self._selected_subagent_id = subagent_id
+        if record.has_more and not record.steps:
+            self._backend.read_subagent(subagent_id)
         self._render_subagent_detail(record)
         self.views.set_visible_child_name("subagents")
         self.subagents_stack.set_visible_child_name("detail")
         self.sync_header()
         self.back_button.grab_focus()
 
+    def stop_subagent(self):
+        if self._selected_subagent_id:
+            self._backend.stop_subagent(self._selected_subagent_id)
+            self.back_button.grab_focus()  # The button that had the focus goes away.
+
     def _render_subagent_detail(self, record):
-        clear(self.subagent_detail)
-        sections = []
-
-        activity = _section("Task")
-        task_text = record.task or record.title
-        task_row = Adw.ActionRow(title=task_text, subtitle=record.status_label, use_markup=False)
-        task_row.set_title_lines(6)
-        task_row.set_subtitle_lines(2)
-        task_row.add_prefix(Gtk.Image(icon_name=record.status_icon))
-        activity.add(task_row)
-        if record.model:
-            activity.add(_action_row("Model", record.model))
-        if record.result:
-            result_row = Adw.ActionRow(title="Result", subtitle=record.result, use_markup=False)
-            result_row.set_title_lines(1)
-            result_row.set_subtitle_lines(12)
-            activity.add(result_row)
-        sections.append(activity)
-
-        related = extract_related_files(record, self._root.resolved)
-        if related:
-            files = _section("Related Files")
-            for rel, line in related:
-                p = PurePosixPath(rel)
-                files.add(_action_row(
-                    p.name,
-                    rel if line <= 1 else f"{rel}:{line}",
-                    icon="text-x-generic-symbolic",
-                    activate=lambda path=rel, ln=line: self.open_file(path, ln),
-                ))
-            sections.append(files)
-
-        col = _content_column(*sections)
-        self.subagent_detail.append(col)
+        parent = self._active_subagent_record(record.parent_id) if record.parent_id else None
+        self.subagent_detail.show(record, parent, extract_related_files(record, self._root.resolved))

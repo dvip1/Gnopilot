@@ -101,9 +101,14 @@ class Headless(unittest.TestCase):
 
     def test_navigation_guard_reasons(self):
         app = Mock(busy=False, recording=False, capture=None, screenshot_pending=False,
-                   pending_selection=False)
+                   pending_selection=False, shell_runs=[])
+        app.running_subagents.return_value = 1
+        self.assertTrue(Launcher.navigation_blocked(app, "starting a new chat"))
+        self.assertIn("running subagents", app.notice.call_args.args[0])
+        app.running_subagents.return_value = 0
         self.assertFalse(Launcher.navigation_blocked(app, "starting a new chat"))
-        for field, value, reason in (("busy", True, "current request"), ("recording", True, "dictating"),
+        for field, value, reason in (("busy", True, "current request"), ("shell_runs", [1], "running command"),
+                                     ("recording", True, "dictating"),
                                      ("capture", object(), "transcription"),
                                      ("screenshot_pending", True, "capture")):
             app.reset_mock()
@@ -1013,8 +1018,10 @@ def gui():
             prefs = app._preferences_dialog
             assert isinstance(prefs, Preferences) and prefs.get_visible()
             activate_row(prefs, "Agents and Models")
-            for _ in range(10):
+            for _ in range(100):  # The window grows when the compositor gets to it.
                 yield
+                if app.app_mode and app.agent_dialog and app.window.get_height() > 480:
+                    break
             assert app.app_mode and app.agent_dialog is not None and app.agent_dialog.get_visible()
             assert app.window.get_width() > app.launcher_width and app.window.get_height() > 480, (
                 app.window.get_width(), app.window.get_height())

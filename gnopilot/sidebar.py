@@ -252,7 +252,7 @@ class Sidebar:
         if there is not None and not current:
             self.select_tab(there)
             current = True
-        elif not current and self.app_mode and (new_tab or self.busy):
+        elif not current and self.app_mode and (new_tab or self.busy or self.shell_runs or self.running_subagents()):
             # A chat that is working is never interrupted: the other one opens beside it.
             self.new_tab()
             self.chat.new_tab = False

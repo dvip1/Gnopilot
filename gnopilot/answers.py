@@ -19,6 +19,7 @@ from .activity import (COMMAND_SECONDS, ICONS, RUN_SECONDS, describe, done_alone
 from .const import TOOL_OUTPUT_LIMIT, TOOL_PANEL_HEIGHT
 from .interactive import Card
 from .mathtext import inline_math, math_markup, split_display_math
+from .shell import command_source
 
 VERTICAL = Gtk.Orientation.VERTICAL
 CODE = '<span font_family="monospace" size="90%" background="#808080" bgalpha="16%">'
@@ -1390,6 +1391,12 @@ class CodeBlock(Gtk.Box):
         bar.append(self.wrap_toggle)
         self.body = selectable("monospace", "code-body")
         self.body.set_wrap(False)
+        # For a short shell command: put it in the composer to check. It never runs from here.
+        self.command = Gtk.Button(icon_name="utilities-terminal-symbolic", css_classes=["flat", "quiet"],
+                                  focus_on_click=False, visible=False, tooltip_text="Edit as Command")
+        self.command.update_property([Gtk.AccessibleProperty.LABEL], ["Edit as Command"])
+        self.command.connect("clicked", self._use_command)
+        bar.append(self.command)
         bar.append(CopyButton("Copy Code", lambda: self._code))
         self.append(bar)
         self.scroll = Gtk.ScrolledWindow(child=self.body, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
@@ -1410,6 +1417,11 @@ class CodeBlock(Gtk.Box):
     def _on_theme_changed(self, *_):
         self.body.set_markup(highlight_code(self._code, self._language))
 
+    def _use_command(self, *_):
+        app, text = Gio.Application.get_default(), command_source(self._language, self._code)
+        if text and hasattr(app, "use_command"):
+            app.use_command(text)
+
     def _on_wrap_toggled(self, button):
         wrapped = button.get_active()
         self.body.set_wrap(wrapped)
@@ -1423,6 +1435,7 @@ class CodeBlock(Gtk.Box):
         self._code = body
         self.language.set_text(LANGUAGES.get(language.lower(), language) if language else "Code")
         self.body.set_markup(highlight_code(body, language))
+        self.command.set_visible(command_source(language, body) is not None)
 
 
 class Formula(SelectableLabel):

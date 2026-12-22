@@ -577,8 +577,14 @@ class SubagentTests(unittest.TestCase):
                 result, updates, approvals = call("session/prompt", sessionId=sid,
                                                   prompt=[{"type": "text", "text": "go"}])
                 self.assertEqual(result["stopReason"], "end_turn")
-                # Child approval must NEVER be forwarded to user
-                self.assertEqual(approvals, [])
+                # A subagent's question goes to the user and says who asks. It is never answered for them.
+                # It may arrive just after the reply, once the new subagent is known by name.
+                later = []
+                while not approvals:
+                    msg = messages.get(timeout=6)
+                    (approvals if msg.get("method") == "session/request_permission" else later).append(msg)
+                self.assertEqual([a["params"]["toolCall"]["subagentId"] for a in approvals], ["thr-child-1"])
+                self.assertTrue(approvals[0]["params"]["toolCall"]["subagent"])
                 # No tool_call cards leaked for collabAgentToolCall/subAgentActivity
                 self.assertEqual([u for u in updates if u["sessionUpdate"] in ("tool_call", "tool_call_update")], [])
                 # Child text never leaked into parent chat
@@ -598,7 +604,7 @@ class SubagentTests(unittest.TestCase):
                 self.assertEqual(finished[0].status, "completed")
                 self.assertIn("Verified gnopilot/answers.py", finished[0].result)
                 # The prompt response precedes the late task update.
-                late = messages.get(timeout=6)
+                late = later.pop(0) if later else messages.get(timeout=6)
                 self.assertEqual(late["method"], "session/update")
                 self.assertEqual(late["params"]["sessionId"], sid)
                 late_update = late["params"]["update"]
@@ -609,8 +615,9 @@ class SubagentTests(unittest.TestCase):
                 call("session/close", sessionId=sid)
                 _, replay_updates, _ = call("session/load", sessionId=sid, cwd=tmp, mcpServers=[])
                 replay_subs = [u for u in replay_updates if u["sessionUpdate"] == "subagent_update"]
-                self.assertEqual(len(replay_subs), 1)
-                self.assertTrue(replay_subs[0]["replay"])
+                self.assertEqual({u["subagentId"] for u in replay_subs}, {"thr-child-1"})
+                self.assertTrue(all(u["replay"] for u in replay_subs))
+                self.assertTrue(replay_subs[-1]["hasMore"], "its steps are read when it is opened")
                 store.replace_session("codex", sid)
                 store.apply("codex", sid, replay_subs[0])
                 _, replay_finished = store.list_for("codex", sid)

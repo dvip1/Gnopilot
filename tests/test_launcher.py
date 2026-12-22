@@ -575,7 +575,7 @@ class Tests(unittest.TestCase):
         app._turn_chunks = []
         app.frame = None
         app.response = None
-        app.bubble.side_effect = lambda text: ("user", text)
+        app.bubble.side_effect = lambda text, names=(): ("user", text)
         app.answer_view.side_effect = lambda text, replay=False: ("agent", text, replay)
         app._flush_answer = lambda: None
         app._flush_replay = lambda: Launcher._flush_replay(app)

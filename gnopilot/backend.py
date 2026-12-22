@@ -11,6 +11,7 @@ import threading
 from gi.repository import GLib
 
 from .agents import DRIVERS, PROVIDER_PREFIX, Status, auth_method_kind, mapping, records
+from .antigravity_subagents import AntigravitySubagents, look
 from .const import AGENT_STOP_GRACE, CHATS_LISTED, MAX_BUFFER, MAX_LINE, MAX_MESSAGES, MAX_OUTGOING
 from .doctor import VERSION
 from .settings import secure_url
@@ -18,6 +19,10 @@ from .settings import secure_url
 # MAX_LINE and MAX_BUFFER bound byte counts, MAX_MESSAGES and MAX_OUTGOING message counts.
 # An outgoing prompt can contain eight 4 MiB images encoded as base64.
 TIMED_OUT = "Agent timed out. Try again."
+# Requests that run beside a turn and never hold one up.
+SIDE_REQUESTS = ("session/list", "session/close", "session/subagent_stop", "session/subagent_read")
+# Short requests during which an agent may still start a turn by itself.
+CONTROLS = ("session/usage", "session/set_config_option", "session/set_model")
 AUTH_URL_PREFIX = b"Open the following link to authenticate the ACP server: "
 
 
@@ -39,9 +44,14 @@ class Hermes:
         self.turn_complete = self.outcome_unknown = self.stopping = False
         self._started_command = self._cancel_timer = None
         self.serial = self.turn_id = 0
+        self._held = []  # A turn the agent started while a setting was being changed.
+        self._helped = False  # This agent has started subagents.
+        self.waking = False  # The running turn was started by the agent, not by a message.
         self._requests = {}
         self.permissions = {}
         self._agy_tools = {}
+        self.children = AntigravitySubagents(self._agy_subagent)
+        self._agy_reader = None
         self._scratch = str(Path(GLib.get_user_data_dir()) / "gnopilot" / "scratch")
         self.selected_cwd = None
         self.cwd = self._scratch
@@ -178,7 +188,7 @@ class Hermes:
 
     def request(self, method, **params):
         self.serial += 1
-        if method not in ("session/list", "session/close"):
+        if method not in SIDE_REQUESTS:
             self.pending = method
         timer = None
         if method not in ("session/prompt", "authenticate"):
@@ -192,7 +202,7 @@ class Hermes:
         if entry:
             if entry[0] == "session/list":
                 self._listed("error", "Listing conversations timed out.")
-            elif entry[0] == "session/close":
+            elif entry[0] in SIDE_REQUESTS:
                 return
             else:
                 self.fail(TIMED_OUT)
@@ -260,6 +270,11 @@ class Hermes:
             self.close()
         elif self.process and self.session and self.status.can_close and not self.pending:
             self.request("session/close", sessionId=self.session)
+        if self._agy_reader:
+            GLib.source_remove(self._agy_reader)
+            self._agy_reader = None
+        self.children.calls.clear()
+        self._held.clear()
         self.session = None
         self.cwd = self.selected_cwd or self._scratch
         self.title = ""
@@ -460,6 +475,10 @@ class Hermes:
 
     def _incoming(self, method, ident, params):
         session = params.get("sessionId")
+        starts = mapping(params.get("update")).get("sessionUpdate") == "turn_started" and self.pending in CONTROLS
+        if session and session == self.session and (self._held or starts):
+            self._held.append((method, ident, params))
+            return
         active = self.pending == "session/prompt" and not self.stopping and session == self.session
         replay = self.pending == "session/load" and session == self.loading
         if method == "session/update":
@@ -482,13 +501,30 @@ class Hermes:
             elif active and kind == "agent_thought_chunk":
                 text = mapping(update.get("content")).get("text")
                 self.event("thinking", text if isinstance(text, str) else "")
-            elif kind == "subagent_update" and self.driver.id == "codex":
+            elif kind == "turn_started" and self.driver.native:
+                # The agent goes on by itself, for example because a subagent finished.
+                if self.pending is None and session and session == self.session:
+                    self.pending, self.waking = "session/prompt", True
+                    self.turn_id += 1
+                    self.turn_complete = self.outcome_unknown = False
+                    self.event("wake", session)
+            elif kind == "turn_finished" and self.waking:
+                self._turn_done(update)
+            elif kind == "permission_withdrawn" and session == self.session:
+                for key in [key for key in self.permissions if key[1] == update.get("requestId")]:
+                    del self.permissions[key]
+                    self.event("withdrawn", key)
+            elif kind == "subagent_update" and self.driver.native:
                 if (replay or (session and session == self.session and not self.loading)) and isinstance(
                         update.get("subagentId"), str):
+                    self._helped = True
                     self.event("subagent", (self.instance_id, session, update))
             elif active and kind in ("tool_call", "tool_call_update") and update.get("toolCallId"):
                 if self.driver.id == "agy":
                     from .antigravity import normalize_tool, native_fields
+                    if self.children.tool(session, update):
+                        self._read_agy()
+                        return
                     update = normalize_tool(update)
                     if len(self._agy_tools) < MAX_MESSAGES:
                         command = native_fields(update.get("rawInput")).get("command")
@@ -499,7 +535,9 @@ class Hermes:
             options = {o["kind"]: o["optionId"] for o in records(params.get("options"))
                        if isinstance(o.get("kind"), str) and isinstance(o.get("optionId"), str) and o["optionId"]}
             key = (self.turn_id, ident)
-            if active and ("allow_once" in options or "allow_always" in options) and isinstance(params.get("toolCall"), dict):
+            # A subagent that works in the background may ask while no reply is being written.
+            background = (self.driver.native and str(ident).startswith("background-") and session == self.session)
+            if (active or background) and ("allow_once" in options or "allow_always" in options) and isinstance(params.get("toolCall"), dict):
                 self.permissions[key] = options
                 call = params["toolCall"]
                 if self.driver.id == "agy":
@@ -512,6 +550,13 @@ class Hermes:
             self.send(id=ident, error={"code": -32601, "message": "Unsupported method"})
 
     def receive(self, proc, msg):
+        self._receive(proc, msg)
+        if self._held and self.pending not in CONTROLS:
+            held, self._held = self._held, []
+            for message in held:
+                self._incoming(*message)
+
+    def _receive(self, proc, msg):
         if proc is not self.process:
             return
         ident = msg.get("id")
@@ -533,7 +578,7 @@ class Hermes:
                     detail = "Sign in to continue."
             if method == "session/list":
                 self._listed("error", detail)
-            elif method == "session/close":
+            elif method in SIDE_REQUESTS:
                 return
             elif method == "session/usage":
                 self.pending = None
@@ -554,7 +599,7 @@ class Hermes:
             else:
                 self.fail("Stopped." if self.stopping else detail)
             return
-        if method == "session/close":
+        if method in SIDE_REQUESTS and method != "session/list":
             return
         if not isinstance(msg.get("result"), dict):
             self.disconnected(proc, "Invalid agent response.")
@@ -636,11 +681,7 @@ class Hermes:
                     self.event("resumed", session)
                 self.event("done", "")
         elif method == "session/prompt":
-            self.permissions.clear()
-            stopped = self.stopping or result.get("stopReason") == "cancelled"
-            self.turn_complete = not stopped and result.get("stopReason") == "end_turn"
-            self._stop_watchdog()
-            self.event("done", "Stopped." if stopped else "")
+            self._turn_done(result)
         elif method in ("session/set_config_option", "session/set_model") and not self._control:
             cat, val = self._selected
             if cat == "model":
@@ -670,6 +711,65 @@ class Hermes:
                 self._catalog_changed()
             cb("done", "")
 
+    def _turn_done(self, result):
+        self.waking = False
+        self.pending = None
+        self._drop_permissions()
+        stopped = self.stopping or result.get("stopReason") == "cancelled"
+        self.turn_complete = not stopped and result.get("stopReason") == "end_turn"
+        self._stop_watchdog()
+        if self.driver.id == "agy":
+            self.children.turn_over()
+        self.event("done", "Stopped." if stopped else "")
+
+    def _drop_permissions(self):
+        """Forget the questions of this turn; those of subagents in the background stay open."""
+        self.permissions = {key: options for key, options in self.permissions.items()
+                            if str(key[1]).startswith("background-")}
+
+    # --- Subagents ---
+
+    def stop_subagent(self, ident):
+        if self.process and self.session and self.driver.native:
+            self.request("session/subagent_stop", sessionId=self.session, subagentId=ident)
+
+    def read_subagent(self, ident):
+        """Ask for the steps of a subagent from an earlier session; they arrive as updates."""
+        if self.process and self.session and self.driver.native:
+            self.request("session/subagent_read", sessionId=self.session, subagentId=ident)
+
+    def _agy_subagent(self, update):
+        self._helped = True
+        self.event("subagent", (self.instance_id, update["parentSessionId"], update))
+
+    def _read_agy(self):
+        """Look at the records of running Antigravity subagents, once a second, off the main loop."""
+        if self._agy_reader is not None or not self.children.waiting():
+            return
+        proc = self.process
+
+        def done(news):
+            if proc is self.process and proc is not None:
+                self._agy_reader = None
+                self.children.apply(news)
+                if self.children.waiting():
+                    self._agy_reader = GLib.timeout_add(1000, again)
+            return False
+
+        def again():
+            self._agy_reader = None
+            self._read_agy()
+            return False
+
+        def read(waiting):
+            news = []
+            try:
+                news = look(waiting)
+            finally:  # Whatever the files hold, the next look must still happen.
+                GLib.idle_add(done, news)
+        self._agy_reader = 0
+        threading.Thread(target=read, args=(self.children.waiting(),), daemon=True).start()
+
     def permission_scope(self, key):
         options = self.permissions.get(key) or {}
         if "allow_once" in options:
@@ -680,7 +780,7 @@ class Hermes:
 
     def decide(self, key, allow):
         options = self.permissions.pop(key, None)
-        if options is None or key[0] != self.turn_id:
+        if options is None or (key[0] != self.turn_id and not str(key[1]).startswith("background-")):
             return
         if allow:
             option = options["allow_once"] if "allow_once" in options else options.get("allow_always")
@@ -709,11 +809,11 @@ class Hermes:
             return
         self.stopping = True
         self._cancel_timer = GLib.timeout_add_seconds(self.stop_grace, self._cancel_timeout, self.process, self.turn_id)
-        for _, ident in list(self.permissions):
+        for _, ident in [key for key in self.permissions if not str(key[1]).startswith("background-")]:
             self.send(id=ident, result={"outcome": {"outcome": "cancelled"}})
             if not self.process:
                 return
-        self.permissions.clear()
+        self._drop_permissions()
         self._agy_tools.clear()
         self.send(method="session/cancel", params={"sessionId": self.session})
 
@@ -741,6 +841,16 @@ class Hermes:
 
     def close(self, message="Agent closed."):
         proc, self.process = self.process, None
+        self.waking = False
+        if self._agy_reader:
+            GLib.source_remove(self._agy_reader)
+        self._agy_reader = None
+        self.children.calls.clear()
+        self.permissions.clear()
+        if self._helped and self.session:
+            self._helped = False
+            self.event("subagents_over", (self.instance_id, self.session))
+        self._held.clear()
         self.pending = self.session = self.loading = None
         self.warming = self.queued = self.initialized = self.used = False
         for _, timer in self._requests.values():
@@ -750,7 +860,6 @@ class Hermes:
         self.outgoing, outgoing = None, self.outgoing
         self.attachments = []
         self.text = ""
-        self.permissions.clear()
         self._stop_watchdog()
         self.title = ""
         self._pending_prefs.clear()

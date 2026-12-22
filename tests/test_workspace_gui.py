@@ -369,7 +369,7 @@ def run():
             while c:
                 thread_children_after += 1
                 c = c.get_next_sibling()
-            assert thread_children_after == thread_children_before, "Subagent updates must stay out of parent chat"
+            assert thread_children_after == thread_children_before + 1, "one line in the chat, and nothing else"
             assert app.workspace.subagents_stack.get_visible_child_name() == "list"
             app.workspace.open_subagent("child-1")
             yield

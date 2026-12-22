@@ -389,6 +389,8 @@ def keycap(text, *, dim=True):
 
 def chip_icon(name, block):
     text = block.get('text', '')
+    if icon := getattr(block, 'icon', None):
+        return icon
     if block.get('type') == 'image':
         return 'image-x-generic-symbolic'
     if is_text_blob(name, block):
@@ -726,7 +728,7 @@ class Desktop:
         self.note.connect('notify::label', self.dismiss_offer)
         self.note.connect('notify::visible', self.dismiss_offer)
         self.suggestions = Adw.WrapBox(visible=False, child_spacing=4, margin_top=4,
-                                       margin_start=12, margin_end=12)
+                                       margin_start=12, margin_end=12, css_classes=['suggestions'])
         root.append(self.suggestions)
         self.reveal.connect('notify::reveal-child', self.update_suggestions)
         self.mic = Gtk.LevelBar(visible=False, margin_start=20, margin_end=20, margin_top=6,
@@ -735,7 +737,8 @@ class Desktop:
 
     def update_suggestions(self, *_):
         visible = (bool(self.suggestions.get_first_child()) and
-            not self.busy and not self.buffer.get_char_count() and not self.reveal.get_reveal_child())
+            not self.busy and not self.shell_mode and not self.buffer.get_char_count()
+            and not self.reveal.get_reveal_child())
         if visible != self.suggestions.get_visible():
             self.suggestions.set_visible(visible)
             self.compact_fit()
@@ -808,7 +811,9 @@ class Desktop:
     def draw_suggestions(self):
         while child := self.suggestions.get_first_child():
             self.suggestions.remove(child)
-        if any(block['type'] == 'image' for _, block in self.items):
+        if choices := self.output_suggestions():
+            pass
+        elif any(block['type'] == 'image' for _, block in self.items):
             choices = [('Extract text', 'Extract the text from the attached image.'),
                        ('Explain error', 'Explain the error in this image and suggest a fix.'),
                        ('Describe', 'Describe the attached image.')]
@@ -900,7 +905,8 @@ class Desktop:
         return preview
 
     def attachment_chip(self, name, block):
-        blob = is_text_blob(name, block)
+        summary = getattr(block, 'summary', '')  # Command output is in the thread already.
+        blob = is_text_blob(name, block) and not summary
         chip = Gtk.Box(css_classes=['attachment-chip', 'attachment-blob'] if blob
                        else ['attachment-chip'])
         card = Gtk.Box(spacing=8, css_classes=['attachment-card'])
@@ -910,7 +916,7 @@ class Desktop:
                           single_line_mode=True, hexpand=True,
                           max_width_chars=30 if blob else 20,
                           css_classes=['attachment-title'])
-        meta = attachment_meta(name, block)
+        meta = summary or attachment_meta(name, block)
         if blob:
             content = blob_content(block)
             header = Gtk.Box(spacing=8)
