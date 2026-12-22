@@ -2328,6 +2328,8 @@ class AnswerView(Gtk.Box):
         if export_file(str(path)) != path:
             self.notice(f"File moved or unavailable: {path.name}")
             return
+        if not folder and self.on_open_file is not None and self.on_open_file(path, 1):
+            return
         target = path.parent if folder else path
         try:
             context = button.get_display().get_app_launch_context()

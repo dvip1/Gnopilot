@@ -299,6 +299,25 @@ def run():
                 assert ans.activate_link(ans, pdf_uri)
                 launch.assert_called_once()
 
+            # "Open <file>" action row below a reply follows the same rule:
+            # workspace text files open in Files; binary documents still open externally.
+            notes_path = (repo / "notes.txt").resolve()
+            pdf_path = (repo / "report.pdf").resolve()
+            ans_files = app.answer_view(f"Updated `{notes_path}` and `{pdf_path}`.")
+            app.thread.append(ans_files)
+            yield
+            notes_btn = ans_files.files[notes_path].get_first_child()
+            pdf_btn = ans_files.files[pdf_path].get_first_child()
+            with patch.object(Gio.AppInfo, "launch_default_for_uri") as launch:
+                ans_files.open_file(notes_btn, notes_path)
+                yield
+                launch.assert_not_called()
+            assert app.workspace.views.get_visible_child_name() == "files"
+            assert app.workspace._current_file_rel == "notes.txt"
+            with patch.object(Gio.AppInfo, "launch_default_for_uri") as launch:
+                ans_files.open_file(pdf_btn, pdf_path)
+                launch.assert_called_once()
+
             # 5. Diff tab: Staged rename, Unstaged edit, Untracked file
             app.workspace.show_page("diff")
             while app.workspace._git_loading or app.workspace._git_status is None:

@@ -15,7 +15,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Gdk, GLib, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from gnopilot.answers import (AnswerView, CodeBlock, FILE_SCHEME, MarkdownTable, QUOTE, RULE, SelectableLabel, SelectionManager,
                               TABLE, TOOL_COMMAND_HEIGHT, TOOL_OUTPUT_LIMIT, Tool, ToolRun, Visual,
@@ -618,6 +618,32 @@ class AnswerWidgetTests(unittest.TestCase):
             folder_button = row.get_last_child()
             self.assertEqual(folder_button.get_tooltip_text(), f"Open Folder · {path.parent}")
             self.assertIsInstance(folder_button.get_child(), Gtk.Image)
+
+    def test_file_row_open_prefers_workspace_viewer_and_keeps_folder_external(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder).resolve() / "notes.md"
+            path.write_text("# Notes\n")
+            opened = []
+            view = AnswerView(f"Saved to `{path}`.", Mock(),
+                              on_open_file=lambda p, line: (opened.append((p, line)), True)[1])
+            row = view.files[path]
+            open_button = row.get_first_child()
+            folder_button = row.get_last_child()
+
+            with patch.object(Gio.AppInfo, "launch_default_for_uri") as launch:
+                view.open_file(open_button, path)
+                self.assertEqual(opened, [(path, 1)])
+                launch.assert_not_called()
+
+                view.open_file(folder_button, path, folder=True)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0], path.parent.as_uri())
+
+            view_fallback = AnswerView(f"Saved to `{path}`.", Mock(), on_open_file=lambda p, line: False)
+            with patch.object(Gio.AppInfo, "launch_default_for_uri") as launch:
+                view_fallback.open_file(open_button, path)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0], path.as_uri())
 
     def test_headings_lists_alerts_and_streamlined_tables(self):
         src = (
